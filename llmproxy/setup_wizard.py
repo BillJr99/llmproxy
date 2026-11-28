@@ -486,8 +486,10 @@ def _fetch_provider_models_direct(providers: dict) -> list[tuple[str, str]]:
         try:
             resp = _requests.get(
                 url,
+                # Omit Authorization when there is no key: keyless local
+                # servers (Magnitude on the same machine) need none.
                 headers={
-                    "Authorization": f"Bearer {api_key}",
+                    **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
                     "Content-Type": "application/json",
                     "User-Agent": USER_AGENT,
                 },
@@ -867,7 +869,7 @@ def _auto_register_local_models(provider_key: str, provider_cfg: dict, config: d
     try:
         resp = _requests.get(
             f"{base_url}/models",
-            headers={"Authorization": f"Bearer {api_key}",
+            headers={**({"Authorization": f"Bearer {api_key}"} if api_key else {}),
                      "User-Agent": USER_AGENT},
             timeout=8,
         )

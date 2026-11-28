@@ -92,3 +92,24 @@ def test_docker_namespaced_models_are_registered():
     assert "docker-model-runner/hf.co/bartowski/qwen" in config["model_reasoning"]
     assert "docker-model-runner/openai/gpt-4o" not in config["model_reasoning"]
     assert config["believed_free"] == []
+
+
+def test_blank_key_sends_no_authorization_header():
+    """A keyless local server (Magnitude on the same machine) gets no
+    Authorization header at all, not an empty 'Bearer '."""
+    config: dict = {"believed_free": [], "model_reasoning": {}}
+    provider_cfg = {"base_url": "http://localhost:10100/inference/v1", "api_key": ""}
+    with patch("llmproxy.setup_wizard._requests.get",
+               return_value=_fake_models_response(["gemma-4-12b-it-qat:gguf:q4"])) as get:
+        _auto_register_local_models("magnitude", provider_cfg, config)
+    assert "Authorization" not in get.call_args.kwargs["headers"]
+    assert "magnitude/gemma-4-12b-it-qat:gguf:q4" in config["model_reasoning"]
+
+
+def test_key_is_sent_as_bearer():
+    config: dict = {"believed_free": [], "model_reasoning": {}}
+    provider_cfg = {"base_url": "http://localhost:10100/inference/v1", "api_key": "mag-key"}
+    with patch("llmproxy.setup_wizard._requests.get",
+               return_value=_fake_models_response(["gemma-4-12b-it-qat:gguf:q4"])) as get:
+        _auto_register_local_models("magnitude", provider_cfg, config)
+    assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer mag-key"
