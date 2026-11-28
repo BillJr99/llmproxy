@@ -64,7 +64,8 @@
     "anthropic",
     "gemini",
     "jetstream2",
-    "docker-model-runner"
+    "docker-model-runner",
+    "magnitude"
   ],
   "providers": {
     "openai": {
@@ -27760,6 +27761,16 @@
       "base_url": "http://localhost:12434/engines/v1",
       "key_required": false,
       "key_hint": "Leave blank for a default install. Enable the runner's host port first: docker desktop enable model-runner --tcp 12434 (Docker Engine on Linux: install docker-model-plugin). Inside a container, use http://model-runner.docker.internal/engines/v1.",
+      "url_prompt": true,
+      "believed_free": [],
+      "model_reasoning": {},
+      "free_limits": {}
+    },
+    "magnitude": {
+      "display": "Magnitude (local)",
+      "base_url": "http://localhost:10100/inference/v1",
+      "key_required": false,
+      "key_hint": "Optional on the same machine; required from any other device (including WSL and containers): copy it from Magnitude \u2192 Settings \u2192 Network access. It is sent as Authorization: Bearer <key>. Inside a container, use http://host.docker.internal:10100/inference/v1.",
       "url_prompt": true,
       "believed_free": [],
       "model_reasoning": {},

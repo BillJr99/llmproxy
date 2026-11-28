@@ -113,6 +113,7 @@ _PLACEHOLDER_KEYS: dict[str, str] = {
     "openrouter": "sk-or-...",
     "ollama": "ollama",
     "docker-model-runner": "",
+    "magnitude": "",
     "deepseek": "sk-...",
     "opencode-zen": "opencode-...",
     "together": "tgp_...",
