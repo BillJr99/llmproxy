@@ -434,8 +434,12 @@ is sent at all.
 curl -H "Authorization: Bearer $MAGNITUDE_KEY" http://localhost:10100/inference/v1/models
 ```
 
-When llmproxy runs in a container, use
-`http://host.docker.internal:10100/inference/v1` as the base URL. Magnitude's
+**Running llmproxy in Docker?** Inside the container `localhost` is the
+container itself, so `http://localhost:10100/...` fails with `Connection
+refused`. Use `http://host.docker.internal:10100/inference/v1` instead, just as
+a containerised llmproxy reaches Ollama at `http://host.docker.internal:11434/v1`
+(Docker Desktop resolves the name; on Linux Docker Engine add
+`--add-host host.docker.internal:host-gateway` to `docker run`). Magnitude's
 model ids are unprefixed (`gemma-4-12b-it-qat:gguf:q4`), so they join
 `llmproxy/local` and the `llmproxy/<level>__local` families automatically.
 
