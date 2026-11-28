@@ -419,6 +419,26 @@ as locally served, so the models are tagged with a reasoning level and join the
 local server lists (an OpenWebUI passthrough such as `openai/gpt-4o`) are still
 skipped.
 
+#### Magnitude
+
+Magnitude is a local AI server with an OpenAI-compatible API.
+`llmproxy --setup` → **Quick setup from template** → **Magnitude (local)** asks
+for the base URL (Enter keeps `http://localhost:10100/inference/v1`) and an
+optional API key. Magnitude answers keyless requests only from the machine it
+runs on; any other device — including WSL and a Docker container — needs the key
+from **Magnitude → Settings → Network access**. When a key is set, llmproxy sends
+it as `Authorization: Bearer <key>`; when it is blank, no `Authorization` header
+is sent at all.
+
+```bash
+curl -H "Authorization: Bearer $MAGNITUDE_KEY" http://localhost:10100/inference/v1/models
+```
+
+When llmproxy runs in a container, use
+`http://host.docker.internal:10100/inference/v1` as the base URL. Magnitude's
+model ids are unprefixed (`gemma-4-12b-it-qat:gguf:q4`), so they join
+`llmproxy/local` and the `llmproxy/<level>__local` families automatically.
+
 ### Request-fit triage (every `*/free` and `*/local` virtual)
 
 Every free and local virtual — the general `llmproxy/free` / `llmproxy/local`, the
@@ -4229,6 +4249,7 @@ The wizard currently offers ready-made templates for these providers:
 | Anthropic (Claude, native Messages API)    | `anthropic`             | `https://api.anthropic.com/v1`                                                 |
 | Google Gemini (native generateContent)     | `gemini`                | `https://generativelanguage.googleapis.com/v1beta`                             |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
+| Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
 
 > **API keys.** Most providers in this table require an API key, and the setup
 > wizard displays a hint showing where to obtain each one. The exceptions are
@@ -4239,7 +4260,9 @@ The wizard currently offers ready-made templates for these providers:
 > the upstream Messages / generateContent API. **Docker Model Runner** is local:
 > the wizard asks for its base URL (Enter keeps the localhost default) and an
 > optional key (Enter for none); see [Docker Model Runner](#docker-model-runner)
-> for enabling it. For other keyless local servers (e.g. a local Ollama
+> for enabling it. **Magnitude** works the same way; its key is optional on
+> the same machine and required from other devices (see [Magnitude](#magnitude)).
+> For other keyless local servers (e.g. a local Ollama
 > instance), use the manual "Add / edit a provider" option in the wizard.
 
 > **Retired providers.** **GitHub Models** (`github`,
