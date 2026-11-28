@@ -27770,7 +27770,7 @@
       "display": "Magnitude (local)",
       "base_url": "http://localhost:10100/inference/v1",
       "key_required": false,
-      "key_hint": "Optional on the same machine; required from any other device (including WSL and containers): copy it from Magnitude \u2192 Settings \u2192 Network access. It is sent as Authorization: Bearer <key>. Inside a container, use http://host.docker.internal:10100/inference/v1.",
+      "key_hint": "Optional on the same machine; required from any other device (including WSL and containers): copy it from Magnitude \u2192 Settings \u2192 Network access. It is sent as Authorization: Bearer <key>. If llmproxy runs in Docker, set the base URL to http://host.docker.internal:10100/inference/v1 \u2014 localhost inside the container does not reach the host.",
       "url_prompt": true,
       "believed_free": [],
       "model_reasoning": {},
