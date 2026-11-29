@@ -48,7 +48,7 @@
     "cloudflare-ai-gateway",
     "vercel",
     "venice",
-    "opencode-zen",
+    "opencode-console",
     "scaleway",
     "ovhcloud",
     "pollinations",
@@ -25488,49 +25488,16 @@
       },
       "free_limits": {}
     },
-    "opencode-zen": {
-      "display": "OpenCode Zen (free gateway)",
-      "base_url": "https://opencode.ai/zen/v1",
+    "opencode-console": {
+      "display": "OpenCode Console",
+      "base_url": "https://opencode.ai/inference/openai/v1",
       "key_required": true,
-      "key_hint": "Get your API key at opencode.ai",
-      "believed_free": [
-        "opencode-zen/big-pickle",
-        "opencode-zen/deepseek-v4-flash-free",
-        "opencode-zen/minimax-m2.5-free",
-        "opencode-zen/nemotron-3-super-free"
-      ],
-      "model_reasoning": {
-        "opencode-zen/big-pickle": "standard",
-        "opencode-zen/deepseek-v4-flash-free": "standard",
-        "opencode-zen/minimax-m2.5-free": "standard",
-        "opencode-zen/nemotron-3-super-free": "deep"
-      },
-      "free_limits": {
-        "opencode-zen/big-pickle": {
-          "requests_per_minute": null,
-          "requests_per_day": null,
-          "tokens_per_minute": null,
-          "tokens_per_day": null
-        },
-        "opencode-zen/deepseek-v4-flash-free": {
-          "requests_per_minute": null,
-          "requests_per_day": null,
-          "tokens_per_minute": null,
-          "tokens_per_day": null
-        },
-        "opencode-zen/minimax-m2.5-free": {
-          "requests_per_minute": null,
-          "requests_per_day": null,
-          "tokens_per_minute": null,
-          "tokens_per_day": null
-        },
-        "opencode-zen/nemotron-3-super-free": {
-          "requests_per_minute": null,
-          "requests_per_day": null,
-          "tokens_per_minute": null,
-          "tokens_per_day": null
-        }
-      }
+      "key_hint": "Get your API key at opencode.ai/console (personal API key or service account key)",
+      "models_url": "https://opencode.ai/inference/v1/models",
+      "_note": "Formerly OpenCode Zen (https://opencode.ai/zen/v1). Console inference serves the OpenAI-compatible API under /inference/openai/v1, but the model list lives at /inference/v1/models (no /openai segment), so models_url overrides discovery. Free chat models answer 403 to clients other than OpenCode itself even with a key, so none are listed as believed_free (docs checked November 2026).",
+      "believed_free": [],
+      "model_reasoning": {},
+      "free_limits": {}
     },
     "together": {
       "display": "Together AI",

@@ -4320,7 +4320,7 @@ The wizard currently offers ready-made templates for these providers:
 | Cloudflare AI Gateway                      | `cloudflare-ai-gateway` | `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/workers-ai/v1` |
 | Vercel AI Gateway                          | `vercel`                | `https://ai-gateway.vercel.sh/v1`                                              |
 | Venice AI                                  | `venice`                | `https://api.venice.ai/api/v1`                                                 |
-| OpenCode Zen (free gateway)                | `opencode-zen`          | `https://opencode.ai/zen/v1`                                                   |
+| OpenCode Console (formerly Zen)            | `opencode-console`      | `https://opencode.ai/inference/openai/v1`                                      |
 | Scaleway Generative APIs                   | `scaleway`              | `https://api.scaleway.ai/v1`                                                   |
 | OVHcloud AI Endpoints                      | `ovhcloud`              | `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1`                             |
 | Pollinations (free, no key)                | `pollinations`          | `https://text.pollinations.ai/openai`                                          |
