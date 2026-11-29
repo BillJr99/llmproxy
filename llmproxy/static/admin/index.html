@@ -348,6 +348,17 @@ $("#mt-save").addEventListener("click", async () => {
 });
 
 // ---- Providers ----
+// Mirrors llmproxy.config.is_local_url: the URL-only default for the "local"
+// flag. A provider's explicit "local" key overrides it either way; the UI only
+// sends the key when the checkbox disagrees with this default.
+function isLocalUrl(u) {
+  let h = "";
+  try { h = new URL(u).hostname || ""; } catch (_) { return false; }
+  h = h.replace(/^\[|\]$/g, "").toLowerCase();
+  return ["localhost","127.0.0.1","::1","0.0.0.0","host.docker.internal",
+          "gateway.docker.internal","model-runner.docker.internal"].includes(h)
+    || h.startsWith("127.") || h.endsWith(".local");
+}
 let TEMPLATES = [];
 function renderTemplateSelect() {
   const sel = $("#tpl-select");
@@ -362,6 +373,7 @@ function renderTemplateExtra() {
   if (t.gateway_id_required) box.innerHTML += `<label>${esc(t.gateway_id_label || "Gateway ID")}</label><input type="text" id="tpl-gateway_id" placeholder="${esc(t.gateway_id_hint||"")}" />`;
   if (Array.isArray(t.protocol_choices) && t.protocol_choices.length > 1) box.innerHTML += `<label>Protocol</label><select id="tpl-protocol">${t.protocol_choices.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`;
   if (t.key_hint) box.innerHTML += `<p class="muted">${esc(t.key_hint)}</p>`;
+  box.innerHTML += `<label class="switch" style="margin-top:8px"><input type="checkbox" id="tpl-local" ${isLocalUrl(t.base_url||"")?"checked":""} /> Local provider <span class="muted">(all its models join llmproxy/local and *__local; on by default for localhost URLs)</span></label>`;
 }
 $("#tpl-select").addEventListener("change", renderTemplateExtra);
 $("#tpl-add").addEventListener("click", async () => {
@@ -370,6 +382,7 @@ $("#tpl-add").addEventListener("click", async () => {
   if (t.account_id_required) body.account_id = ($("#tpl-account_id")||{}).value || "";
   if (t.gateway_id_required) body.gateway_id = ($("#tpl-gateway_id")||{}).value || "";
   if ($("#tpl-protocol")) body.protocol = $("#tpl-protocol").value;
+  if ($("#tpl-local")) body.local = $("#tpl-local").checked;
   try { await api("/providers/from-template", { method: "POST", body: JSON.stringify(body) }); toast("Provider added"); $("#tpl-name").value=""; $("#tpl-key").value=""; loadProviders(); }
   catch (e) { toast(e.message, true); }
 });
@@ -420,6 +433,7 @@ function renderProviderCard(name, p, isNew) {
       <option value="responses" ${proto==="responses"?"selected":""}>responses — OpenAI Responses API (/v1/responses)</option>
     </select>
     <label class="switch" style="margin-top:12px"><input type="checkbox" data-f="expose_to_virtual_models" ${p.expose_to_virtual_models===false?"":"checked"} /> Expose to virtual endpoints</label>
+    <label class="switch" style="margin-top:8px"><input type="checkbox" data-f="local" ${(typeof p.local==="boolean" ? p.local : (p.local_effective ?? isLocalUrl(p.base_url||""))) ? "checked" : ""} /> Local provider <span class="muted">(all models join llmproxy/local and *__local; defaults on for localhost URLs)</span></label>
     <div class="actions">
       <button class="btn primary" data-act="save">${isNew?"Create":"Save"}</button>
       <button class="btn" data-act="test">Test connection</button>
@@ -428,6 +442,13 @@ function renderProviderCard(name, p, isNew) {
   if (existing) existing.replaceWith(card); else $("#provider-list").appendChild(card);
 
   const get = f => $(`[data-f="${f}"]`, card);
+  // Until the user touches the checkbox, a provider without an explicit flag
+  // follows its URL (so typing a localhost URL into a blank card ticks it).
+  let localTouched = typeof p.local === "boolean";
+  get("local").addEventListener("change", () => { localTouched = true; });
+  get("base_url").addEventListener("input", () => {
+    if (!localTouched) get("local").checked = isLocalUrl(get("base_url").value.trim());
+  });
   card.querySelector('[data-act="save"]').addEventListener("click", async () => {
     const mf = get("model_filter").value.trim();
     const body = {
@@ -440,6 +461,13 @@ function renderProviderCard(name, p, isNew) {
       protocol: get("protocol").value,
       expose_to_virtual_models: get("expose_to_virtual_models").checked,
     };
+    // Store "local" only when it disagrees with what the URL implies; null
+    // clears it so detection keeps following the URL.
+    // An unchanged base_url uses the server's verdict (it can resolve ${VAR}).
+    const lc = get("local").checked;
+    const urlDefault = (!isNew && body.base_url === (p.base_url || "") && typeof p.local_from_url === "boolean")
+      ? p.local_from_url : isLocalUrl(body.base_url);
+    body.local = (lc === urlDefault) ? null : lc;
     const k = get("api_key").value.trim();
     if (k || isNew) body.api_key = k;
     try {

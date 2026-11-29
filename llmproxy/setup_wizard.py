@@ -17,6 +17,8 @@ from .config import (
     RESERVED_PROVIDER_NAMES,
     get_config_path,
     heal_config,
+    is_local_provider,
+    is_local_url,
     load_config,
     save_config,
 )
@@ -55,27 +57,29 @@ PROVIDER_FREE_INFO: dict[str, dict] = get_provider_free_info()
 
 
 def _is_local_url(base_url: str) -> bool:
-    """Return True when base_url resolves to a local host or local-network domain.
+    """URL-only local detection (alias of :func:`llmproxy.config.is_local_url`)."""
+    return is_local_url(base_url)
 
-    Matches:
-      - loopback: localhost, 127.x.x.x, ::1, 0.0.0.0
-      - mDNS / Bonjour: *.local
-      - Docker host routing: host.docker.internal, gateway.docker.internal
-      - Docker Model Runner from a container: model-runner.docker.internal
+
+def _prompt_local(base_url: str, existing: dict | None = None) -> bool | None:
+    """Ask whether the provider is local; return the value to persist.
+
+    The default answer is the provider's current explicit ``"local"`` flag when
+    it has one, else what the URL implies (on for localhost / 127.x / ::1 /
+    *.local / Docker host aliases, off otherwise). The answer is stored only
+    when it differs from what the URL implies, so an untouched default leaves
+    the key out and detection keeps following the URL. Returns ``True`` /
+    ``False`` to store, or ``None`` to omit the key.
     """
-    import urllib.parse
-    try:
-        hostname = urllib.parse.urlparse(base_url).hostname or ""
-    except Exception:
-        return False
-    hostname = hostname.strip("[]").lower()
-    return (
-        hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0",
-                     "host.docker.internal", "gateway.docker.internal",
-                     "model-runner.docker.internal")
-        or hostname.startswith("127.")
-        or hostname.endswith(".local")
-    )
+    url_default = is_local_url(base_url)
+    ex_flag = (existing or {}).get("local")
+    default = ex_flag if isinstance(ex_flag, bool) else url_default
+    print()
+    print(_dim("  Local provider: local providers serve the llmproxy/local and"))
+    print(_dim("  <level>__local virtuals and are never treated as free-tier cloud."))
+    print(_dim("  Defaults on for localhost-style URLs; turn on for a LAN/tailnet host."))
+    answer = _confirm("Treat this provider (all its models) as local?", default=default)
+    return None if answer == url_default else answer
 
 # ---------------------------------------------------------------------------
 # Terminal helpers
@@ -146,7 +150,7 @@ def _confirm(question: str, default: bool = True) -> bool:
     yn = "Y/n" if default else "y/N"
     try:
         answer = input(f"  {question} [{yn}]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):  # OSError: no usable stdin
         print()
         return default
     if not answer:
@@ -251,11 +255,16 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
     else:
         model_filter = None
 
-    return {
+    local = _prompt_local(base_url, ex)
+
+    cfg = {
         "base_url": base_url.rstrip("/"),
         "api_key": api_key,
         "model_filter": model_filter,
     }
+    if local is not None:
+        cfg["local"] = local
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +458,9 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
     # which is where the loadbalanced virtual looks for it.
     if tmpl.get("free_allowance"):
         cfg["free_allowance"] = dict(tmpl["free_allowance"])
+    local = _prompt_local(cfg["base_url"], existing)
+    if local is not None:
+        cfg["local"] = local
     return provider_key, cfg
 
 
@@ -974,7 +986,7 @@ def run_setup(config_path: str | None = None) -> None:
                 # Free-tier auto-populate is only meaningful for cloud providers
                 # (provider grace tiers). Local providers use the /local family
                 # and must never land in believed_free / free_limits.
-                if _is_local_url(cfg.get("base_url", "")):
+                if is_local_provider(cfg):
                     _auto_register_local_models(name, cfg, config)
                 else:
                     if _offer_free_tier_auto_populate(name, config):
@@ -1004,7 +1016,7 @@ def run_setup(config_path: str | None = None) -> None:
             print()
             print(_ok(f"  Provider '{name}' configured."))
             # Same split as above — local providers skip the free-tier prompt.
-            if _is_local_url(cfg.get("base_url", "")):
+            if is_local_provider(cfg):
                 _auto_register_local_models(name, cfg, config)
             else:
                 if _offer_free_tier_auto_populate(name, config):

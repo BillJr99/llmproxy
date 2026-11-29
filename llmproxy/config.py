@@ -22,6 +22,14 @@ Schema:
                                                 // spreads load, priority prefers
                                                 // the lowest-priority account first
       "model_filter": ["model-a", "model-b"],  // null or absent = allow all
+      "local": true,                            // optional; tag every model of
+                                               // this provider as local (the
+                                               // llmproxy/local + *__local
+                                               // family). false forces
+                                               // non-local. Absent = detect
+                                               // from base_url (localhost,
+                                               // 127.x, ::1, *.local, docker
+                                               // host aliases => local).
       "expose_to_virtual_models": false         // optional; default true. Set
                                                // false to hide this provider
                                                // from ALL virtual endpoints
@@ -863,6 +871,46 @@ def provider_base_url(provider_cfg: dict) -> str:
     trailing slash. Use this everywhere a request URL is built or a base_url is
     inspected (e.g. localhost detection)."""
     return (resolve_env_refs(provider_cfg.get("base_url")) or "").rstrip("/")
+
+
+def is_local_url(base_url: str) -> bool:
+    """Return True when *base_url* resolves to a local host or local-network domain.
+
+    Matches:
+      - loopback: localhost, 127.x.x.x, ::1, 0.0.0.0
+      - mDNS / Bonjour: *.local
+      - Docker host routing: host.docker.internal, gateway.docker.internal
+      - Docker Model Runner from a container: model-runner.docker.internal
+    """
+    import urllib.parse
+    try:
+        hostname = urllib.parse.urlparse(base_url or "").hostname or ""
+    except Exception:
+        return False
+    hostname = hostname.strip("[]").lower()
+    return (
+        hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0",
+                     "host.docker.internal", "gateway.docker.internal",
+                     "model-runner.docker.internal")
+        or hostname.startswith("127.")
+        or hostname.endswith(".local")
+    )
+
+
+def is_local_provider(provider_cfg: dict) -> bool:
+    """True when every model of this provider counts as *local*.
+
+    An explicit boolean ``"local"`` key on the provider wins (``true`` tags a
+    LAN / tailnet / remote host as local; ``false`` opts a loopback URL out).
+    Without the key, the provider is local exactly when its resolved
+    ``base_url`` is a local URL (see :func:`is_local_url`).
+    """
+    if not isinstance(provider_cfg, dict):
+        return False
+    flag = provider_cfg.get("local")
+    if isinstance(flag, bool):
+        return flag
+    return is_local_url(provider_base_url(provider_cfg))
 
 
 def provider_api_key(provider_cfg: dict) -> str:

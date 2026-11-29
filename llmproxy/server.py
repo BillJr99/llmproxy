@@ -67,7 +67,6 @@ import sys
 import threading
 import time
 import traceback
-import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -96,6 +95,8 @@ from .config import (
     get_config_path,
     get_provider,
     get_routing_metadata_path,
+    is_local_provider,
+    is_local_url,
     load_config,
     load_flagship_state,
     load_routing_metadata,
@@ -2701,7 +2702,7 @@ def _sync_local_provider_models_once() -> None:
 
         local_providers = {
             name: cfg for name, cfg in providers.items()
-            if _is_local_url(provider_base_url(cfg))
+            if is_local_provider(cfg)
         }
         if not local_providers:
             return
@@ -3396,7 +3397,7 @@ def _recompute_flagship_members(config: dict, config_path: str | None) -> dict |
         candidates.append(Candidate(
             provider=provider_name,
             upstream_id=upstream_id,
-            is_free=(not _is_local_url(provider_base_url(provider_cfg))
+            is_free=(not is_local_provider(provider_cfg)
                      and _is_model_free(provider_name, upstream_id, config)),
             context_length=context_length,
             supports_tools=supports_tools,
@@ -4902,7 +4903,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
             "_note": "Virtual model: cycles through all models whose ID contains 'free' (or appears in config['believed_free']) until one succeeds.",
         })
     if any(
-        _is_local_url(provider_base_url(cfg))
+        is_local_provider(cfg)
         for pn, _ in snapshot.values()
         if (cfg := get_provider(config, pn))
     ):
@@ -4911,7 +4912,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
             "object": "model",
             "owned_by": "llmproxy",
             "name": "llmproxy__local",
-            "_note": "Virtual model: cycles through all models served on localhost until one succeeds.",
+            "_note": "Virtual model: cycles through all models served by local providers (localhost base_url or \"local\": true) until one succeeds.",
         })
 
     for level in _REASONING_LEVELS:
@@ -5001,7 +5002,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
     # with a global virtual name are skipped (global form takes precedence).
     for provider_name in sorted(providers):
         provider_cfg = providers[provider_name]
-        if _is_local_url(provider_base_url(provider_cfg)):
+        if is_local_provider(provider_cfg):
             continue
         if not _provider_exposes_to_virtual_models(provider_cfg):
             continue
@@ -5040,7 +5041,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
         ):
             suffixes.append("believed_free")
         provider_cfg = get_provider(config, provider_name)
-        if provider_cfg and _is_local_url(provider_base_url(provider_cfg)):
+        if provider_cfg and is_local_provider(provider_cfg):
             suffixes.append("local")
         if suffixes:
             model["name"] = model["name"] + " (" + ", ".join(suffixes) + ")"
@@ -9393,7 +9394,7 @@ def _get_free_model_candidates() -> list[tuple[str, dict, str]]:
         if not _provider_exposes_to_virtual_models(provider_cfg):
             continue
         # Skip local providers — they belong to the /local family, not /free.
-        if _is_local_url(provider_base_url(provider_cfg)):
+        if is_local_provider(provider_cfg):
             continue
         if _is_model_free_with(provider_name, upstream_id, believed_free,
                                cost_observed, provider_scoped, paid_providers):
@@ -9460,26 +9461,9 @@ def _capacity_score(
 # — "local" candidate selector —
 
 def _is_local_url(base_url: str) -> bool:
-    """Return True when *base_url* resolves to a local host or local-network domain.
-
-    Matches:
-      - loopback: localhost, 127.x.x.x, ::1, 0.0.0.0
-      - mDNS / Bonjour: *.local
-      - Docker host routing: host.docker.internal, gateway.docker.internal
-      - Docker Model Runner from a container: model-runner.docker.internal
-    """
-    try:
-        hostname = urllib.parse.urlparse(base_url).hostname or ""
-    except Exception:
-        return False
-    hostname = hostname.strip("[]").lower()
-    return (
-        hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0",
-                     "host.docker.internal", "gateway.docker.internal",
-                     "model-runner.docker.internal")
-        or hostname.startswith("127.")
-        or hostname.endswith(".local")
-    )
+    """URL-only local detection. Kept for callers/tests; provider-level checks
+    should use :func:`is_local_provider`, which also honours ``"local"``."""
+    return is_local_url(base_url)
 
 
 def _get_local_model_candidates() -> list[tuple[str, dict, str]]:
@@ -9492,7 +9476,7 @@ def _get_local_model_candidates() -> list[tuple[str, dict, str]]:
             continue
         if not _provider_exposes_to_virtual_models(provider_cfg):
             continue
-        if _is_local_url(provider_base_url(provider_cfg)):
+        if is_local_provider(provider_cfg):
             candidates.append((provider_name, provider_cfg, upstream_id))
     return candidates
 
@@ -9893,7 +9877,7 @@ def _cost_tier(provider_name: str, upstream_id: str, provider_cfg: dict, config:
     provider still has ``free_allowance`` headroom right now; once exhausted it
     falls back to paid (2).
     """
-    if _is_local_url(provider_base_url(provider_cfg)):
+    if is_local_provider(provider_cfg):
         return _TIER_LOCAL
     # A model observed reporting a cost is paid, full stop — never let the
     # provider's free-allowance headroom pull it back into the free tier.
@@ -10030,7 +10014,7 @@ def _split_per_provider_virtual(model_full: str) -> tuple[str, str] | None:
     provider_cfg = get_provider(config, provider_name)
     if not provider_cfg:
         return None
-    if _is_local_url(provider_base_url(provider_cfg)):
+    if is_local_provider(provider_cfg):
         return None
     if not _provider_exposes_to_virtual_models(provider_cfg):
         return None
@@ -10367,7 +10351,8 @@ def _virtual_model_hint(model_full: str) -> str:
             + _WHERE_TAGS_LIVE
         )
     if name == "local":
-        return "Check that at least one provider has a localhost base_url."
+        return ('Check that at least one provider has a localhost base_url '
+                'or is tagged "local": true.')
     for level in _REASONING_LEVELS:
         # Overlay tiers are computed, so "go tag a model" is the wrong advice.
         if level in _OVERLAY_REASONING_LEVELS:
@@ -10388,7 +10373,8 @@ def _virtual_model_hint(model_full: str) -> str:
                 )
             if name == f"{level}/local":
                 return (
-                    f"No '{level}' model is served by a localhost provider. "
+                    f"No '{level}' model is served by a local provider (localhost "
+                    f"base_url or \"local\": true). "
                     f"Membership is computed into {where}."
                 )
             continue
@@ -10402,7 +10388,8 @@ def _virtual_model_hint(model_full: str) -> str:
         if name == f"{level}/local":
             return (
                 f"Need a model tagged '{level}' in config['model_reasoning'] "
-                f"that is also served by a localhost provider."
+                f"that is also served by a local provider (localhost base_url "
+                f"or \"local\": true)."
             )
     for cap in _CAPABILITY_VIRTUALS:
         if name == cap:
@@ -10431,7 +10418,7 @@ def _get_all_model_candidates() -> list[tuple[str, dict, str]]:
             continue
         if not _provider_exposes_to_virtual_models(provider_cfg):
             continue
-        if _is_local_url(provider_base_url(provider_cfg)):
+        if is_local_provider(provider_cfg):
             continue
         out.append((provider_name, provider_cfg, upstream_id))
     return out
@@ -11733,7 +11720,8 @@ def _provider_summary(name: str, cfg: dict, route_counts: dict[str, int]) -> dic
         # when they call this at all: "why is this provider not in my free pool"
         # is usually one of the two.
         "expose_to_virtual_models": _provider_exposes_to_virtual_models(cfg),
-        "local": _is_local_url(base_url),
+        "local": is_local_provider(cfg),
+        "local_explicit": cfg.get("local") if isinstance(cfg.get("local"), bool) else None,
         "model_filter": cfg.get("model_filter"),
     }
 
