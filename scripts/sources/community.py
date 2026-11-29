@@ -67,8 +67,10 @@ PROVIDER_ALIASES: dict[str, str] = {
     "venice ai": "venice",
     "deepseek": "deepseek",
     "ollama cloud": "ollama-cloud",
-    "opencode zen": "opencode-zen",
-    "opencode-zen": "opencode-zen",
+    "opencode zen": "opencode-console",
+    "opencode-zen": "opencode-console",
+    "opencode console": "opencode-console",
+    "opencode-console": "opencode-console",
 }
 
 
