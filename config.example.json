@@ -233,10 +233,12 @@
       "api_key": "...",
       "model_filter": null
     },
-    "opencode-zen": {
-      "base_url": "https://opencode.ai/zen/v1",
+    "opencode-console": {
+      "_note": "Formerly OpenCode Zen (https://opencode.ai/zen/v1). Console inference serves the OpenAI-compatible API under /inference/openai/v1, but the model list lives at /inference/v1/models (no /openai segment), so models_url overrides discovery. Free chat models answer 403 to clients other than OpenCode itself even with a key, so none are listed as believed_free (docs checked November 2026).",
+      "base_url": "https://opencode.ai/inference/openai/v1",
       "api_key": "opencode-...",
-      "model_filter": null
+      "model_filter": null,
+      "models_url": "https://opencode.ai/inference/v1/models"
     },
     "scaleway": {
       "base_url": "https://api.scaleway.ai/v1",
