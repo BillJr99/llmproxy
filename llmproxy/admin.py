@@ -45,6 +45,8 @@ from .config import (
     get_config_path,
     get_provider,
     heal_config,
+    is_local_provider,
+    is_local_url,
     load_config,
     provider_api_key,
     provider_base_url,
@@ -121,6 +123,7 @@ _PROVIDER_FIELDS = (
     "models_keep_task",
     "expose_to_virtual_models",
     "protocol",
+    "local",
 )
 
 # Upstream dialects llmproxy can translate to (see llmproxy/dialects/).
@@ -315,6 +318,11 @@ def _provider_view(cfg: dict) -> dict:
     view["api_key_set"] = bool(raw_key)
     view["api_key_is_env"] = value_has_env_ref(raw_key)
     view["base_url_is_env"] = value_has_env_ref(cfg.get("base_url"))
+    # What the proxy actually decides (explicit "local" flag, else the URL),
+    # and what the URL alone implies — the UI uses the latter as the default
+    # so an untouched checkbox never pins a value into config.
+    view["local_effective"] = is_local_provider(cfg)
+    view["local_from_url"] = is_local_url(provider_base_url(cfg))
     if "account_strategy" in cfg:
         view["account_strategy"] = cfg.get("account_strategy")
     accounts = _accounts_view(cfg)
@@ -385,6 +393,15 @@ def _clean_provider_payload(payload: dict, existing: dict | None) -> tuple[dict 
         if not isinstance(val, bool):
             return None, "expose_to_virtual_models must be a boolean."
         cfg["expose_to_virtual_models"] = val
+
+    if "local" in payload:
+        val = payload["local"]
+        if val is None:
+            cfg.pop("local", None)  # absent = detect from base_url
+        elif isinstance(val, bool):
+            cfg["local"] = val
+        else:
+            return None, "local must be a boolean or null."
 
     if "protocol" in payload:
         val = payload["protocol"]
@@ -897,6 +914,13 @@ def api_provider_from_template():
     # free_allowance off the provider block, not off the template sidecar.
     if template.get("free_allowance"):
         cfg["free_allowance"] = dict(template["free_allowance"])
+    # Optional explicit local tag. Stored only when it disagrees with what the
+    # URL implies, so the default keeps following the URL.
+    if "local" in payload and payload["local"] is not None:
+        if not isinstance(payload["local"], bool):
+            return _err("local must be a boolean or null.")
+        if payload["local"] != is_local_url(provider_base_url(cfg)):
+            cfg["local"] = payload["local"]
 
     with _locked():
         config = _load()
@@ -1423,11 +1447,11 @@ def api_virtual_models():
             "backing": free_models or sorted(believed_free),
         })
 
-    local_providers = [n for n, c in providers.items() if server._is_local_url(provider_base_url(c))]
+    local_providers = [n for n, c in providers.items() if is_local_provider(c)]
     if local_providers:
         virtuals.append({
             "id": "llmproxy/local",
-            "description": "All models served by localhost providers.",
+            "description": "All models served by local providers (localhost base_url or \"local\": true).",
             "backing": [f"{n}/* (all models)" for n in sorted(local_providers)],
         })
 
