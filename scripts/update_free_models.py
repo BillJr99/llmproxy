@@ -115,7 +115,7 @@ _PLACEHOLDER_KEYS: dict[str, str] = {
     "docker-model-runner": "",
     "magnitude": "",
     "deepseek": "sk-...",
-    "opencode-zen": "opencode-...",
+    "opencode-console": "opencode-...",
     "together": "tgp_...",
     "fireworks": "fw_...",
     "xkiro": "sk-xt-...",
