@@ -164,6 +164,19 @@ def menu(path):
     return {"templates": out, "parsed": data is not None, "in_file": in_file}
 
 
+def is_local_url(base_url):
+    """Mirror of llmproxy.config.is_local_url (URL-only local detection)."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(base_url or "").hostname or "").strip("[]").lower()
+    except Exception:
+        return False
+    return (host in ("localhost", "127.0.0.1", "::1", "0.0.0.0",
+                     "host.docker.internal", "gateway.docker.internal",
+                     "model-runner.docker.internal")
+            or host.startswith("127.") or host.endswith(".local"))
+
+
 def write_atomic(path, text, mode=0o600):
     tmp = "%s.tmp.%d" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -191,6 +204,10 @@ def main():
             sys.stdout.write(json.dumps(val, ensure_ascii=False))
         else:
             sys.stdout.write(str(val))
+
+    elif cmd == "is-local-url":
+        # is-local-url <base_url>  — "true"/"false": the default for the prompt
+        sys.stdout.write("true" if is_local_url(args[0]) else "false")
 
     elif cmd == "template":
         # template <sidecar> <key>  — the template as JSON, for merge
@@ -264,6 +281,13 @@ def main():
                             value = value.replace(ph, os.environ.get(
                                 "SUBST_" + ph.strip("{}").upper(), ph))
                 entry[field] = value
+
+        # Explicit "local" tag (ADD_PROVIDER_LOCAL=true/false). Written only when
+        # it disagrees with what the URL implies, so the default keeps
+        # following the URL if it is edited later.
+        want = os.environ.get("ADD_PROVIDER_LOCAL", "").strip().lower()
+        if want in ("true", "false") and (want == "true") != is_local_url(base_url):
+            entry["local"] = (want == "true")
 
         existed = pkey in providers
         providers[pkey] = entry
@@ -442,6 +466,17 @@ BASE_URL="${in_url:-$BASE_URL}"
 BASE_URL="${BASE_URL%/}"
 [ -n "$BASE_URL" ] || { echo "error: a base URL is required." >&2; exit 1; }
 
+# ── Local tag: defaults on for localhost-style URLs, off otherwise ───────────
+echo "  Local providers serve llmproxy/local and the <level>__local virtuals and"
+echo "  are never treated as free-tier cloud. Say yes for a LAN/tailnet host."
+if [ "$(helper is-local-url "$BASE_URL")" = "true" ]; then
+  read -r -p "Treat this provider (all its models) as local? [Y/n]: " yn
+  case "${yn:-Y}" in [Nn]*) ADD_PROVIDER_LOCAL=false ;; *) ADD_PROVIDER_LOCAL=true ;; esac
+else
+  read -r -p "Treat this provider (all its models) as local? [y/N]: " yn
+  case "${yn:-N}" in [Yy]*) ADD_PROVIDER_LOCAL=true ;; *) ADD_PROVIDER_LOCAL=false ;; esac
+fi
+
 # ── API key ──────────────────────────────────────────────────────────────────
 [ -n "$KEY_HINT" ] && echo "  $KEY_HINT"
 echo "  (a \${VAR} reference is stored as-is and resolved from the environment at request time)"
@@ -482,6 +517,7 @@ OUT="$({
   echo 'set -euo pipefail'
   printf 'CONFIG_PATH=%q\nPROVIDER_KEY=%q\nBASE_URL=%q\n' "$CONFIG_PATH" "$PROVIDER_KEY" "$BASE_URL"
   printf 'export ADD_PROVIDER_API_KEY=%q\n' "$API_KEY"
+  printf 'export ADD_PROVIDER_LOCAL=%q\n' "$ADD_PROVIDER_LOCAL"
   printf 'export ADD_PROVIDER_TEMPLATE=%q\n' "$TPL_JSON"
   printf 'export SUBST_ACCOUNT_ID=%q SUBST_GATEWAY_ID=%q\n' "${SUBST_ACCOUNT_ID:-}" "${SUBST_GATEWAY_ID:-}"
   echo 'T="$(mktemp -d)"; trap '"'"'rm -rf "$T"'"'"' EXIT'

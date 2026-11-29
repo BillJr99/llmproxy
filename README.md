@@ -365,10 +365,13 @@ eligible backend is available.
 
 ### The `local` virtual model
 
-`llmproxy/local` (also accepted: the `llmproxy/local` slash form) pools every model whose provider
-`base_url` hostname is a loopback address (`localhost`, `127.x.x.x`, `::1`,
+`llmproxy/local` (also accepted: the `llmproxy/local` slash form) pools every model
+from a **local provider**. By default that means a provider whose `base_url`
+hostname is a loopback address (`localhost`, `127.x.x.x`, `::1`,
 `0.0.0.0`), an mDNS name (`*.local`), or a Docker host-gateway alias
 (`host.docker.internal`, `gateway.docker.internal`, `model-runner.docker.internal`).
+A provider's explicit `"local"` flag overrides this in either direction (see
+[Tagging a provider as local](#tagging-a-provider-as-local--local)).
 It uses random-start cycling
 with the [shared failover rules](#how-cycling--failover-works) — useful for clients
 that want whichever local model (Ollama, LM Studio, llama.cpp, etc.) happens to be
@@ -396,6 +399,78 @@ successfully.
 > `routing_metadata.json`, not to `config.json`. If you want a local model to
 > also appear under `llmproxy/free`, add it to `believed_free` by hand, through
 > the admin UI.
+
+#### Tagging a provider as local — `"local"`
+
+URL detection misses local hardware on another address: a GPU box on your LAN
+(`http://192.168.1.50:11434/v1`), a machine on your tailnet, or a reverse proxy
+in front of a home server. Set `"local": true` on that provider and llmproxy
+treats **all of its models** as local:
+
+```json
+{
+  "providers": {
+    "lanbox": {
+      "base_url": "http://192.168.1.50:11434/v1",
+      "api_key": "",
+      "local": true
+    }
+  }
+}
+```
+
+The rules, in order:
+
+| `"local"` on the provider | Result |
+|---------------------------|--------|
+| `true`                    | Local, whatever the `base_url` is. |
+| `false`                   | **Not** local, even on a loopback URL. Use this for a cloud gateway or relay that listens on `localhost` (for example a LiteLLM or SSH-tunnel endpoint) and should route like a cloud provider. |
+| absent, `null`, or not a boolean | Detected from the resolved `base_url` (`${VAR}` references are expanded first). The hosts listed above count as local; anything else does not. |
+
+Being local applies to the whole provider, so you can't mark some of its models
+local and others not. It controls every behaviour listed here, all at once:
+
+- **`llmproxy/local` and the `llmproxy/<level>__local` virtuals** draw only from
+  local providers.
+- **Free-tier pools never include local models.** `llmproxy/free`,
+  `<level>__free`, `believed_free` auto-population and `free_limits` all skip
+  local providers. The startup sync also prunes any `believed_free` /
+  `free_limits` entries a local provider has collected.
+- **Loadbalanced cost tier.** `llmproxy/loadbalanced` places a local provider's
+  models in the *local* tier, between free and paid.
+- **Per-provider virtuals** (`llmproxy/<provider>__free`, …) are not offered for
+  local providers.
+- **Startup model sync.** Local providers have their `/models` polled at startup.
+  Unprefixed ids are registered into `model_reasoning`, the same as for a
+  localhost provider.
+- **Setup wizard.** After adding a local provider, the wizard auto-registers its
+  models and skips the free-tier prompt.
+- **Introspection.** `GET /v1/providers` reports `local` (the effective verdict)
+  and `local_explicit` (the configured flag, or `null` when the URL decided). The
+  admin API's provider view reports `local` (as stored), `local_effective`, and
+  `local_from_url`.
+
+`"local"` doesn't change `expose_to_virtual_models: false`. A provider that opts
+out of virtuals stays out of `llmproxy/local` too.
+
+**Setting it from the wizards.** Every add-provider path asks the question, and
+the default follows the URL: **on** for a localhost-style URL, **off** for
+anything else.
+
+- `llmproxy --setup` (terminal wizard). Both the template and manual paths ask
+  *"Treat this provider (all its models) as local?"* after the base URL. When
+  editing a provider that already has the flag, its current value is the default.
+- Web admin UI (`/admin`). There is a **Local provider** checkbox on "Add from
+  template" and on every provider card. On a new or blank card, the checkbox
+  follows the Base URL as you type until you click it.
+- `scripts/add_provider.sh` asks the same question after the base URL.
+
+All three write `"local"` to `config.json` **only when your answer differs from
+what the URL implies**. Accepting the default leaves the key out, so detection
+keeps following the URL if you edit it later. Unticking a localhost provider
+writes `"local": false`. Ticking a LAN provider writes `"local": true`. In the
+admin UI, setting the checkbox back to the URL default removes the key (the API
+accepts `"local": null` for this).
 
 #### Docker Model Runner
 
@@ -711,7 +786,8 @@ curl http://localhost:8080/v1/models/llmproxy/google__free | jq '._candidates'
 ```
 
 Eligibility: per-provider virtuals are advertised only for providers that are
-**enabled**, **non-local** (not `localhost` / `host.docker.internal` / `*.local`),
+**enabled**, **non-local** (not `localhost` / `host.docker.internal` / `*.local`,
+and not tagged `"local": true`; see [Tagging a provider as local](#tagging-a-provider-as-local--local)),
 and **not** opted out via `expose_to_virtual_models: false`. Each variant appears
 in `GET /v1/models` only when the provider actually has a backing model for that
 dimension. `llmproxy/<provider>__free` uses the same capacity-aware load
@@ -1293,6 +1369,8 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
 
       "model_filter": ["model-a", "model-b"],
 
+      "local": true,
+
       "protocol": "openai",
 
       "models_url": "https://.../catalog/models",
@@ -1485,6 +1563,11 @@ provider prefix).  It is not set by default in `config.example.json`.  Set it to
 `null` or omit it to permit all models from that provider.  It can be used as a
 manual allowlist, or as a fallback model list for providers whose `/v1/models`
 endpoint does not work (e.g. Cloudflare AI Gateway).
+
+`local` is an optional boolean that marks **every model of the provider** as
+local or not. If you leave it out, llmproxy decides from the `base_url`, so
+localhost-style URLs count as local. The full rules are in
+[Tagging a provider as local](#tagging-a-provider-as-local--local).
 
 The three `models_*` keys are **optional per-provider model-discovery
 overrides**, for providers that don't expose a standard OpenAI
@@ -4299,7 +4382,9 @@ It then lists every template from `llmproxy/providers.json`. Pick one by number,
 or type text (part of the key, name or URL, such as `hub` for AIHubMix) to narrow
 the list; a single match asks for confirmation, and Enter on its own shows the
 full list again. It then prompts for the provider name (the model-ID prefix), the
-base URL, any `{account_id}` / `{gateway_id}` substitutions, the API key (typed
+base URL, whether to treat the provider as local (default *yes* for a
+localhost-style URL, *no* otherwise; written as `"local"` only when your answer
+differs from that default), any `{account_id}` / `{gateway_id}` substitutions, the API key (typed
 hidden), and the config file path — defaulting to `$LLMPROXY_CONFIG` (local only)
 or `~/.config/llmproxy/config.json`, and offering to create it if missing.  It
 carries `protocol`, `models_url`, `models_id_field`, `models_keep_task`, `_note`
@@ -5341,8 +5426,9 @@ behaviour rather than the ones that would let you impersonate it: base URL,
 how many models it is currently serving, how many accounts it has, its
 `model_filter`, and the two switches that account for nearly every "why is this
 provider missing from my pool" question,
-`expose_to_virtual_models` and whether its base URL
-is local (local providers route via `llmproxy/local`, never `/free`).
+`expose_to_virtual_models` and whether the provider is local: `local`, which is
+the effective verdict from an explicit `"local"` flag or else the base URL, plus
+`local_explicit`. Local providers route via `llmproxy/local`, never `/free`.
 
 `/v1/config` reports the **effective** configuration, which is not the same as
 the contents of `config.json`. The five routing keys are merged from four layers
