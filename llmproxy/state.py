@@ -160,9 +160,23 @@ class SharedState(Protocol):
     @property
     def usage_since(self) -> str: ...
 
-    # — believed-free models observed reporting a cost —
+    # -- believed-free models observed reporting a cost --
     def flag_paid_free(self, key: str, cost: float, source: str) -> bool: ...
     def paid_free_flags(self) -> dict[str, dict]: ...
+
+    # -- monthly budget spend & billing reconciliation --
+    def record_monthly_spend(
+        self, month: str, provider: str, *,
+        computed_cost: float = 0.0, conservative_cost: float = 0.0,
+        unpriced_requests: int = 0, unpriced_tokens: int = 0,
+    ) -> None: ...
+    def monthly_spend_rows(self, month: str) -> dict[str, dict]: ...
+    def upsert_billing_reconcile(
+        self, month: str, provider: str, reported_cost: float | None, *,
+        currency: str = "usd", synced_at: float | None = None,
+        error: str | None = None, source: str = "",
+    ) -> None: ...
+    def billing_reconcile_rows(self, month: str) -> dict[str, dict]: ...
 
     # — saturation cooldowns —
     def mark_saturated(self, key: str, cooldown_s: float) -> None: ...
@@ -257,6 +271,10 @@ class InMemoryState:
 
         self._paid_free: dict[str, dict] = {}
         self._paid_free_lock = threading.Lock()
+
+        self._monthly_spend: dict[tuple[str, str], dict] = {}
+        self._billing_reconcile: dict[tuple[str, str], dict] = {}
+        self._billing_lock = threading.Lock()
 
         # key -> monotonic expiry
         self._saturation: dict[str, float] = {}
@@ -406,6 +424,76 @@ class InMemoryState:
     def paid_free_flags(self) -> dict[str, dict]:
         with self._paid_free_lock:
             return {k: dict(v) for k, v in self._paid_free.items()}
+
+    # -- monthly budget spend & billing reconciliation --
+
+    def record_monthly_spend(
+        self,
+        month: str,
+        provider: str,
+        *,
+        computed_cost: float = 0.0,
+        conservative_cost: float = 0.0,
+        unpriced_requests: int = 0,
+        unpriced_tokens: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._billing_lock:
+            row = self._monthly_spend.setdefault((month, provider), {
+                "computed_cost": 0.0,
+                "conservative_cost": 0.0,
+                "unpriced_requests": 0,
+                "unpriced_tokens": 0,
+                "updated_at": now,
+            })
+            row["computed_cost"] = round(row["computed_cost"] + max(0.0, float(computed_cost)), 10)
+            row["conservative_cost"] = round(row["conservative_cost"] + max(0.0, float(conservative_cost)), 10)
+            row["unpriced_requests"] += max(0, int(unpriced_requests))
+            row["unpriced_tokens"] += max(0, int(unpriced_tokens))
+            row["updated_at"] = now
+
+    def monthly_spend_rows(self, month: str) -> dict[str, dict]:
+        with self._billing_lock:
+            return {
+                prov: dict(row)
+                for (m, prov), row in self._monthly_spend.items()
+                if m == month
+            }
+
+    def upsert_billing_reconcile(
+        self,
+        month: str,
+        provider: str,
+        reported_cost: float | None,
+        *,
+        currency: str = "usd",
+        synced_at: float | None = None,
+        error: str | None = None,
+        source: str = "",
+    ) -> None:
+        now = time.time() if synced_at is None else float(synced_at)
+        with self._billing_lock:
+            existing = self._billing_reconcile.get((month, provider), {})
+            kept_cost = (
+                round(float(reported_cost), 10)
+                if reported_cost is not None
+                else existing.get("reported_cost")
+            )
+            self._billing_reconcile[(month, provider)] = {
+                "reported_cost": kept_cost,
+                "currency": currency,
+                "last_synced_at": now,
+                "last_error": error,
+                "source": source or existing.get("source", ""),
+            }
+
+    def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
+        with self._billing_lock:
+            return {
+                prov: dict(row)
+                for (m, prov), row in self._billing_reconcile.items()
+                if m == month
+            }
 
     # — saturation ————————————————————————————————————————————————————————
 
@@ -777,7 +865,7 @@ def reset_for_worker() -> None:
 # Cross-process implementation
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 7
+_SCHEMA_VERSION = 8
 
 # The tables this backend owns so far. Everything not listed here still falls
 # through to the in-process storage inherited from InMemoryState, which is
@@ -886,6 +974,28 @@ CREATE TABLE IF NOT EXISTS lease (
   holder      TEXT NOT NULL,
   acquired_at REAL NOT NULL,
   expires_at  REAL NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS monthly_spend (
+  month             TEXT NOT NULL,
+  provider          TEXT NOT NULL,
+  computed_cost     REAL NOT NULL DEFAULT 0.0,
+  conservative_cost REAL NOT NULL DEFAULT 0.0,
+  unpriced_requests INTEGER NOT NULL DEFAULT 0,
+  unpriced_tokens   INTEGER NOT NULL DEFAULT 0,
+  updated_at        REAL NOT NULL,
+  PRIMARY KEY (month, provider)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS billing_reconcile (
+  month          TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  reported_cost  REAL,
+  currency       TEXT NOT NULL DEFAULT 'usd',
+  last_synced_at REAL,
+  last_error     TEXT,
+  source         TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (month, provider)
 ) WITHOUT ROWID;
 """
 
@@ -1626,6 +1736,101 @@ class SqliteState(InMemoryState):
             }
             for r in self._conn().execute(
                 "SELECT key, cost, source, n FROM paid_free").fetchall()
+        }
+
+    # -- monthly budget spend & billing reconciliation --
+
+    def record_monthly_spend(
+        self,
+        month: str,
+        provider: str,
+        *,
+        computed_cost: float = 0.0,
+        conservative_cost: float = 0.0,
+        unpriced_requests: int = 0,
+        unpriced_tokens: int = 0,
+    ) -> None:
+        self._write([(
+            "INSERT INTO monthly_spend("
+            "  month, provider, computed_cost, conservative_cost,"
+            "  unpriced_requests, unpriced_tokens, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(month, provider) DO UPDATE SET "
+            "  computed_cost = ROUND(computed_cost + excluded.computed_cost, 10), "
+            "  conservative_cost = ROUND(conservative_cost + excluded.conservative_cost, 10), "
+            "  unpriced_requests = unpriced_requests + excluded.unpriced_requests, "
+            "  unpriced_tokens = unpriced_tokens + excluded.unpriced_tokens, "
+            "  updated_at = excluded.updated_at",
+            (
+                month,
+                provider,
+                max(0.0, float(computed_cost)),
+                max(0.0, float(conservative_cost)),
+                max(0, int(unpriced_requests)),
+                max(0, int(unpriced_tokens)),
+                time.time(),
+            ),
+        )])
+
+    def monthly_spend_rows(self, month: str) -> dict[str, dict]:
+        rows = self._conn().execute(
+            "SELECT provider, computed_cost, conservative_cost, "
+            "unpriced_requests, unpriced_tokens, updated_at "
+            "FROM monthly_spend WHERE month = ?",
+            (month,),
+        ).fetchall()
+        return {
+            r["provider"]: {
+                "computed_cost": r["computed_cost"],
+                "conservative_cost": r["conservative_cost"],
+                "unpriced_requests": r["unpriced_requests"],
+                "unpriced_tokens": r["unpriced_tokens"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        }
+
+    def upsert_billing_reconcile(
+        self,
+        month: str,
+        provider: str,
+        reported_cost: float | None,
+        *,
+        currency: str = "usd",
+        synced_at: float | None = None,
+        error: str | None = None,
+        source: str = "",
+    ) -> None:
+        now = time.time() if synced_at is None else float(synced_at)
+        rep = round(float(reported_cost), 10) if reported_cost is not None else None
+        self._write([(
+            "INSERT INTO billing_reconcile("
+            "  month, provider, reported_cost, currency, last_synced_at, last_error, source"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(month, provider) DO UPDATE SET "
+            "  reported_cost = COALESCE(excluded.reported_cost, billing_reconcile.reported_cost), "
+            "  currency = excluded.currency, "
+            "  last_synced_at = excluded.last_synced_at, "
+            "  last_error = excluded.last_error, "
+            "  source = CASE WHEN excluded.source != '' THEN excluded.source ELSE billing_reconcile.source END",
+            (month, provider, rep, currency, now, error, source),
+        )])
+
+    def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
+        rows = self._conn().execute(
+            "SELECT provider, reported_cost, currency, last_synced_at, last_error, source "
+            "FROM billing_reconcile WHERE month = ?",
+            (month,),
+        ).fetchall()
+        return {
+            r["provider"]: {
+                "reported_cost": r["reported_cost"],
+                "currency": r["currency"],
+                "last_synced_at": r["last_synced_at"],
+                "last_error": r["last_error"],
+                "source": r["source"],
+            }
+            for r in rows
         }
 
     # — diagnostics ———————————————————————————————————————————————————————

@@ -84,6 +84,7 @@ from flask import (
 )
 
 from . import USER_AGENT, __version__, caching
+from . import billing as _billing
 from . import fusion as _fusion
 from . import route_report as _route_report
 from . import stream_normalize as _stream_normalize
@@ -907,6 +908,73 @@ def _react_to_cost_observed_async() -> None:
     threading.Thread(target=_run, daemon=True, name="cost-observed-react").start()
 
 
+_budget_alerted: set[tuple[str, str, str]] = set()
+_budget_alerted_lock = threading.Lock()
+
+
+def _is_paid_call(
+    provider_name: str,
+    provider_cfg: dict | None,
+    upstream_model: str | None,
+    config: dict,
+) -> bool:
+    """Return True if routing to *provider_name* / *upstream_model* may incur spend."""
+    if isinstance(provider_cfg, dict) and is_local_provider(provider_cfg):
+        return False
+    if upstream_model and _is_model_free(provider_name, upstream_model, config):
+        return False
+    return True
+
+
+def _maybe_log_budget_alert(status: dict) -> None:
+    """Log once per (month, provider, level) when a warn or hard budget threshold is reached."""
+    if status.get("exceeded"):
+        level = "exceeded"
+    elif status.get("warning"):
+        level = "warning"
+    else:
+        return
+    key = (str(status.get("month") or ""), str(status.get("provider") or ""), level)
+    with _budget_alerted_lock:
+        if key in _budget_alerted:
+            return
+        _budget_alerted.add(key)
+    if level == "exceeded":
+        logger.warning(
+            "[budget] provider '%s' exceeded monthly budget $%.2f (spend $%.4f for %s)",
+            status["provider"], status["limit_usd"], status["spend_usd"], status["month"],
+        )
+    else:
+        logger.warning(
+            "[budget] provider '%s' reached %.1f%% of monthly budget $%.2f (spend $%.4f for %s)",
+            status["provider"], status.get("percent") or 0.0,
+            status["limit_usd"], status["spend_usd"], status["month"],
+        )
+
+
+def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dict | None:
+    """Evaluate budget status if *provider_cfg* defines monthly_budget_usd, else None."""
+    if not isinstance(provider_cfg, dict) or provider_monthly_budget(provider_cfg) is None:
+        return None
+    return _billing.evaluate_provider_budget(provider_name, provider_cfg, get_backend())
+
+
+def _enforce_provider_budget(
+    provider_name: str,
+    provider_cfg: dict | None,
+    upstream_model: str | None,
+    config: dict,
+) -> Response | None:
+    """Return an HTTP 402 Response when a paid request exceeds the provider's budget."""
+    if not _is_paid_call(provider_name, provider_cfg, upstream_model, config):
+        return None
+    status = _check_provider_budget(provider_name, provider_cfg)
+    if status is not None and status["exceeded"]:
+        _maybe_log_budget_alert(status)
+        return _error_body_response(_billing.budget_exceeded_error_body(status), 402)
+    return None
+
+
 def _record_usage(
     provider_name: str,
     upstream_model: str,
@@ -969,6 +1037,25 @@ def _record_usage(
         cache_read=cache_read, cache_creation=cache_creation,
         unpriced=is_unpriced_paid,
     )
+    if usage and (
+        is_unpriced_paid
+        or (not is_local and (not is_free or (source == "provider" and cost > 0)))
+    ):
+        conservative = _billing.estimate_conservative_cost(usage) if is_unpriced_paid else 0.0
+        computed = cost if (source != "unknown" and cost > 0) else 0.0
+        get_backend().record_monthly_spend(
+            _billing.current_month_utc(),
+            provider_name,
+            computed_cost=computed,
+            conservative_cost=conservative,
+            unpriced_requests=1 if is_unpriced_paid else 0,
+            unpriced_tokens=total if is_unpriced_paid else 0,
+        )
+        b_status = _check_provider_budget(
+            provider_name, prov_cfg if isinstance(prov_cfg, dict) else None,
+        )
+        if b_status is not None:
+            _maybe_log_budget_alert(b_status)
     _invalidate_snapshot()
 
     if usage and cost > 0:
@@ -7550,12 +7637,26 @@ def _proxy_cycling_non_streaming(
     total = len(candidates)
     last: Response | None = None
     _attempted: list[tuple[str, str, int | None]] = []
+    budget_blocked: list[dict] = []
+    cfg_for_budget = config if config is not None else load_config()
+    tried_idx = 0
     for idx, (provider_name, provider_cfg, upstream_model) in enumerate(candidates):
+        if _is_paid_call(provider_name, provider_cfg, upstream_model, cfg_for_budget):
+            b_status = _check_provider_budget(provider_name, provider_cfg)
+            if b_status is not None and b_status["exceeded"]:
+                _maybe_log_budget_alert(b_status)
+                budget_blocked.append(b_status)
+                logger.warning(
+                    "  [%s] skipping %s/%s: monthly budget exceeded ($%.4f / $%.2f)",
+                    label, provider_name, upstream_model, b_status["spend_usd"], b_status["limit_usd"],
+                )
+                continue
         # The first candidate always gets its attempt: an already-tight budget
         # must never produce a 503 with zero upstream calls made.
-        attempt_timeout = candidate_timeout if idx == 0 else _timeout_for_candidate(
+        attempt_timeout = candidate_timeout if tried_idx == 0 else _timeout_for_candidate(
             deadline, candidate_timeout
         )
+        tried_idx += 1
         if attempt_timeout is None:
             logger.warning(
                 "  [%s] cycle deadline reached after %d candidate(s); returning the last error",
@@ -7694,6 +7795,8 @@ def _proxy_cycling_non_streaming(
         last = resp
 
     if last is None:
+        if budget_blocked:
+            return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]), 402)
         return _error(f"No '{label}' models available.", status=503)
     if last.status_code < 400:
         # A 200 that failed a content check (a forced tool call that never came,
@@ -7756,16 +7859,30 @@ def _proxy_cycling_streaming(
     last_error: tuple[bytes, int, str] | None = None
     _attempted: list[tuple[str, str, int | None]] = []
     _last_detail: str = ""
+    budget_blocked: list[dict] = []
+    cfg_for_budget = config if config is not None else load_config()
+    tried_idx = 0
 
     for idx, (provider_name, provider_cfg, upstream_model) in enumerate(candidates):
+        if _is_paid_call(provider_name, provider_cfg, upstream_model, cfg_for_budget):
+            b_status = _check_provider_budget(provider_name, provider_cfg)
+            if b_status is not None and b_status["exceeded"]:
+                _maybe_log_budget_alert(b_status)
+                budget_blocked.append(b_status)
+                logger.warning(
+                    "  [%s] skipping %s/%s: monthly budget exceeded ($%.4f / $%.2f)",
+                    label, provider_name, upstream_model, b_status["spend_usd"], b_status["limit_usd"],
+                )
+                continue
         # As on the non-streaming path, candidate 0 always gets its attempt.
         # Note the deadline bounds time-to-*commit*, not stream duration: once a
         # stream is committed below, the generator runs for as long as the model
         # talks. A twenty-minute legitimate generation must not be killed by a
         # routing budget.
-        attempt_timeout = candidate_timeout if idx == 0 else _timeout_for_candidate(
+        attempt_timeout = candidate_timeout if tried_idx == 0 else _timeout_for_candidate(
             deadline, candidate_timeout
         )
+        tried_idx += 1
         if attempt_timeout is None:
             logger.warning(
                 "  [%s] cycle deadline reached after %d candidate(s); returning the last error",
@@ -8162,6 +8279,8 @@ def _proxy_cycling_streaming(
         return _error_body_response(
             _exhausted_pool_body(label, _attempted, _last_detail), 502
         )
+    if budget_blocked:
+        return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]), 402)
     return _error(f"All '{label}' model candidates failed or are unavailable.", status=503)
 
 
@@ -11298,6 +11417,10 @@ def _proxy_endpoint(
         if err is not None:
             return err
 
+        budget_err = _enforce_provider_budget(provider_name, provider_cfg, upstream_model, config)
+        if budget_err is not None:
+            return budget_err
+
         logger.info("  provider=%s  model=%s", provider_name, upstream_model)
         # A pinned request names its own model, but reporting it anyway means a
         # client never has to branch on whether it asked for a virtual or a real
@@ -11506,6 +11629,10 @@ def embeddings() -> Response:
     if err is not None:
         return err
 
+    budget_err = _enforce_provider_budget(provider_name, provider_cfg, upstream_model, config)
+    if budget_err is not None:
+        return budget_err
+
     timeout = config.get("server", {}).get("request_timeout", 120)
     upstream_payload = {**payload, "model": upstream_model}
     resp = _proxy_request("embeddings", provider_name, provider_cfg, upstream_payload, timeout)
@@ -11560,6 +11687,10 @@ def systemone() -> Response:
             "serves TypeSafe Jev models (e.g. 'typesafe/jev-latest').",
             status=400, code="invalid_request_error",
         )
+
+    budget_err = _enforce_provider_budget(provider_name, provider_cfg, upstream_model, config)
+    if budget_err is not None:
+        return budget_err
 
     timeout = config.get("server", {}).get("request_timeout", 120)
     upstream_payload = {**payload, "model": upstream_model}
@@ -11701,6 +11832,13 @@ def usage_stats() -> Response:
     reports only the requests it served. Resets on restart or POST /v1/usage/reset.
     """
     return jsonify(_build_usage_report())
+
+
+@app.route("/v1/budget", methods=["GET"])
+@app.route("/budget", methods=["GET"])
+def budget_status() -> Response:
+    """Report per-provider monthly budget status, spend, and warn/exceeded state."""
+    return jsonify(_billing.build_budget_report(load_config(), get_backend()))
 
 
 @app.route("/v1/failures", methods=["GET"])
@@ -12038,6 +12176,15 @@ def passthrough(subpath: str) -> Response:
                 "or '?provider=<name>' as a query parameter.",
                 status=400,
             )
+
+        budget_err = _enforce_provider_budget(
+            provider_name,
+            provider_cfg,
+            upstream_model if model_full else None,
+            config,
+        )
+        if budget_err is not None:
+            return budget_err
 
         is_streaming = payload.get("stream", False)
         if is_streaming:
