@@ -148,20 +148,54 @@ def test_reasoning_values_are_valid(pkey):
 
 
 def test_pricing_block_shape():
-    """The top-level pricing block: '<provider>/<model>' → two non-negative
-    per-token costs. Guards the loadbalanced paid-tier ranking input."""
+    """The top-level pricing block: '<provider>/<model>' -> non-negative
+    per-token costs (required input/output, optional cache read/creation).
+    Guards the loadbalanced paid-tier ranking and runtime cost accounting."""
     pricing = SIDE.get("pricing", {})
     assert isinstance(pricing, dict)
+    required = {"input_cost_per_token", "output_cost_per_token"}
+    allowed = required | {"cache_read_input_token_cost", "cache_creation_input_token_cost"}
     for key, val in pricing.items():
         assert isinstance(key, str) and "/" in key, f"bad pricing key {key!r}"
         assert key == key.lower(), f"pricing key not lowercased: {key!r}"
-        assert set(val.keys()) == {"input_cost_per_token", "output_cost_per_token"}, (
-            f"{key} pricing keys {set(val.keys())} unexpected"
-        )
+        assert required.issubset(val.keys()), f"{key} pricing missing required keys: {set(val.keys())}"
+        assert set(val.keys()).issubset(allowed), f"{key} pricing keys {set(val.keys())} unexpected"
         for k, v in val.items():
             assert isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0, (
                 f"{key}.{k} must be a non-negative number, got {v!r}"
             )
+
+
+def test_pricing_overrides_block_shape():
+    """Hand-maintained pricing_overrides carry explicit cache-aware rates plus
+    source_url and source_date, and cover recent flagship first-party models."""
+    overrides = SIDE.get("pricing_overrides", {})
+    assert isinstance(overrides, dict)
+    expected_models = {
+        "openai/gpt-6.2-sol",
+        "openai/gpt-6-astra",
+        "openai/gpt-6-luna",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-haiku-5-5",
+        "anthropic/claude-sonnet-5-5",
+    }
+    assert expected_models.issubset(overrides.keys())
+    price_fields = (
+        "input_cost_per_token",
+        "cache_read_input_token_cost",
+        "cache_creation_input_token_cost",
+        "output_cost_per_token",
+    )
+    for key, val in overrides.items():
+        assert isinstance(key, str) and "/" in key and key == key.lower()
+        assert isinstance(val, dict)
+        for field in price_fields:
+            assert field in val, f"{key} override missing {field}"
+            v = val[field]
+            assert isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+        assert isinstance(val.get("source_url"), str) and val["source_url"].startswith("https://")
+        assert isinstance(val.get("source_date"), str) and len(val["source_date"]) == 10
 
 
 @pytest.mark.parametrize("pkey", list(SIDE["providers"].keys()))

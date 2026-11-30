@@ -4523,6 +4523,12 @@ def _promotion_body(report: dict) -> str:
             for mid in ids:
                 override_lines.append(f"* `{mid}`: removed because the provider retired it.")
     if not report.get("total"):
+        unpriced = report.get("unpriced_first_party") or []
+        if unpriced:
+            override_lines += [
+                "", "### Paid first-party models with no price", "",
+                *(f"* `{mid}`" for mid in unpriced),
+            ]
         return "\n".join(override_lines)
     order = ("curated", "observed", "family", "inferred")
     meaning = {
@@ -4573,6 +4579,17 @@ def _promotion_body(report: dict) -> str:
         lines.append("Not promoted, because they are not providers this repo ships: "
                      + ", ".join(f"`{p}`" for p in sorted(report["skipped_providers"]))
                      + ".")
+    if report.get("unpriced_first_party"):
+        lines.append("")
+        lines.append("### Paid first-party models with no price")
+        lines.append("")
+        lines.append(
+            "These `openai/` / `anthropic/` models had no matching entry in "
+            "`pricing` or `pricing_overrides`:"
+        )
+        lines.append("")
+        for mid in report["unpriced_first_party"]:
+            lines.append(f"* `{mid}`")
     return "\n".join(lines + override_lines)
 
 
@@ -4657,6 +4674,28 @@ def _maybe_open_providers_pr(config: dict, providers_text: str, example_text: st
                         promotion["total"])
     except Exception as exc:  # noqa: BLE001 — a PR without promotion beats no PR
         logger.warning("[providers-pr] could not promote sidecar facts: %s", exc)
+
+    try:
+        from scripts.update_free_models import (
+            FIRST_PARTY_PROVIDERS,
+            find_unpriced_first_party_models,
+        )
+        observed_fp: dict[str, set[str]] = {}
+        for row_key, _snap in get_backend().usage_rows():
+            prov_name, _, mid = _split_usage_key(row_key)
+            if prov_name in FIRST_PARTY_PROVIDERS and mid:
+                observed_fp.setdefault(prov_name, set()).add(mid)
+        unpriced_fp = find_unpriced_first_party_models(
+            json.loads(providers_text), observed_models=observed_fp
+        )
+        if unpriced_fp:
+            promotion["unpriced_first_party"] = unpriced_fp
+            logger.warning(
+                "[providers-pr] %d paid first-party model(s) have no pricing: %s",
+                len(unpriced_fp), ", ".join(unpriced_fp),
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[providers-pr] unpriced first-party check skipped: %s", exc)
 
     files = {"llmproxy/providers.json": providers_text}
     if example_text is not None:
