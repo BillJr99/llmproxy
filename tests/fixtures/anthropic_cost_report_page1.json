@@ -1,0 +1,22 @@
+{
+  "has_more": true,
+  "next_page": "page_ant_2",
+  "data": [
+    {
+      "starting_at": "2026-11-01T00:00:00Z",
+      "ending_at": "2026-11-02T00:00:00Z",
+      "results": [
+        {
+          "amount": "1234.5",
+          "currency": "USD",
+          "model": "claude-opus-5-5"
+        },
+        {
+          "amount": "165.5",
+          "currency": "USD",
+          "model": "claude-sonnet-5-5"
+        }
+      ]
+    }
+  ]
+}

@@ -3171,7 +3171,41 @@ _JOB_TTLS: dict[str, float] = {
     "providers-pr": 10 * 60,
     "cost-observed-react": 10 * 60,
     "config-routing-migration": 5 * 60,
+    "billing-reconcile": 5 * 60,
 }
+
+_BILLING_RECONCILE_INTERVAL_S = 15 * 60
+_last_billing_reconcile: float = 0.0
+_billing_reconcile_lock = threading.Lock()
+
+
+def _maybe_fire_billing_reconcile(config: dict) -> None:
+    """Reconcile monthly billing in a lease-guarded background thread when admin keys exist."""
+    global _last_billing_reconcile
+    providers = config.get("providers") or {}
+    if not any(
+        isinstance(pcfg, dict) and bool(provider_admin_api_key(pcfg))
+        for pcfg in providers.values()
+    ):
+        return
+    now = time.monotonic()
+    with _billing_reconcile_lock:
+        if _last_billing_reconcile > 0.0 and (now - _last_billing_reconcile) < _BILLING_RECONCILE_INTERVAL_S:
+            return
+        token = _claim_job("billing-reconcile")
+        if token is None:
+            return
+        _last_billing_reconcile = now
+
+    def _run() -> None:
+        try:
+            _billing.reconcile_all_providers(load_config(), get_backend())
+        except Exception as exc:  # noqa: BLE001 - background poller must never raise
+            logger.warning("[billing] background reconcile failed: %s", type(exc).__name__)
+        finally:
+            _release_job("billing-reconcile", token)
+
+    threading.Thread(target=_run, daemon=True, name="billing-reconcile").start()
 
 
 def _claim_job(job: str) -> str | None:
@@ -3241,6 +3275,9 @@ def _maybe_fire_interval_probes(config_path: str | None = None) -> None:
 
     # PR creation interval — independent of startup flags.
     _maybe_fire_pr_if_due(config, config_path)
+
+    # Monthly billing reconciliation -- skips when no provider configures admin_api_key.
+    _maybe_fire_billing_reconcile(config)
 
 
 # Canonical value lives in config.DEFAULT_FREE_TIER_CONFIG so the runtime
@@ -11839,6 +11876,13 @@ def usage_stats() -> Response:
 def budget_status() -> Response:
     """Report per-provider monthly budget status, spend, and warn/exceeded state."""
     return jsonify(_billing.build_budget_report(load_config(), get_backend()))
+
+
+@app.route("/v1/billing", methods=["GET"])
+@app.route("/billing", methods=["GET"])
+def billing_report() -> Response:
+    """Report computed vs provider-reconciled monthly spend without exposing keys."""
+    return jsonify(_billing.build_billing_report(load_config(), get_backend()))
 
 
 @app.route("/v1/failures", methods=["GET"])
