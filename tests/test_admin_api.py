@@ -417,8 +417,18 @@ def test_routing_metadata_never_lists_a_normalized_join_key(client, cfg_path):
     from llmproxy import server
     server._reset_routing_sidecar_cache()
 
-    ids = [r["id"] for r in
-           client.get("/admin/api/routing-metadata?limit=500").get_json()["models"]]
+    # The page is capped at 500 rows and sorted by id, so the bundled catalog
+    # growing past 500 models pushes a "groq/..." row off the first page. Pull
+    # every page so the check does not depend on how big providers.json is.
+    ids = []
+    offset = 0
+    while True:
+        body = client.get(
+            f"/admin/api/routing-metadata?limit=500&offset={offset}").get_json()
+        ids += [r["id"] for r in body["models"]]
+        offset += 500
+        if offset >= body["total"]:
+            break
     assert "aionlabsaion30mini" not in ids
     assert "llama3370b" not in ids
     # An id a person typed by hand is still listed, even with no route yet.
