@@ -1,0 +1,17 @@
+{
+  "has_more": false,
+  "next_page": null,
+  "data": [
+    {
+      "starting_at": "2026-11-02T00:00:00Z",
+      "ending_at": "2026-11-03T00:00:00Z",
+      "results": [
+        {
+          "amount": "450",
+          "currency": "USD",
+          "model": "claude-haiku-5-5"
+        }
+      ]
+    }
+  ]
+}

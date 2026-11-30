@@ -1,15 +1,22 @@
-"""Per-provider monthly budget tracking and enforcement helpers."""
+"""Per-provider monthly budget tracking, enforcement, and billing reconciliation."""
 
 from __future__ import annotations
 
 import datetime
 import time
+import urllib.parse
+from decimal import Decimal
+
+import requests
 
 from .config import (
     DEFAULT_BUDGET_WARN_FRACTION,
+    provider_admin_api_key,
+    provider_base_url,
     provider_budget_warn_fraction,
     provider_monthly_budget,
 )
+from .dialects.anthropic import ANTHROPIC_VERSION
 
 # Conservative fallback rates ($15/1M input, $75/1M output) used to guard budgets
 # against unpriced paid models so unknown-cost traffic cannot bypass spend caps.
@@ -167,3 +174,300 @@ def build_budget_report(
         "month": m,
         "providers": providers,
     }
+
+
+def month_time_bounds_utc(month: str) -> tuple[int, int, str, str]:
+    """Return ``(start_epoch, end_epoch, start_iso, end_iso)`` for ``YYYY-MM`` UTC."""
+    year_s, month_s = month.split("-", 1)
+    year = int(year_s)
+    mon = int(month_s)
+    start_dt = datetime.datetime(year, mon, 1, 0, 0, 0, tzinfo=datetime.UTC)
+    if mon == 12:
+        end_dt = datetime.datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=datetime.UTC)
+    else:
+        end_dt = datetime.datetime(year, mon + 1, 1, 0, 0, 0, tzinfo=datetime.UTC)
+    return (
+        int(start_dt.timestamp()),
+        int(end_dt.timestamp()),
+        start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+
+
+def _api_origin(base_url: str, default_origin: str) -> str:
+    parsed = urllib.parse.urlsplit((base_url or "").strip())
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return default_origin
+
+
+def _billing_kind(provider_name: str, provider_cfg: dict | None) -> str | None:
+    cfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    pname = (provider_name or "").strip().lower()
+    if pname in ("openai", "anthropic"):
+        return pname
+    proto = str(cfg.get("protocol") or "").strip().lower()
+    if proto == "anthropic":
+        return "anthropic"
+    url = (provider_base_url(cfg) or "").lower()
+    if "anthropic.com" in url:
+        return "anthropic"
+    if "api.openai.com" in url:
+        return "openai"
+    return None
+
+
+def _sanitize_error(exc: Exception, secrets: tuple[str, ...]) -> str:
+    msg = str(exc) or type(exc).__name__
+    for s in secrets:
+        if s:
+            msg = msg.replace(s, "[REDACTED]")
+    if len(msg) > 240:
+        msg = msg[:237] + "..."
+    return f"{type(exc).__name__}: {msg}"
+
+
+def fetch_openai_month_costs(
+    admin_api_key: str,
+    *,
+    base_url: str = "https://api.openai.com",
+    month: str | None = None,
+    http_get=requests.get,
+    timeout: int = 20,
+) -> dict:
+    """Query OpenAI ``GET /v1/organization/costs`` with pagination and sum USD spend."""
+    m = month or current_month_utc()
+    start_ts, end_ts, _, _ = month_time_bounds_utc(m)
+    origin = _api_origin(base_url, "https://api.openai.com")
+    url = f"{origin}/v1/organization/costs"
+    headers = {"Authorization": f"Bearer {admin_api_key}"}
+
+    total = Decimal("0")
+    currency = "usd"
+    buckets = 0
+    pages = 0
+    page: str | None = None
+
+    for _ in range(50):
+        params: dict = {
+            "start_time": start_ts,
+            "end_time": end_ts,
+            "bucket_width": "1d",
+            "limit": 31,
+        }
+        if page:
+            params["page"] = page
+        resp = http_get(url, headers=headers, params=params, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        pages += 1
+        for bucket in payload.get("data") or []:
+            buckets += 1
+            for res in bucket.get("results") or []:
+                amt = res.get("amount") or {}
+                if amt.get("value") is not None:
+                    total += Decimal(str(amt["value"]))
+                if amt.get("currency"):
+                    currency = str(amt["currency"]).lower()
+        if payload.get("has_more") and payload.get("next_page"):
+            page = str(payload["next_page"])
+        else:
+            break
+
+    return {
+        "reported_usd": float(total.quantize(Decimal("0.00000001"))),
+        "currency": currency,
+        "source": "openai:/v1/organization/costs",
+        "buckets": buckets,
+        "pages": pages,
+    }
+
+
+def fetch_anthropic_month_costs(
+    admin_api_key: str,
+    *,
+    base_url: str = "https://api.anthropic.com",
+    month: str | None = None,
+    http_get=requests.get,
+    timeout: int = 20,
+) -> dict:
+    """Query Anthropic ``GET /v1/organizations/cost_report`` (amounts in USD cents)."""
+    m = month or current_month_utc()
+    _, _, start_iso, end_iso = month_time_bounds_utc(m)
+    origin = _api_origin(base_url, "https://api.anthropic.com")
+    url = f"{origin}/v1/organizations/cost_report"
+    headers = {
+        "x-api-key": admin_api_key,
+        "anthropic-version": ANTHROPIC_VERSION,
+    }
+
+    total = Decimal("0")
+    currency = "usd"
+    buckets = 0
+    pages = 0
+    page: str | None = None
+
+    for _ in range(50):
+        params: dict = {
+            "starting_at": start_iso,
+            "ending_at": end_iso,
+            "bucket_width": "1d",
+            "limit": 31,
+        }
+        if page:
+            params["page"] = page
+        resp = http_get(url, headers=headers, params=params, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json() or {}
+        pages += 1
+        for bucket in payload.get("data") or []:
+            buckets += 1
+            for res in bucket.get("results") or []:
+                if res.get("amount") is not None:
+                    # Anthropic reports cost_report amounts as decimal strings in USD cents.
+                    total += Decimal(str(res["amount"])) / Decimal("100")
+                if res.get("currency"):
+                    currency = str(res["currency"]).lower()
+        if payload.get("has_more") and payload.get("next_page"):
+            page = str(payload["next_page"])
+        else:
+            break
+
+    return {
+        "reported_usd": float(total.quantize(Decimal("0.00000001"))),
+        "currency": currency,
+        "source": "anthropic:/v1/organizations/cost_report",
+        "buckets": buckets,
+        "pages": pages,
+    }
+
+
+def reconcile_provider_billing(
+    provider_name: str,
+    provider_cfg: dict | None,
+    state,
+    *,
+    month: str | None = None,
+    http_get=requests.get,
+    timeout: int = 20,
+) -> dict | None:
+    """Poll billing API for *provider_name* if admin_api_key is set and persist result."""
+    cfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    admin_key = provider_admin_api_key(cfg)
+    if not admin_key:
+        return None
+    kind = _billing_kind(provider_name, cfg)
+    if kind is None:
+        return None
+
+    m = month or current_month_utc()
+    base = provider_base_url(cfg)
+    source = (
+        "openai:/v1/organization/costs"
+        if kind == "openai"
+        else "anthropic:/v1/organizations/cost_report"
+    )
+    try:
+        if kind == "openai":
+            res = fetch_openai_month_costs(
+                admin_key, base_url=base, month=m, http_get=http_get, timeout=timeout,
+            )
+        else:
+            res = fetch_anthropic_month_costs(
+                admin_key, base_url=base, month=m, http_get=http_get, timeout=timeout,
+            )
+        if state is not None:
+            state.upsert_billing_reconcile(
+                m,
+                provider_name,
+                res["reported_usd"],
+                currency=res["currency"],
+                error=None,
+                source=res["source"],
+            )
+        return res
+    except Exception as exc:  # noqa: BLE001 - reconcile must never raise out of pollers
+        safe_err = _sanitize_error(exc, (admin_key, provider_admin_api_key(cfg)))
+        if state is not None:
+            state.upsert_billing_reconcile(
+                m,
+                provider_name,
+                None,
+                error=safe_err,
+                source=source,
+            )
+        return {"error": safe_err, "source": source}
+
+
+def reconcile_all_providers(
+    config: dict,
+    state,
+    *,
+    month: str | None = None,
+    http_get=requests.get,
+    timeout: int = 20,
+) -> dict[str, dict]:
+    """Reconcile billing for all providers configured with an admin_api_key."""
+    m = month or current_month_utc()
+    results: dict[str, dict] = {}
+    for name, pcfg in (config.get("providers") or {}).items():
+        if not isinstance(pcfg, dict) or not provider_admin_api_key(pcfg):
+            continue
+        res = reconcile_provider_billing(
+            name, pcfg, state, month=m, http_get=http_get, timeout=timeout,
+        )
+        if res is not None:
+            results[name] = res
+    return results
+
+
+def build_billing_report(
+    config: dict,
+    state,
+    *,
+    month: str | None = None,
+) -> dict:
+    """Build the JSON payload for GET /v1/billing without ever exposing admin keys."""
+    m = month or current_month_utc()
+    providers_cfg = config.get("providers") or {}
+    spend_rows = state.monthly_spend_rows(m) if state is not None else {}
+    rec_rows = state.billing_reconcile_rows(m) if state is not None else {}
+    names = sorted(set(providers_cfg.keys()) | set(spend_rows.keys()) | set(rec_rows.keys()))
+
+    providers: dict[str, dict] = {}
+    for name in names:
+        cfg = providers_cfg.get(name) if isinstance(providers_cfg.get(name), dict) else {}
+        s_row = spend_rows.get(name)
+        r_row = rec_rows.get(name) or {}
+        combined = effective_provider_spend(s_row, r_row)
+        budget = evaluate_provider_budget(name, cfg, state, month=m)
+        reported = combined["reported_usd"]
+        computed = combined["computed_usd"]
+        delta = round(reported - computed, 6) if reported is not None else None
+        providers[name] = {
+            "provider": name,
+            "reconciliation_enabled": bool(provider_admin_api_key(cfg) and _billing_kind(name, cfg)),
+            "computed_usd": computed,
+            "conservative_unpriced_usd": combined["conservative_unpriced_usd"],
+            "reported_usd": reported,
+            "effective_usd": combined["effective_usd"],
+            "delta_usd": delta,
+            "unpriced_requests": combined["unpriced_requests"],
+            "unpriced_tokens": combined["unpriced_tokens"],
+            "last_synced_at": r_row.get("last_synced_at"),
+            "last_error": r_row.get("last_error"),
+            "source": r_row.get("source") or None,
+            "budget": {
+                "limit_usd": budget["limit_usd"],
+                "warn_fraction": budget["warn_fraction"],
+                "percent": budget["percent"],
+                "status": budget["status"],
+                "exceeded": budget["exceeded"],
+            },
+        }
+    return {
+        "object": "llmproxy.billing",
+        "month": m,
+        "providers": providers,
+    }
+
