@@ -391,12 +391,13 @@ def _normalize_limits(raw: dict) -> dict:
 
 
 def _normalize_pricing(raw: dict | None) -> dict | None:
-    """Validate a per-token pricing record into the canonical 2-key shape.
+    """Validate a per-token pricing record (required input/output + optional cache rates).
 
-    Returns ``{input_cost_per_token, output_cost_per_token}`` with non-negative
-    floats, or None when *raw* is missing/malformed or both prices are zero
-    (zero cost belongs in believed_free, not the paid pricing block). Bools are
-    rejected (``True`` is an int subclass).
+    Returns ``{input_cost_per_token, output_cost_per_token}`` (plus optional
+    ``cache_read_input_token_cost`` / ``cache_creation_input_token_cost``) with
+    non-negative floats, or None when *raw* is missing/malformed or both base
+    prices are zero (zero cost belongs in believed_free, not the paid pricing
+    block). Bools are rejected (``True`` is an int subclass).
     """
     if not isinstance(raw, dict):
         return None
@@ -409,6 +410,10 @@ def _normalize_pricing(raw: dict | None) -> dict | None:
             out[k] = float(v)
     if out["input_cost_per_token"] == 0.0 and out["output_cost_per_token"] == 0.0:
         return None
+    for k in ("cache_read_input_token_cost", "cache_creation_input_token_cost"):
+        v = raw.get(k)
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and v >= 0:
+            out[k] = float(v)
     return out
 
 
@@ -670,6 +675,54 @@ def _collect_source_pricing(updates: dict) -> dict[str, dict]:
         for model_id, price in change.get("pricing", {}).items():
             out[model_id.lower()] = price
     return out
+
+
+FIRST_PARTY_PROVIDERS: tuple[str, ...] = ("openai", "anthropic")
+
+
+def find_unpriced_first_party_models(
+    sidecar: dict,
+    observed_models: dict[str, set[str] | list[str]] | None = None,
+    first_party: tuple[str, ...] = FIRST_PARTY_PROVIDERS,
+) -> list[str]:
+    """Return sorted paid first-party ``provider/model`` ids with no pricing match.
+
+    Scans models declared on each first-party provider in *sidecar* (excluding
+    ``believed_free``) plus any runtime/discovered *observed_models* and checks
+    whether ``pricing`` + ``pricing_overrides`` resolve each model (including
+    aliases). Used by both the scraper and the providers-PR job to flag gaps.
+    """
+    from llmproxy.providers import get_detailed_pricing_map, lookup_pricing
+
+    pricing = get_detailed_pricing_map(sidecar)
+    providers = sidecar.get("providers") or {}
+    unpriced: set[str] = set()
+
+    for pkey in first_party:
+        prov = providers.get(pkey) or {}
+        free_set = {m.lower() for m in (prov.get("believed_free") or []) if isinstance(m, str)}
+        candidates: set[str] = set()
+        for src_key in ("model_reasoning", "model_capabilities", "cost_observed_free_tier"):
+            block = prov.get(src_key)
+            if isinstance(block, dict):
+                candidates.update(block.keys())
+            elif isinstance(block, list):
+                candidates.update(block)
+        if observed_models and pkey in observed_models:
+            candidates.update(observed_models[pkey])
+
+        for raw_mid in candidates:
+            if not isinstance(raw_mid, str) or not raw_mid.strip():
+                continue
+            mid = raw_mid.strip()
+            bare = mid.split("/", 1)[1] if mid.lower().startswith(f"{pkey.lower()}/") else mid
+            qualified = f"{pkey}/{bare}".lower()
+            if qualified in free_set or bare.lower() in free_set:
+                continue
+            if lookup_pricing(pkey, bare, pricing) is None:
+                unpriced.add(qualified)
+
+    return sorted(unpriced)
 
 
 def _merge_pricing(sidecar: dict, updates: dict, litellm_ran: bool) -> bool:
@@ -1283,6 +1336,16 @@ def main(argv: list[str] | None = None) -> int:
     # by the proxy to cost tokens offline and to rank the loadbalanced paid tier.
     litellm_ran = bool(source_status.get("litellm_cost_map")) and not args.provider
     pricing_changed = _merge_pricing(sidecar, updates, litellm_ran)
+
+    observed_first_party: dict[str, set[str]] = {}
+    for ev in all_evidence:
+        if ev.provider in FIRST_PARTY_PROVIDERS and not ev.is_free:
+            observed_first_party.setdefault(ev.provider, set()).add(ev.model_id)
+    unpriced_first_party = find_unpriced_first_party_models(sidecar, observed_first_party)
+    if unpriced_first_party:
+        print(_warn("\n=== Paid first-party models with no price ==="))
+        for qid in unpriced_first_party:
+            print(_warn(f"  ? {qid}"))
 
     if args.dry_run:
         # Reflect the would-be sidecar state in the user-config diff without
