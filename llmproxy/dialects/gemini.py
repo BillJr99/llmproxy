@@ -158,6 +158,9 @@ def _usage(meta: dict | None) -> dict | None:
     cached = meta.get("cachedContentTokenCount")
     if isinstance(cached, int):
         out["prompt_tokens_details"] = {"cached_tokens": cached}
+    thoughts = meta.get("thoughtsTokenCount")
+    if isinstance(thoughts, int) and not isinstance(thoughts, bool) and thoughts > 0:
+        out["completion_tokens_details"] = {"reasoning_tokens": thoughts}
     return out
 
 
