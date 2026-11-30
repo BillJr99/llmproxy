@@ -8,11 +8,13 @@ In Docker:  docker run -it --rm -v llmproxy_config:/root/.config/llmproxy llmpro
 
 import getpass
 import json
+import math
 
 import requests as _requests
 
 from . import USER_AGENT
 from .config import (
+    BILLING_SUPPORTED_PROVIDERS,
     DEFAULT_SERVER_CONFIG,
     RESERVED_PROVIDER_NAMES,
     get_config_path,
@@ -194,6 +196,99 @@ def _divider(char: str = "─", width: int = 60) -> str:
 # Provider editing
 # ---------------------------------------------------------------------------
 
+def _prompt_admin_api_key(
+    provider_name: str,
+    existing: dict | None = None,
+    *,
+    template_key: str | None = None,
+) -> str | None:
+    """Optionally ask for a billing/costs Admin API key for supported providers."""
+    supported = (
+        provider_name.lower() in BILLING_SUPPORTED_PROVIDERS
+        or (template_key or "").lower() in BILLING_SUPPORTED_PROVIDERS
+    )
+    if not supported:
+        return None
+    ex_key = (existing or {}).get("admin_api_key", "")
+    print()
+    print(_dim("  Admin API key is only used to reconcile monthly billing data (optional)."))
+    print(_dim("  A ${VAR} reference is stored as-is and resolved from the environment."))
+    if ex_key:
+        masked = _mask_api_key(ex_key)
+        print(f"  Admin API key [{_dim(masked)}] (Enter to keep, 'none' to clear, or paste new key):")
+        try:
+            new_key = getpass.getpass("  Admin API key for billing data (optional, Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt, OSError):
+            print()
+            new_key = ""
+        if not new_key:
+            return ex_key
+        if new_key.lower() in ("none", "clear", "off"):
+            return None
+        return new_key
+    try:
+        key = getpass.getpass("  Admin API key for billing data (optional, Enter to skip): ").strip()
+    except (EOFError, KeyboardInterrupt, OSError):
+        print()
+        key = ""
+    return key or None
+
+
+def _prompt_budget(existing: dict | None = None) -> tuple[float | int | None, float | None]:
+    """Prompt any provider setup for an optional monthly USD budget and warn fraction.
+
+    Returns (monthly_budget_usd, budget_warn_fraction). Skipped answers return None
+    so callers leave omitted fields out of config.json completely.
+    """
+    ex = existing or {}
+    ex_budget = ex.get("monthly_budget_usd")
+    ex_warn = ex.get("budget_warn_fraction")
+    print()
+    while True:
+        hint = f" [current: {ex_budget}; 'none' to remove]" if ex_budget is not None else ""
+        try:
+            raw = input(f"  Monthly budget in USD (optional, Enter for no limit){hint}: ").strip()
+        except (EOFError, KeyboardInterrupt, OSError):
+            print()
+            raw = ""
+        if not raw:
+            if ex_budget is not None:
+                budget: float | int | None = ex_budget
+                break
+            return None, None
+        if raw.lower() in ("none", "clear", "unlimited", "off"):
+            return None, None
+        try:
+            num = float(raw)
+        except ValueError:
+            print(_warn("  Please enter a valid non-negative number (e.g. 100 or 25.50)."))
+            continue
+        if not math.isfinite(num) or num < 0:
+            print(_warn("  Monthly budget must be a finite number >= 0."))
+            continue
+        budget = int(num) if raw.isdigit() else num
+        break
+
+    while True:
+        warn_hint = f" [current: {ex_warn}]" if ex_warn is not None else ""
+        try:
+            wraw = input(f"  Warn at what fraction of the budget? (optional, Enter for 0.75){warn_hint}: ").strip()
+        except (EOFError, KeyboardInterrupt, OSError):
+            print()
+            wraw = ""
+        if not wraw:
+            return budget, ex_warn
+        try:
+            wnum = float(wraw)
+        except ValueError:
+            print(_warn("  Please enter a decimal fraction between 0 and 1 (e.g. 0.75)."))
+            continue
+        if not math.isfinite(wnum) or not (0.0 < wnum < 1.0):
+            print(_warn("  Warn fraction must be strictly between 0 and 1 (e.g. 0.75)."))
+            continue
+        return budget, wnum
+
+
 def _edit_provider(name: str, existing: dict | None = None) -> dict:
     """
     Interactively collect or update a provider configuration.
@@ -256,12 +351,20 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
         model_filter = None
 
     local = _prompt_local(base_url, ex)
+    admin_api_key = _prompt_admin_api_key(name, ex)
+    monthly_budget, warn_fraction = _prompt_budget(ex)
 
     cfg = {
         "base_url": base_url.rstrip("/"),
         "api_key": api_key,
         "model_filter": model_filter,
     }
+    if admin_api_key:
+        cfg["admin_api_key"] = admin_api_key
+    if monthly_budget is not None:
+        cfg["monthly_budget_usd"] = monthly_budget
+        if warn_fraction is not None:
+            cfg["budget_warn_fraction"] = warn_fraction
     if local is not None:
         cfg["local"] = local
     return cfg
@@ -461,6 +564,16 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
     local = _prompt_local(cfg["base_url"], existing)
     if local is not None:
         cfg["local"] = local
+    admin_api_key = _prompt_admin_api_key(
+        provider_key, existing, template_key=tmpl.get("key"),
+    )
+    if admin_api_key:
+        cfg["admin_api_key"] = admin_api_key
+    monthly_budget, warn_fraction = _prompt_budget(existing)
+    if monthly_budget is not None:
+        cfg["monthly_budget_usd"] = monthly_budget
+        if warn_fraction is not None:
+            cfg["budget_warn_fraction"] = warn_fraction
     return provider_key, cfg
 
 
@@ -1096,6 +1209,11 @@ def _show_summary(providers: dict, server_cfg: dict) -> None:
             print(f"    {BOLD}{name}{RESET}")
             print(f"       base_url:     {base}")
             print(f"       api_key:      {key_display}")
+            if cfg.get("admin_api_key"):
+                print(f"       admin_key:    {_mask_api_key(cfg['admin_api_key'])}")
+            if cfg.get("monthly_budget_usd") is not None:
+                wf = cfg.get("budget_warn_fraction", 0.75)
+                print(f"       budget_usd:   ${cfg['monthly_budget_usd']} (warn at {wf:.0%})")
             print(f"       model_filter: {filt_display}")
     print()
     print(_h("  Server:"))
@@ -1109,7 +1227,12 @@ def _redact_config(config: dict) -> dict:
     import copy
     display = copy.deepcopy(config)
     for _name, cfg in display.get("providers", {}).items():
+        if not isinstance(cfg, dict):
+            continue
         key = cfg.get("api_key", "")
         if key:
             cfg["api_key"] = _mask_api_key(key)
+        admin_key = cfg.get("admin_api_key", "")
+        if admin_key:
+            cfg["admin_api_key"] = _mask_api_key(admin_key)
     return display

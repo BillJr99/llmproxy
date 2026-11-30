@@ -33,6 +33,7 @@ display and round-trip them.
 import contextlib
 import hmac
 import ipaddress
+import math
 import os
 import threading
 import traceback
@@ -117,6 +118,9 @@ def _locked():
 _PROVIDER_FIELDS = (
     "base_url",
     "api_key",
+    "admin_api_key",
+    "monthly_budget_usd",
+    "budget_warn_fraction",
     "model_filter",
     "models_url",
     "models_id_field",
@@ -317,6 +321,10 @@ def _provider_view(cfg: dict) -> dict:
     view["api_key"] = _mask_secret(raw_key)
     view["api_key_set"] = bool(raw_key)
     view["api_key_is_env"] = value_has_env_ref(raw_key)
+    raw_admin_key = cfg.get("admin_api_key")
+    view["admin_api_key"] = _mask_secret(raw_admin_key)
+    view["admin_api_key_set"] = bool(raw_admin_key)
+    view["admin_api_key_is_env"] = value_has_env_ref(raw_admin_key)
     view["base_url_is_env"] = value_has_env_ref(cfg.get("base_url"))
     # What the proxy actually decides (explicit "local" flag, else the URL),
     # and what the URL alone implies — the UI uses the latter as the default
@@ -439,7 +447,79 @@ def _clean_provider_payload(payload: dict, existing: dict | None) -> tuple[dict 
         else:
             cfg.pop("accounts", None)
 
+    err = _apply_billing_fields(cfg, payload, existing)
+    if err is not None:
+        return None, err
+
     return cfg, None
+
+
+def _parse_budget_number(val, label: str, *, allow_zero: bool, upper_exclusive: float | None = None) -> tuple[float | int | None, str | None]:
+    """Parse a finite numeric budget setting or return an error string."""
+    if isinstance(val, bool):
+        return None, f"{label} must be a number."
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None, f"{label} must be a number."
+    if not math.isfinite(num):
+        return None, f"{label} must be finite."
+    if allow_zero:
+        if num < 0:
+            return None, f"{label} must be >= 0."
+    elif num <= 0:
+        return None, f"{label} must be > 0."
+    if upper_exclusive is not None and num >= upper_exclusive:
+        return None, f"{label} must be < {upper_exclusive}."
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val, None
+    return num, None
+
+
+def _apply_billing_fields(cfg: dict, payload: dict, existing: dict | None) -> str | None:
+    """Validate and apply optional per-provider billing/budget fields onto *cfg*."""
+    if payload.get("clear_admin_api_key"):
+        cfg.pop("admin_api_key", None)
+    elif "admin_api_key" in payload:
+        ak = payload["admin_api_key"]
+        if ak is None:
+            cfg.pop("admin_api_key", None)
+        elif not isinstance(ak, str):
+            return "admin_api_key must be a string or null."
+        else:
+            stripped = ak.strip()
+            if stripped == "":
+                if existing is None or "admin_api_key" not in cfg:
+                    cfg.pop("admin_api_key", None)
+            else:
+                cfg["admin_api_key"] = stripped
+
+    if "monthly_budget_usd" in payload:
+        val = payload["monthly_budget_usd"]
+        if val in (None, ""):
+            cfg.pop("monthly_budget_usd", None)
+            cfg.pop("budget_warn_fraction", None)
+        else:
+            parsed, err = _parse_budget_number(val, "monthly_budget_usd", allow_zero=True)
+            if err is not None:
+                return err
+            cfg["monthly_budget_usd"] = parsed
+
+    if "budget_warn_fraction" in payload:
+        val = payload["budget_warn_fraction"]
+        if val in (None, ""):
+            cfg.pop("budget_warn_fraction", None)
+        else:
+            parsed, err = _parse_budget_number(
+                val, "budget_warn_fraction", allow_zero=False, upper_exclusive=1.0,
+            )
+            if err is not None:
+                return err
+            cfg["budget_warn_fraction"] = parsed
+
+    if "monthly_budget_usd" not in cfg:
+        cfg.pop("budget_warn_fraction", None)
+    return None
 
 
 def _clean_accounts(val, existing: dict | None) -> tuple[list | None, str | None]:
@@ -921,6 +1001,10 @@ def api_provider_from_template():
             return _err("local must be a boolean or null.")
         if payload["local"] != is_local_url(provider_base_url(cfg)):
             cfg["local"] = payload["local"]
+
+    err = _apply_billing_fields(cfg, payload, existing=None)
+    if err is not None:
+        return _err(err)
 
     with _locked():
         config = _load()
@@ -1510,6 +1594,22 @@ def api_validate():
             problems.append(f"Provider '{name}' uses a reserved name.")
         if not isinstance(cfg, dict) or not cfg.get("base_url"):
             problems.append(f"Provider '{name}' is missing base_url.")
+        elif isinstance(cfg, dict):
+            if "monthly_budget_usd" in cfg and cfg["monthly_budget_usd"] is not None:
+                _, b_err = _parse_budget_number(
+                    cfg["monthly_budget_usd"], f"Provider '{name}' monthly_budget_usd", allow_zero=True,
+                )
+                if b_err:
+                    problems.append(b_err)
+            if "budget_warn_fraction" in cfg and cfg["budget_warn_fraction"] is not None:
+                _, w_err = _parse_budget_number(
+                    cfg["budget_warn_fraction"],
+                    f"Provider '{name}' budget_warn_fraction",
+                    allow_zero=False,
+                    upper_exclusive=1.0,
+                )
+                if w_err:
+                    problems.append(w_err)
     return jsonify({"ok": not problems, "problems": problems})
 
 
