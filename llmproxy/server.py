@@ -105,8 +105,11 @@ from .config import (
     provider_account_id,
     provider_account_strategy,
     provider_accounts,
+    provider_admin_api_key,
     provider_api_key,
     provider_base_url,
+    provider_budget_warn_fraction,
+    provider_monthly_budget,
     resolve_env_refs,
     routing_metadata_cfg,
     save_config,
@@ -11828,10 +11831,11 @@ def _provider_summary(name: str, cfg: dict, route_counts: dict[str, int]) -> dic
         accounts = provider_accounts(cfg)
     except Exception:  # noqa: BLE001 — introspection must not fail on bad config
         accounts = []
-    return {
+    summary = {
         "name": name,
         "base_url": base_url,
         "api_key_set": bool(provider_api_key(cfg)),
+        "admin_api_key_set": bool(provider_admin_api_key(cfg)),
         "accounts": len(accounts),
         "account_strategy": cfg.get("account_strategy"),
         "models": route_counts.get(name, 0),
@@ -11843,6 +11847,11 @@ def _provider_summary(name: str, cfg: dict, route_counts: dict[str, int]) -> dic
         "local_explicit": cfg.get("local") if isinstance(cfg.get("local"), bool) else None,
         "model_filter": cfg.get("model_filter"),
     }
+    budget = provider_monthly_budget(cfg)
+    if budget is not None:
+        summary["monthly_budget_usd"] = budget
+        summary["budget_warn_fraction"] = provider_budget_warn_fraction(cfg)
+    return summary
 
 
 @app.route("/v1/providers", methods=["GET"])

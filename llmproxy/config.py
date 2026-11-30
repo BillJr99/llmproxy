@@ -90,16 +90,22 @@ Schema:
 
 Environment-variable references
 -------------------------------
-The string fields ``api_key`` and ``base_url`` (and the admin ``token``) may
-contain ``${VAR}`` references, e.g. ``"api_key": "${OPENAI_API_KEY}"`` or
-``"base_url": "http://${OLLAMA_HOST}:11434/v1"``. References are resolved from
+The string fields ``api_key``, ``admin_api_key``, and ``base_url`` (and the
+admin ``token``) may contain ``${VAR}`` references, e.g.
+``"api_key": "${OPENAI_API_KEY}"``, ``"admin_api_key": "${OPENAI_ADMIN_KEY}"``,
+or ``"base_url": "http://${OLLAMA_HOST}:11434/v1"``. References are resolved from
 the process environment at request time (see ``resolve_env_refs`` and the
-``provider_api_key`` / ``provider_base_url`` accessors), so secrets never need to
-be written literally into config.json.
+``provider_api_key`` / ``provider_admin_api_key`` / ``provider_base_url``
+accessors), so secrets never need to be written literally into config.json.
+
+Optional per-provider billing fields: ``monthly_budget_usd`` (non-negative
+number; absent or null means unlimited) and ``budget_warn_fraction`` (number
+strictly between 0 and 1, default ``0.75``).
 """
 
 import copy
 import json
+import math
 import os
 import re
 import tempfile
@@ -917,6 +923,49 @@ def provider_api_key(provider_cfg: dict) -> str:
     """Return the provider's api_key with ``${VAR}`` refs resolved. Use this
     wherever the Authorization bearer token is built."""
     return resolve_env_refs(provider_cfg.get("api_key")) or ""
+
+
+BILLING_SUPPORTED_PROVIDERS = frozenset({"openai", "anthropic"})
+DEFAULT_BUDGET_WARN_FRACTION = 0.75
+
+
+def provider_admin_api_key(provider_cfg: dict) -> str:
+    """Return the provider's ``admin_api_key`` with ``${VAR}`` refs resolved."""
+    if not isinstance(provider_cfg, dict):
+        return ""
+    return resolve_env_refs(provider_cfg.get("admin_api_key")) or ""
+
+
+def provider_monthly_budget(provider_cfg: dict) -> float | None:
+    """Return the provider's ``monthly_budget_usd`` as a finite float >= 0, or None."""
+    if not isinstance(provider_cfg, dict):
+        return None
+    raw = provider_cfg.get("monthly_budget_usd")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
+
+
+def provider_budget_warn_fraction(provider_cfg: dict) -> float:
+    """Return the provider's ``budget_warn_fraction`` in (0, 1), defaulting to 0.75."""
+    if not isinstance(provider_cfg, dict):
+        return DEFAULT_BUDGET_WARN_FRACTION
+    raw = provider_cfg.get("budget_warn_fraction")
+    if raw is None or isinstance(raw, bool):
+        return DEFAULT_BUDGET_WARN_FRACTION
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_BUDGET_WARN_FRACTION
+    if not math.isfinite(val) or not (0.0 < val < 1.0):
+        return DEFAULT_BUDGET_WARN_FRACTION
+    return val
 
 
 # ---------------------------------------------------------------------------

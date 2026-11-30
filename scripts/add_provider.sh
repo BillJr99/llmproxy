@@ -289,6 +289,18 @@ def main():
         if want in ("true", "false") and (want == "true") != is_local_url(base_url):
             entry["local"] = (want == "true")
 
+        admin_key = os.environ.get("ADD_PROVIDER_ADMIN_API_KEY", "").strip()
+        if admin_key:
+            entry["admin_api_key"] = admin_key
+
+        budget_raw = os.environ.get("ADD_PROVIDER_MONTHLY_BUDGET", "").strip()
+        if budget_raw:
+            bnum = float(budget_raw)
+            entry["monthly_budget_usd"] = int(bnum) if budget_raw.isdigit() else bnum
+            warn_raw = os.environ.get("ADD_PROVIDER_BUDGET_WARN_FRACTION", "").strip()
+            if warn_raw:
+                entry["budget_warn_fraction"] = float(warn_raw)
+
         existed = pkey in providers
         providers[pkey] = entry
         write_atomic(cfg_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
@@ -487,6 +499,36 @@ else
   [ -n "$API_KEY" ] || { echo "error: this provider requires an API key." >&2; exit 1; }
 fi
 
+# ── Optional Admin API key (billing reconciliation for openai/anthropic) ────
+ADMIN_API_KEY=""
+case "${TPL_KEY,,}:${PROVIDER_KEY,,}" in
+  openai:*|anthropic:*|*:openai|*:anthropic)
+    read -r -s -p "Admin API key for billing data (optional, Enter to skip): " ADMIN_API_KEY; echo
+    ;;
+esac
+
+# ── Optional monthly budget and warn fraction (available for any provider) ─
+MONTHLY_BUDGET_USD=""
+BUDGET_WARN_FRACTION=""
+while true; do
+  read -r -p "Monthly budget in USD (optional, Enter for no limit): " MONTHLY_BUDGET_USD
+  [ -z "$MONTHLY_BUDGET_USD" ] && break
+  if python3 -c 'import math, sys; v=float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and v >= 0 else 1)' "$MONTHLY_BUDGET_USD" 2>/dev/null; then
+    break
+  fi
+  echo "  Please enter a valid non-negative number (e.g. 100 or 25.50)."
+done
+if [ -n "$MONTHLY_BUDGET_USD" ]; then
+  while true; do
+    read -r -p "Warn at what fraction of the budget? (optional, Enter for 0.75): " BUDGET_WARN_FRACTION
+    [ -z "$BUDGET_WARN_FRACTION" ] && break
+    if python3 -c 'import math, sys; v=float(sys.argv[1]); sys.exit(0 if math.isfinite(v) and 0.0 < v < 1.0 else 1)' "$BUDGET_WARN_FRACTION" 2>/dev/null; then
+      break
+    fi
+    echo "  Please enter a decimal fraction strictly between 0 and 1 (e.g. 0.75)."
+  done
+fi
+
 # ── Config file path (resolved on the target, so ~ means that host's home) ──
 if [ "$TARGET" = "local" ]; then
   DEFAULT_CONFIG="${LLMPROXY_CONFIG:-~/.config/llmproxy/config.json}"
@@ -517,6 +559,9 @@ OUT="$({
   echo 'set -euo pipefail'
   printf 'CONFIG_PATH=%q\nPROVIDER_KEY=%q\nBASE_URL=%q\n' "$CONFIG_PATH" "$PROVIDER_KEY" "$BASE_URL"
   printf 'export ADD_PROVIDER_API_KEY=%q\n' "$API_KEY"
+  printf 'export ADD_PROVIDER_ADMIN_API_KEY=%q\n' "$ADMIN_API_KEY"
+  printf 'export ADD_PROVIDER_MONTHLY_BUDGET=%q\n' "$MONTHLY_BUDGET_USD"
+  printf 'export ADD_PROVIDER_BUDGET_WARN_FRACTION=%q\n' "$BUDGET_WARN_FRACTION"
   printf 'export ADD_PROVIDER_LOCAL=%q\n' "$ADD_PROVIDER_LOCAL"
   printf 'export ADD_PROVIDER_TEMPLATE=%q\n' "$TPL_JSON"
   printf 'export SUBST_ACCOUNT_ID=%q SUBST_GATEWAY_ID=%q\n' "${SUBST_ACCOUNT_ID:-}" "${SUBST_GATEWAY_ID:-}"
