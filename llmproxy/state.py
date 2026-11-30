@@ -147,7 +147,7 @@ class SharedState(Protocol):
     def record_usage(self, key: str, *, requests: int = 0, prompt: int = 0,
                      completion: int = 0, total: int = 0, cost: float = 0.0,
                      cost_source: str | None = None, cache_read: int = 0,
-                     cache_creation: int = 0) -> None: ...
+                     cache_creation: int = 0, unpriced: bool = False) -> None: ...
     def record_outcome(self, key: str, ok: bool,
                        latency_ms: float | None = None) -> None: ...
     def usage_snapshot(self, key: str) -> tuple[int, int]: ...
@@ -300,11 +300,12 @@ class InMemoryState:
     def record_usage(self, key: str, *, requests: int = 0, prompt: int = 0,
                      completion: int = 0, total: int = 0, cost: float = 0.0,
                      cost_source: str | None = None, cache_read: int = 0,
-                     cache_creation: int = 0) -> None:
+                     cache_creation: int = 0, unpriced: bool = False) -> None:
         self._tracker(key).record(
             requests=requests, prompt=prompt, completion=completion,
             total=total, cost=cost, cost_source=cost_source,
             cache_read=cache_read, cache_creation=cache_creation,
+            unpriced=unpriced,
         )
 
     def record_outcome(self, key: str, ok: bool,
@@ -776,7 +777,7 @@ def reset_for_worker() -> None:
 # Cross-process implementation
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 
 # The tables this backend owns so far. Everything not listed here still falls
 # through to the in-process storage inherited from InMemoryState, which is
@@ -814,7 +815,9 @@ CREATE TABLE IF NOT EXISTS usage_model (
   lifetime_cost       REAL    NOT NULL DEFAULT 0.0,
   cost_sources        TEXT    NOT NULL DEFAULT '{}',
   lifetime_cache_read     INTEGER NOT NULL DEFAULT 0,
-  lifetime_cache_creation INTEGER NOT NULL DEFAULT 0
+  lifetime_cache_creation INTEGER NOT NULL DEFAULT 0,
+  unpriced_requests       INTEGER NOT NULL DEFAULT 0,
+  unpriced_tokens         INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS outcome (
@@ -1318,7 +1321,7 @@ class SqliteState(InMemoryState):
     def record_usage(self, key: str, *, requests: int = 0, prompt: int = 0,
                      completion: int = 0, total: int = 0, cost: float = 0.0,
                      cost_source: str | None = None, cache_read: int = 0,
-                     cache_creation: int = 0) -> None:
+                     cache_creation: int = 0, unpriced: bool = False) -> None:
         import json
 
         from .usage import day_key
@@ -1342,11 +1345,14 @@ class SqliteState(InMemoryState):
                 "requests=requests+excluded.requests, tokens=tokens+excluded.tokens",
                 (key, day_key(), requests, total),
             ))
+        unpriced_req = 1 if unpriced else 0
+        unpriced_tok = (total or (prompt + completion)) if unpriced else 0
         stmts.append((
             "INSERT INTO usage_model(key, lifetime_requests, lifetime_prompt, "
             "  lifetime_completion, lifetime_total, lifetime_cost, cost_sources, "
-            "  lifetime_cache_read, lifetime_cache_creation) "
-            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "  lifetime_cache_read, lifetime_cache_creation, "
+            "  unpriced_requests, unpriced_tokens) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET "
             "  lifetime_requests=lifetime_requests+excluded.lifetime_requests, "
             "  lifetime_prompt=lifetime_prompt+excluded.lifetime_prompt, "
@@ -1354,9 +1360,11 @@ class SqliteState(InMemoryState):
             "  lifetime_total=lifetime_total+excluded.lifetime_total, "
             "  lifetime_cost=lifetime_cost+excluded.lifetime_cost, "
             "  lifetime_cache_read=lifetime_cache_read+excluded.lifetime_cache_read, "
-            "  lifetime_cache_creation=lifetime_cache_creation+excluded.lifetime_cache_creation",
+            "  lifetime_cache_creation=lifetime_cache_creation+excluded.lifetime_cache_creation, "
+            "  unpriced_requests=unpriced_requests+excluded.unpriced_requests, "
+            "  unpriced_tokens=unpriced_tokens+excluded.unpriced_tokens",
             (key, requests, prompt, completion, total, cost, json.dumps({}),
-             cache_read or 0, cache_creation or 0),
+             cache_read or 0, cache_creation or 0, unpriced_req, unpriced_tok),
         ))
         if cost_source:
             # Kept as JSON because it is a small open-ended map read only by the
@@ -1520,7 +1528,8 @@ class SqliteState(InMemoryState):
         for r in conn.execute(
             "SELECT key, lifetime_requests, lifetime_prompt, lifetime_completion, "
             "       lifetime_total, lifetime_cost, cost_sources, "
-            "       lifetime_cache_read, lifetime_cache_creation FROM usage_model",
+            "       lifetime_cache_read, lifetime_cache_creation, "
+            "       unpriced_requests, unpriced_tokens FROM usage_model",
         ).fetchall():
             row = self._usage_row_from(r["key"])
             try:
@@ -1536,6 +1545,8 @@ class SqliteState(InMemoryState):
                 "cost_sources": sources,
                 "cache_read_tokens": r["lifetime_cache_read"],
                 "cache_creation_tokens": r["lifetime_cache_creation"],
+                "unpriced_requests": r["unpriced_requests"],
+                "unpriced_tokens": r["unpriced_tokens"],
                 "tokens_last_60s": row.tok_min,
                 "tokens_today": row.tok_day,
                 "success_rate": row.success_rate,

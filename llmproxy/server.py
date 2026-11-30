@@ -144,9 +144,19 @@ from .state import (
 from .usage import (
     compute_cost,
     extract_usage,
+    load_detailed_pricing_map,
     load_pricing_map,
     parse_stream_usage,
 )
+
+_ORIG_LOAD_PRICING_MAP = load_pricing_map
+
+
+def _runtime_pricing_map():
+    """Prefer cache-aware PricingEntry map unless load_pricing_map was patched."""
+    if load_pricing_map is not _ORIG_LOAD_PRICING_MAP:
+        return load_pricing_map()
+    return load_detailed_pricing_map()
 
 # ---------------------------------------------------------------------------
 # Flask application
@@ -769,6 +779,22 @@ def _flag_paid_free(key: str, cost: float, source: str) -> bool:
 
 _estimated_free_cost_noted: set[str] = set()
 _estimated_free_cost_lock = threading.Lock()
+_warned_unpriced_models: set[str] = set()
+_warned_unpriced_lock = threading.Lock()
+
+
+def _warn_unpriced_paid_model(provider_name: str, upstream_model: str, tokens: int) -> None:
+    """Log one warning per process when a paid model records unknown-cost traffic."""
+    qualified = f"{provider_name}/{upstream_model}".lower()
+    with _warned_unpriced_lock:
+        if qualified in _warned_unpriced_models:
+            return
+        _warned_unpriced_models.add(qualified)
+    logger.warning(
+        "[usage] paid model %s has no pricing entry (cost=unknown, tokens=%d); "
+        "add it to providers.json pricing or pricing_overrides.",
+        qualified, tokens,
+    )
 
 
 def _note_estimated_free_cost(key: str, cost: float, source: str) -> None:
@@ -907,7 +933,9 @@ def _record_usage(
         prompt = usage.get("prompt_tokens", 0)
         completion = usage.get("completion_tokens", 0)
         total = usage.get("total_tokens", 0) or (prompt + completion)
-        cost, source = compute_cost(provider_name, upstream_model, usage, load_pricing_map())
+        cost, source = compute_cost(
+            provider_name, upstream_model, usage, _runtime_pricing_map()
+        )
     # Normalised by extract_usage on most paths; the translated streaming path
     # hands over the raw canonical usage, so read the counters from it here.
     cache_read = cache_creation = 0
@@ -917,18 +945,31 @@ def _record_usage(
         if not (cache_read or cache_creation):
             cache_read, cache_creation = caching.cache_counters(usage)
 
+    cfg = config if config is not None else load_config()
+    prov_cfg = (cfg.get("providers") or {}).get(provider_name) or {}
+    is_free = _is_model_free(provider_name, upstream_model, cfg)
+    is_local = is_local_provider(prov_cfg) if isinstance(prov_cfg, dict) else False
+    is_unpriced_paid = (
+        bool(usage)
+        and source == "unknown"
+        and not is_free
+        and not is_local
+    )
+    if is_unpriced_paid:
+        _warn_unpriced_paid_model(provider_name, upstream_model, total)
+
     get_backend().record_usage(
         key,
         requests=1 if count_request else 0,
         prompt=prompt, completion=completion, total=total,
         cost=cost, cost_source=source,
         cache_read=cache_read, cache_creation=cache_creation,
+        unpriced=is_unpriced_paid,
     )
     _invalidate_snapshot()
 
     if usage and cost > 0:
-        cfg = config if config is not None else load_config()
-        if _is_model_free(provider_name, upstream_model, cfg):
+        if is_free:
             # Only a cost the UPSTREAM reported is evidence of a charge. A
             # "computed" cost is token counts multiplied by the litellm catalog
             # rate: a list price for the model, not a bill to this account, and
@@ -1136,6 +1177,8 @@ def _reset_usage() -> None:
     get_backend().reset_usage()
     with _estimated_free_cost_lock:
         _estimated_free_cost_noted.clear()
+    with _warned_unpriced_lock:
+        _warned_unpriced_models.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -2039,7 +2082,20 @@ def health() -> Response:
     """Simple health check endpoint."""
     config = load_config()
     providers = list(config.get("providers", {}).keys())
-    return jsonify({"status": "ok", "providers": providers})
+    payload: dict = {"status": "ok", "providers": providers}
+    unpriced_models: set[str] = set()
+    unpriced_tokens = 0
+    for key, snap in get_backend().usage_rows():
+        u_reqs = snap.get("unpriced_requests", 0) or 0
+        if u_reqs > 0:
+            prov, _acct, mid = _split_usage_key(key)
+            unpriced_models.add(f"{prov}/{mid}" if mid else key)
+            unpriced_tokens += snap.get("unpriced_tokens", 0) or 0
+    if unpriced_models:
+        payload["warnings"] = ["paid traffic with unknown cost"]
+        payload["unpriced_paid_models"] = sorted(unpriced_models)
+        payload["unpriced_tokens"] = unpriced_tokens
+    return jsonify(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -11544,10 +11600,12 @@ def _build_usage_report() -> dict:
     rows = backend.usage_rows()
 
     models: list[dict] = []
+    by_provider: dict[str, dict] = {}
     totals = {
         "requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
         "total_tokens": 0, "cost": 0.0,
         "cache_read_tokens": 0, "cache_creation_tokens": 0,
+        "unpriced_requests": 0, "unpriced_tokens": 0,
     }
     for key, snap in rows:
         tok_min = snap["tokens_last_60s"]
@@ -11557,6 +11615,8 @@ def _build_usage_report() -> dict:
         health_samples = snap["health_samples"]
         provider_name, account_id, upstream_model = _split_usage_key(key)
         believed_free = bool(upstream_model) and _is_model_free(provider_name, upstream_model, config)
+        unpriced_reqs = snap.get("unpriced_requests", 0) or 0
+        unpriced_toks = snap.get("unpriced_tokens", 0) or 0
         entry = {
             "model": f"{provider_name}/{upstream_model}" if upstream_model else key,
             "requests": snap["requests"],
@@ -11573,6 +11633,9 @@ def _build_usage_report() -> dict:
             "cost": snap["cost"],
             "cost_currency": "USD",
             "cost_sources": snap["cost_sources"],
+            "unpriced_requests": unpriced_reqs,
+            "unpriced_tokens": unpriced_toks,
+            "cost_complete": unpriced_reqs == 0,
             "believed_free": believed_free,
             # Only a provider-reported cost is unexpected on a free model; an
             # estimate from the catalog rate is a list price, not a charge.
@@ -11589,11 +11652,27 @@ def _build_usage_report() -> dict:
         if account_id is not None:
             entry["account"] = account_id  # label/id only — never the key
         models.append(entry)
+        prov_row = by_provider.setdefault(provider_name, {
+            "requests": 0, "total_tokens": 0, "cost": 0.0,
+            "unpriced_requests": 0, "unpriced_tokens": 0, "cost_complete": True,
+        })
+        prov_row["requests"] += snap["requests"]
+        prov_row["total_tokens"] += snap["total_tokens"]
+        prov_row["cost"] += snap["cost"]
+        prov_row["unpriced_requests"] += unpriced_reqs
+        prov_row["unpriced_tokens"] += unpriced_toks
+        if unpriced_reqs > 0:
+            prov_row["cost_complete"] = False
         for field in ("requests", "prompt_tokens", "completion_tokens", "total_tokens", "cost"):
             totals[field] += snap[field]
         for field in ("cache_read_tokens", "cache_creation_tokens"):
             totals[field] += snap.get(field, 0) or 0
+        totals["unpriced_requests"] += unpriced_reqs
+        totals["unpriced_tokens"] += unpriced_toks
     totals["cost"] = round(totals["cost"], 8)
+    totals["cost_complete"] = totals["unpriced_requests"] == 0
+    for prov_row in by_provider.values():
+        prov_row["cost"] = round(prov_row["cost"], 8)
     models.sort(key=lambda m: (m["model"], m.get("account") or ""))
 
     flagged = [
@@ -11604,6 +11683,7 @@ def _build_usage_report() -> dict:
         "object": "usage.report",
         "since": backend.usage_since,
         "models": models,
+        "by_provider": dict(sorted(by_provider.items())),
         "totals": totals,
         "flagged_paid_free_models": flagged,
     }
