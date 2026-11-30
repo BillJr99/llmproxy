@@ -20,6 +20,7 @@ llmproxy/
 │   ├── config.py
 │   ├── server.py
 │   ├── usage.py             ← token/cost accounting + health windows (GET /v1/usage)
+│   ├── billing.py           ← monthly budgets, HTTP 402 enforcement, billing reconciliation (GET /v1/budget, /v1/billing)
 │   ├── caching.py           ← prompt caching: settings, per-provider request shaping, cache counters
 │   ├── signals.py           ← tool-result signals that size agentic requests by progress
 │   ├── setup_wizard.py
@@ -1375,7 +1376,11 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
 
       "models_url": "https://.../catalog/models",
       "models_id_field": "name",
-      "models_keep_task": "Text Generation"
+      "models_keep_task": "Text Generation",
+
+      "monthly_budget_usd": 100,
+      "budget_warn_fraction": 0.75,
+      "admin_api_key": "${OPENAI_ADMIN_KEY}"
     }
   },
   "believed_free": [
@@ -3482,9 +3487,20 @@ curl http://localhost:8080/v1/usage | jq
   `stream_options.include_usage`; disable with `server.stream_include_usage:
   false` if an upstream rejects it).
 - **Cost** is *hybrid*: the provider's own `usage.cost` is used when present
-  (e.g. OpenRouter, Vercel AI Gateway); otherwise it is computed from a
-  per-token `pricing` snapshot bundled into `llmproxy/providers.json` by the
-  scraper (`cost_sources` tells you which was used for how many requests).
+  (e.g. OpenRouter, Vercel AI Gateway); otherwise it is computed from the
+  per-token `pricing` map (plus pinned `pricing_overrides`) in
+  `llmproxy/providers.json`. LiteLLM pricing entries are emitted under
+  provider-scoped keys (`openai/...`, `anthropic/...`) with normalized matching
+  for dated suffixes, dot/dash variants, and `-latest` aliases, and distinct
+  rates for `cache_read_input_token_cost`, `cache_creation_input_token_cost`,
+  and reasoning tokens. `cost_sources` shows how many requests came from
+  `provider`, `computed`, or `unknown`.
+- **Unpriced paid traffic alerting.** When a non-free, non-local model bills
+  without a known rate (`cost_sources.unknown`), `/v1/usage` reports
+  `unpriced_requests`, `unpriced_tokens`, `cost_complete: false`, and a
+  `by_provider` breakdown while keeping numeric `cost` as a float. `/health`
+  also adds `"paid traffic with unknown cost"` under `warnings`, and a
+  single warning is logged per unpriced paid model.
 - **`flagged_paid_free_models`** lists any model in `believed_free` that served
   a request reporting a **non-zero** cost. Use this to spot a model that has
   quietly left its free tier.
@@ -3514,6 +3530,30 @@ the same auth policy as the [admin API](#security--localhost-only-by-default)
 > in-memory and per worker process. Under a multi-worker gunicorn deployment each
 > worker reports only the requests it served, and the totals reset on restart.
 > Run a single worker if you need one consolidated view.
+
+### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
+
+Any provider entry under `providers.<name>` accepts optional monthly budget
+controls (configured interactively in `setup_wizard.py`, `scripts/add_provider.sh`,
+or the admin UI/API; omitted fields leave defaults unlimited):
+
+- **`monthly_budget_usd`** (optional number >= 0; absent or `null` means unlimited):
+  tracks cumulative UTC monthly spend in `shared_state.db` (`monthly_spend` table)
+  so balances survive restarts and `POST /v1/usage/reset`. Unpriced paid traffic
+  counts conservatively toward the budget. When a provider reaches its limit, paid
+  calls to it return HTTP `402` (`budget_exceeded`), virtual cycling fails over
+  to non-exhausted candidates, and free or local routes continue working.
+- **`budget_warn_fraction`** (optional float in `(0, 1)`, default `0.75`): logs
+  once per month/provider when utilization crosses the warning fraction and sets
+  `status: "warning"` in `GET /v1/budget`.
+- **`admin_api_key`** (optional string or `${VAR}` ref on `openai` and `anthropic`):
+  redacted identically to `api_key` in admin views and never returned by public
+  endpoints. When set, a lease-guarded background poller queries OpenAI
+  `GET /v1/organization/costs` (USD) and Anthropic
+  `GET /v1/organizations/cost_report` (USD cents converted to USD) and persists
+  reconciled spend in `billing_reconcile`. `GET /v1/billing` compares local
+  computed spend vs provider-reported spend, and budget enforcement uses the
+  reported figure when higher.
 
 <a name="cost-flags"></a>
 ### Verifying free models are actually free

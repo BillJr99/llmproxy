@@ -871,7 +871,12 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
         "Optional per-provider flag: set \"expose_to_virtual_models\": false to "
         "exclude a provider from all virtual endpoints (llmproxy/free, "
         "llmproxy/deep, llmproxy/tools, etc.) while still allowing direct "
-        "calls to its models."
+        "calls to its models. "
+        "Optional per-provider billing fields: set \"monthly_budget_usd\" "
+        "(number >= 0; absent or null means unlimited) and optional "
+        "\"budget_warn_fraction\" (0 < fraction < 1, default 0.75) on any "
+        "provider; set \"admin_api_key\" (e.g. \"${OPENAI_ADMIN_KEY}\" or "
+        "\"${ANTHROPIC_ADMIN_KEY}\") on openai/anthropic to enable billing reconciliation."
     )
 
 
