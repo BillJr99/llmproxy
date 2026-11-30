@@ -146,6 +146,8 @@
         "openai/gpt-6-sol": "exploratory",
         "openai/gpt-6.1-sol": "exploratory",
         "openai/gpt-6.1-terra": "exploratory",
+        "openai/gpt-6.2-astra": "exploratory",
+        "openai/gpt-6.2-sol": "exploratory",
         "openai/gpt-audio": "exploratory",
         "openai/gpt-audio-1.5": "exploratory",
         "openai/gpt-audio-2025-08-28": "exploratory",
@@ -163,6 +165,7 @@
         "openai/gpt-image-2.6-flare": "exploratory",
         "openai/gpt-image-2.6-sunburst": "exploratory",
         "openai/gpt-live-1": "exploratory",
+        "openai/gpt-live-1.1": "exploratory",
         "openai/gpt-live-transcribe": "exploratory",
         "openai/gpt-realtime": "exploratory",
         "openai/gpt-realtime-1.5": "exploratory",
@@ -577,6 +580,18 @@
           "tools",
           "vision"
         ],
+        "openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openai/gpt-audio": [
           "json",
           "tools"
@@ -653,6 +668,11 @@
           "vision"
         ],
         "openai/gpt-live-1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "openai/gpt-live-1.1": [
           "json",
           "tools",
           "vision"
@@ -863,6 +883,8 @@
         "nous/google/gemini-4-carbon:batch": "exploratory",
         "nous/google/gemini-4-hydrogen": "exploratory",
         "nous/google/gemini-4-hydrogen:batch": "exploratory",
+        "nous/google/gemini-4-neon": "exploratory",
+        "nous/google/gemini-4-neon:batch": "exploratory",
         "nous/google/gemini-nano-banana-2.1": "exploratory",
         "nous/google/gemma-3-12b-it": "exploratory",
         "nous/google/gemma-3-27b-it": "standard",
@@ -880,6 +902,7 @@
         "nous/inclusionai/ling-3.0-flash-vl": "exploratory",
         "nous/inclusionai/ling-3.0-tiny": "exploratory",
         "nous/inclusionai/ling-3.1-flash": "exploratory",
+        "nous/inclusionai/ling-3.2-flash": "exploratory",
         "nous/intfloat/e5-base-v2": "exploratory",
         "nous/intfloat/e5-large-v2": "standard",
         "nous/intfloat/multilingual-e5-large": "standard",
@@ -1051,6 +1074,14 @@
         "nous/openai/gpt-6.1-terra-pro": "exploratory",
         "nous/openai/gpt-6.1-terra-pro:batch": "exploratory",
         "nous/openai/gpt-6.1-terra:batch": "exploratory",
+        "nous/openai/gpt-6.2-astra": "exploratory",
+        "nous/openai/gpt-6.2-astra-pro": "exploratory",
+        "nous/openai/gpt-6.2-astra-pro:batch": "exploratory",
+        "nous/openai/gpt-6.2-astra:batch": "exploratory",
+        "nous/openai/gpt-6.2-sol": "exploratory",
+        "nous/openai/gpt-6.2-sol-pro": "exploratory",
+        "nous/openai/gpt-6.2-sol-pro:batch": "exploratory",
+        "nous/openai/gpt-6.2-sol:batch": "exploratory",
         "nous/openai/gpt-audio": "exploratory",
         "nous/openai/gpt-audio-mini": "exploratory",
         "nous/openai/gpt-chat-latest": "exploratory",
@@ -1137,6 +1168,7 @@
         "nous/qwen/qwen3.8-omni-flash": "exploratory",
         "nous/qwen/qwen4-max": "exploratory",
         "nous/qwen/qwen4-max:free": "exploratory",
+        "nous/radixark/daisyrose-27b": "standard",
         "nous/reflection/beam-1.0-501b-a23b": "deep",
         "nous/reflection/beam-1.0-501b-a23b:free": "deep",
         "nous/rekaai/reka-edge": "exploratory",
@@ -1161,11 +1193,13 @@
         "nous/tencent/hy3-preview": "exploratory",
         "nous/tencent/hy3:free": "exploratory",
         "nous/tencent/hy4": "exploratory",
+        "nous/tencent/hy4-flash": "exploratory",
         "nous/tencent/hy4-flash:free": "exploratory",
         "nous/tencent/hy4-preview": "exploratory",
         "nous/thenlper/gte-base": "exploratory",
         "nous/thenlper/gte-large": "standard",
         "nous/thinkingmachines/inkling": "exploratory",
+        "nous/thinkingmachines/inkling-2-mini": "exploratory",
         "nous/thinkingmachines/inkling-2-small": "exploratory",
         "nous/thinkingmachines/inkling-small": "exploratory",
         "nous/thinkingmachines/inkling-small:batch": "exploratory",
@@ -1874,6 +1908,18 @@
           "tools",
           "vision"
         ],
+        "nous/google/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/google/gemini-4-neon:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "nous/google/gemini-nano-banana-2.1": [
           "json",
           "reasoning",
@@ -1950,6 +1996,12 @@
         "nous/inclusionai/ling-3.1-flash": [
           "reasoning",
           "tools"
+        ],
+        "nous/inclusionai/ling-3.2-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "nous/intfloat/multilingual-e5-large": [
           "reasoning",
@@ -2077,7 +2129,6 @@
           "tools"
         ],
         "nous/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -2827,6 +2878,54 @@
           "tools",
           "vision"
         ],
+        "nous/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-astra-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-astra-pro:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-astra:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-sol-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-sol-pro:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/openai/gpt-6.2-sol:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "nous/openai/gpt-audio": [
           "json",
           "tools"
@@ -3253,6 +3352,18 @@
           "tools",
           "vision"
         ],
+        "nous/qwen/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/radixark/daisyrose-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "nous/reflection/beam-1.0-501b-a23b": [
           "json",
           "reasoning",
@@ -3343,6 +3454,18 @@
           "tools",
           "vision"
         ],
+        "nous/tencent/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/tencent/hy4-flash:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "nous/tencent/hy4-preview": [
           "json",
           "reasoning",
@@ -3350,6 +3473,12 @@
           "vision"
         ],
         "nous/thinkingmachines/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "nous/thinkingmachines/inkling-2-mini": [
           "json",
           "reasoning",
           "tools",
@@ -3738,6 +3867,7 @@
         "nvidia/deepseek-ai/deepseek-coder-6.7b-instruct": "exploratory",
         "nvidia/deepseek-ai/deepseek-v4-flash-0731": "exploratory",
         "nvidia/deepseek-ai/deepseek-v4.1-flash": "exploratory",
+        "nvidia/fastino/gliner2-pii": "exploratory",
         "nvidia/google/codegemma-1.1-7b": "exploratory",
         "nvidia/google/codegemma-7b": "exploratory",
         "nvidia/google/deplot": "exploratory",
@@ -4266,6 +4396,10 @@
       },
       "model_capabilities": {
         "mistral/codestral-latest": [
+          "json",
+          "tools"
+        ],
+        "mistral/mistral-large-latest": [
           "json",
           "tools"
         ],
@@ -5034,6 +5168,8 @@
         "openrouter/google/gemini-4-carbon:batch": "exploratory",
         "openrouter/google/gemini-4-hydrogen": "exploratory",
         "openrouter/google/gemini-4-hydrogen:batch": "exploratory",
+        "openrouter/google/gemini-4-neon": "exploratory",
+        "openrouter/google/gemini-4-neon:batch": "exploratory",
         "openrouter/google/gemini-nano-banana-2.1": "exploratory",
         "openrouter/google/gemini-omni-1.1-flash": "exploratory",
         "openrouter/google/gemini-omni-1.2-flash": "exploratory",
@@ -5053,6 +5189,7 @@
         "openrouter/inclusionai/ling-3.0-flash-vl": "exploratory",
         "openrouter/inclusionai/ling-3.0-tiny": "exploratory",
         "openrouter/inclusionai/ling-3.1-flash": "exploratory",
+        "openrouter/inclusionai/ling-3.2-flash": "exploratory",
         "openrouter/inclusionai/ling-3.2-flash:free": "exploratory",
         "openrouter/inference-net/schematron-v2-small": "exploratory",
         "openrouter/inference-net/schematron-v2-turbo": "exploratory",
@@ -5085,13 +5222,16 @@
         "openrouter/minimax/minimax-m3.1-flash": "exploratory",
         "openrouter/minimax/minimax-m3:batch": "exploratory",
         "openrouter/mistralai/codestral-2508": "exploratory",
+        "openrouter/mistralai/codestral-2508:batch": "exploratory",
         "openrouter/mistralai/devstral-2512": "exploratory",
         "openrouter/mistralai/ministral-14b-2512": "exploratory",
         "openrouter/mistralai/ministral-3b-2512": "exploratory",
         "openrouter/mistralai/ministral-8b-2512": "exploratory",
+        "openrouter/mistralai/ministral-8b-2512:batch": "exploratory",
         "openrouter/mistralai/mistral-large": "standard",
         "openrouter/mistralai/mistral-large-2407": "standard",
         "openrouter/mistralai/mistral-large-2512": "standard",
+        "openrouter/mistralai/mistral-large-2512:batch": "standard",
         "openrouter/mistralai/mistral-large-4-0": "standard",
         "openrouter/mistralai/mistral-medium-3": "standard",
         "openrouter/mistralai/mistral-medium-3-5": "standard",
@@ -5101,9 +5241,11 @@
         "openrouter/mistralai/mistral-saba": "exploratory",
         "openrouter/mistralai/mistral-small-24b-instruct-2501": "standard",
         "openrouter/mistralai/mistral-small-2603": "exploratory",
+        "openrouter/mistralai/mistral-small-2603:batch": "exploratory",
         "openrouter/mistralai/mistral-small-3.1-24b-instruct": "standard",
         "openrouter/mistralai/mistral-small-3.2-24b-instruct": "standard",
         "openrouter/mistralai/mixtral-8x22b-instruct": "standard",
+        "openrouter/mistralai/pixtral-large-2502": "standard",
         "openrouter/mistralai/voxtral-small-24b-2507": "standard",
         "openrouter/moondream/moondream3-preview": "exploratory",
         "openrouter/moondream/moondream3.1-9b-a2b": "exploratory",
@@ -5222,6 +5364,14 @@
         "openrouter/openai/gpt-6.1-terra-pro": "exploratory",
         "openrouter/openai/gpt-6.1-terra-pro:batch": "exploratory",
         "openrouter/openai/gpt-6.1-terra:batch": "exploratory",
+        "openrouter/openai/gpt-6.2-astra": "exploratory",
+        "openrouter/openai/gpt-6.2-astra-pro": "exploratory",
+        "openrouter/openai/gpt-6.2-astra-pro:batch": "exploratory",
+        "openrouter/openai/gpt-6.2-astra:batch": "exploratory",
+        "openrouter/openai/gpt-6.2-sol": "exploratory",
+        "openrouter/openai/gpt-6.2-sol-pro": "exploratory",
+        "openrouter/openai/gpt-6.2-sol-pro:batch": "exploratory",
+        "openrouter/openai/gpt-6.2-sol:batch": "exploratory",
         "openrouter/openai/gpt-audio": "exploratory",
         "openrouter/openai/gpt-audio-mini": "exploratory",
         "openrouter/openai/gpt-chat-latest": "exploratory",
@@ -5296,6 +5446,7 @@
         "openrouter/qwen/qwen3.8-max-prime": "exploratory",
         "openrouter/qwen/qwen3.8-omni-flash": "exploratory",
         "openrouter/qwen/qwen4-max": "exploratory",
+        "openrouter/radixark/daisyrose-27b": "standard",
         "openrouter/recursive/flint-v1.0:free": "exploratory",
         "openrouter/reflection/beam-1.0-501b-a23b": "deep",
         "openrouter/rekaai/reka-edge": "exploratory",
@@ -5318,11 +5469,13 @@
         "openrouter/tencent/hy-mt2-7b": "exploratory",
         "openrouter/tencent/hy3": "exploratory",
         "openrouter/tencent/hy4": "exploratory",
+        "openrouter/tencent/hy4-flash": "exploratory",
         "openrouter/tencent/hy4-preview": "exploratory",
         "openrouter/thedrummer/cydonia-24b-v4.1": "standard",
         "openrouter/thedrummer/skyfall-36b-v2": "standard",
         "openrouter/thedrummer/unslopnemo-12b": "exploratory",
         "openrouter/thinkingmachines/inkling": "exploratory",
+        "openrouter/thinkingmachines/inkling-2-mini": "exploratory",
         "openrouter/thinkingmachines/inkling-2-small": "exploratory",
         "openrouter/thinkingmachines/inkling-small": "exploratory",
         "openrouter/thinkingmachines/inkling-small:batch": "exploratory",
@@ -5985,6 +6138,18 @@
           "tools",
           "vision"
         ],
+        "openrouter/google/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/google/gemini-4-neon:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openrouter/google/gemini-nano-banana-2.1": [
           "json",
           "reasoning",
@@ -6075,6 +6240,12 @@
         "openrouter/inclusionai/ling-3.1-flash": [
           "reasoning",
           "tools"
+        ],
+        "openrouter/inclusionai/ling-3.2-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "openrouter/inclusionai/ling-3.2-flash:free": [
           "json",
@@ -6207,7 +6378,6 @@
           "tools"
         ],
         "openrouter/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -6233,6 +6403,10 @@
           "json",
           "tools"
         ],
+        "openrouter/mistralai/codestral-2508:batch": [
+          "json",
+          "tools"
+        ],
         "openrouter/mistralai/devstral-2512": [
           "json",
           "tools"
@@ -6252,6 +6426,11 @@
           "tools",
           "vision"
         ],
+        "openrouter/mistralai/ministral-8b-2512:batch": [
+          "json",
+          "tools",
+          "vision"
+        ],
         "openrouter/mistralai/mistral-large": [
           "json",
           "tools"
@@ -6261,6 +6440,11 @@
           "tools"
         ],
         "openrouter/mistralai/mistral-large-2512": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "openrouter/mistralai/mistral-large-2512:batch": [
           "json",
           "tools",
           "vision"
@@ -6310,6 +6494,12 @@
           "tools",
           "vision"
         ],
+        "openrouter/mistralai/mistral-small-2603:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openrouter/mistralai/mistral-small-3.1-24b-instruct": [
           "json",
           "tools",
@@ -6323,6 +6513,9 @@
         "openrouter/mistralai/mixtral-8x22b-instruct": [
           "json",
           "tools"
+        ],
+        "openrouter/mistralai/pixtral-large-2502": [
+          "vision"
         ],
         "openrouter/mistralai/voxtral-small-24b-2507": [
           "json",
@@ -6950,6 +7143,54 @@
           "tools",
           "vision"
         ],
+        "openrouter/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-astra-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-astra-pro:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-astra:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-sol-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-sol-pro:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/openai/gpt-6.2-sol:batch": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openrouter/openai/gpt-audio": [
           "json",
           "tools"
@@ -7321,6 +7562,18 @@
           "tools",
           "vision"
         ],
+        "openrouter/qwen/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/radixark/daisyrose-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openrouter/recursive/flint-v1.0:free": [
           "json",
           "reasoning",
@@ -7417,6 +7670,12 @@
           "tools",
           "vision"
         ],
+        "openrouter/tencent/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "openrouter/tencent/hy4-preview": [
           "json",
           "reasoning",
@@ -7433,6 +7692,12 @@
           "json"
         ],
         "openrouter/thinkingmachines/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "openrouter/thinkingmachines/inkling-2-mini": [
           "json",
           "reasoning",
           "tools",
@@ -8016,6 +8281,7 @@
         "kilo/google/gemini-4-argon": "exploratory",
         "kilo/google/gemini-4-carbon": "exploratory",
         "kilo/google/gemini-4-hydrogen": "exploratory",
+        "kilo/google/gemini-4-neon": "exploratory",
         "kilo/google/gemini-nano-banana-2.1": "exploratory",
         "kilo/google/gemini-omni-1.1-flash": "exploratory",
         "kilo/google/gemini-omni-1.2-flash": "exploratory",
@@ -8045,6 +8311,7 @@
         "kilo/inclusionai/ling-3.0-tiny": "exploratory",
         "kilo/inclusionai/ling-3.1-flash": "exploratory",
         "kilo/inclusionai/ling-3.1-flash-1019": "exploratory",
+        "kilo/inclusionai/ling-3.2-flash": "exploratory",
         "kilo/inclusionai/ling-3.2-flash:free": "exploratory",
         "kilo/inference-net/schematron-v2-small": "exploratory",
         "kilo/inference-net/schematron-v2-turbo": "exploratory",
@@ -8120,6 +8387,7 @@
         "kilo/mistralai/mistral-small-3.1-24b-instruct": "standard",
         "kilo/mistralai/mistral-small-3.2-24b-instruct": "standard",
         "kilo/mistralai/mixtral-8x22b-instruct": "standard",
+        "kilo/mistralai/pixtral-large-2502": "standard",
         "kilo/mistralai/voxtral-small-24b-2507": "standard",
         "kilo/mixedbread/toast-1": "exploratory",
         "kilo/moondream/moondream3-preview": "exploratory",
@@ -8236,6 +8504,12 @@
         "kilo/openai/gpt-6.1-terra": "exploratory",
         "kilo/openai/gpt-6.1-terra-fast": "exploratory",
         "kilo/openai/gpt-6.1-terra-pro": "exploratory",
+        "kilo/openai/gpt-6.2-astra": "exploratory",
+        "kilo/openai/gpt-6.2-astra-fast": "exploratory",
+        "kilo/openai/gpt-6.2-astra-pro": "exploratory",
+        "kilo/openai/gpt-6.2-sol": "exploratory",
+        "kilo/openai/gpt-6.2-sol-fast": "exploratory",
+        "kilo/openai/gpt-6.2-sol-pro": "exploratory",
         "kilo/openai/gpt-audio": "exploratory",
         "kilo/openai/gpt-audio-mini": "exploratory",
         "kilo/openai/gpt-chat-latest": "exploratory",
@@ -8337,6 +8611,7 @@
         "kilo/qwen/qwen3.8-max-prime": "exploratory",
         "kilo/qwen/qwen3.8-omni-flash": "exploratory",
         "kilo/qwen/qwen4-max": "exploratory",
+        "kilo/radixark/daisyrose-27b": "standard",
         "kilo/recursive/flint-v1.0": "exploratory",
         "kilo/recursive/flint-v1.0:free": "exploratory",
         "kilo/reflection/beam-1.0-501b-a23b": "deep",
@@ -8379,11 +8654,13 @@
         "kilo/tencent/hy3": "exploratory",
         "kilo/tencent/hy3-preview": "exploratory",
         "kilo/tencent/hy4": "exploratory",
+        "kilo/tencent/hy4-flash": "exploratory",
         "kilo/tencent/hy4-preview": "exploratory",
         "kilo/thedrummer/cydonia-24b-v4.1": "standard",
         "kilo/thedrummer/skyfall-36b-v2": "standard",
         "kilo/thedrummer/unslopnemo-12b": "exploratory",
         "kilo/thinkingmachines/inkling": "exploratory",
+        "kilo/thinkingmachines/inkling-2-mini": "exploratory",
         "kilo/thinkingmachines/inkling-2-small": "exploratory",
         "kilo/thinkingmachines/inkling-small": "exploratory",
         "kilo/thinkingmachines/inkling-small:free": "exploratory",
@@ -8967,6 +9244,12 @@
           "tools",
           "vision"
         ],
+        "kilo/google/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "kilo/google/gemini-nano-banana-2.1": [
           "json",
           "reasoning",
@@ -9099,6 +9382,12 @@
         "kilo/inclusionai/ling-3.1-flash-1019": [
           "reasoning",
           "tools"
+        ],
+        "kilo/inclusionai/ling-3.2-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "kilo/inclusionai/ling-3.2-flash:free": [
           "json",
@@ -9309,7 +9598,6 @@
           "tools"
         ],
         "kilo/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -9441,6 +9729,9 @@
         "kilo/mistralai/mixtral-8x22b-instruct": [
           "json",
           "tools"
+        ],
+        "kilo/mistralai/pixtral-large-2502": [
+          "vision"
         ],
         "kilo/mistralai/voxtral-small-24b-2507": [
           "json",
@@ -10051,6 +10342,42 @@
           "tools",
           "vision"
         ],
+        "kilo/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/openai/gpt-6.2-astra-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/openai/gpt-6.2-astra-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/openai/gpt-6.2-sol-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/openai/gpt-6.2-sol-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "kilo/openai/gpt-audio": [
           "json",
           "tools"
@@ -10548,6 +10875,18 @@
           "tools",
           "vision"
         ],
+        "kilo/qwen/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/radixark/daisyrose-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "kilo/recursive/flint-v1.0": [
           "json",
           "reasoning",
@@ -10733,6 +11072,12 @@
           "tools",
           "vision"
         ],
+        "kilo/tencent/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "kilo/tencent/hy4-preview": [
           "json",
           "reasoning",
@@ -10749,6 +11094,12 @@
           "json"
         ],
         "kilo/thinkingmachines/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "kilo/thinkingmachines/inkling-2-mini": [
           "json",
           "reasoning",
           "tools",
@@ -11662,8 +12013,11 @@
         "huggingface/qwen/qwen3.6-35b-a3b": "standard",
         "huggingface/qwen/qwen3.8-2.4t-a95b": "standard",
         "huggingface/qwen/qwen3.8-27b": "standard",
+        "huggingface/qwen/qwen3.8-flash-next": "exploratory",
         "huggingface/qwen/qwen3.8-flash-next-fp8": "exploratory",
+        "huggingface/radixark/daisyrose-27b": "standard",
         "huggingface/reflection/beam-1.0-501b-a23b": "deep",
+        "huggingface/rekaai/reka-edge-2603": "exploratory",
         "huggingface/sao10k/l3-8b-lunaris-v1": "exploratory",
         "huggingface/sao10k/l3-8b-stheno-v3.2": "exploratory",
         "huggingface/speakleash/bielik-11b-v3.0-instruct": "exploratory",
@@ -11675,8 +12029,10 @@
         "huggingface/swiss-ai/apertus-v1.5-8b": "exploratory",
         "huggingface/tencent/hy3": "exploratory",
         "huggingface/tencent/hy4": "exploratory",
+        "huggingface/tencent/hy4-flash": "exploratory",
         "huggingface/tencent/hy4-preview": "exploratory",
         "huggingface/thinkingmachines/inkling": "exploratory",
+        "huggingface/thinkingmachines/inkling-2-mini": "exploratory",
         "huggingface/thinkingmachines/inkling-2-small": "exploratory",
         "huggingface/thinkingmachines/inkling-small": "exploratory",
         "huggingface/undi95/remm-slerp-l2-13b": "exploratory",
@@ -11938,6 +12294,11 @@
         "huggingface/meta-llama/llama-3.3-70b-instruct": [
           "json",
           "tools"
+        ],
+        "huggingface/meta-llama/llama-4-maverick-17b-128e-instruct": [
+          "json",
+          "tools",
+          "vision"
         ],
         "huggingface/meta-llama/llama-4-maverick-17b-128e-instruct-fp8": [
           "json",
@@ -12246,7 +12607,19 @@
           "tools",
           "vision"
         ],
+        "huggingface/qwen/qwen3.8-flash-next": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "huggingface/qwen/qwen3.8-flash-next-fp8": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "huggingface/radixark/daisyrose-27b": [
           "json",
           "reasoning",
           "tools",
@@ -12278,6 +12651,12 @@
           "tools",
           "vision"
         ],
+        "huggingface/tencent/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "huggingface/tencent/hy4-preview": [
           "json",
           "reasoning",
@@ -12285,6 +12664,12 @@
           "vision"
         ],
         "huggingface/thinkingmachines/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "huggingface/thinkingmachines/inkling-2-mini": [
           "json",
           "reasoning",
           "tools",
@@ -12598,6 +12983,7 @@
         "vercel/anthropic/claude-sonnet-5.5": "exploratory",
         "vercel/anthropic/claude-sonnet-5.5-batch": "exploratory",
         "vercel/arcee-ai/trinity-large-thinking": "standard",
+        "vercel/assemblyai/tts-1": "exploratory",
         "vercel/baseten/elephant-1": "exploratory",
         "vercel/baseten/joey-1": "exploratory",
         "vercel/baseten/mammoth-1": "exploratory",
@@ -12621,6 +13007,7 @@
         "vercel/bytedance/seedance-2.0-fast": "exploratory",
         "vercel/bytedance/seedance-2.0-mini": "exploratory",
         "vercel/bytedance/seedance-2.5": "exploratory",
+        "vercel/bytedance/seedance-2.5-flash": "exploratory",
         "vercel/bytedance/seedance-v1.0-pro": "exploratory",
         "vercel/bytedance/seedance-v1.0-pro-fast": "exploratory",
         "vercel/bytedance/seedance-v1.5-pro": "exploratory",
@@ -12628,6 +13015,7 @@
         "vercel/bytedance/seedream-4.5": "exploratory",
         "vercel/bytedance/seedream-5.0-lite": "exploratory",
         "vercel/bytedance/seedream-5.0-pro": "exploratory",
+        "vercel/bytedance/seedream-5.5": "exploratory",
         "vercel/callstack/apex": "exploratory",
         "vercel/cohere/command-a": "exploratory",
         "vercel/cohere/embed-v4.0": "exploratory",
@@ -12711,6 +13099,7 @@
         "vercel/google/gemini-4-argon": "exploratory",
         "vercel/google/gemini-4-carbon": "exploratory",
         "vercel/google/gemini-4-hydrogen": "exploratory",
+        "vercel/google/gemini-4-neon": "exploratory",
         "vercel/google/gemini-decision-1": "exploratory",
         "vercel/google/gemini-embedding-001": "exploratory",
         "vercel/google/gemini-embedding-2": "exploratory",
@@ -12726,6 +13115,8 @@
         "vercel/google/veo-3.1-fast-generate-001": "exploratory",
         "vercel/google/veo-3.1-generate-001": "exploratory",
         "vercel/google/veo-3.1-lite-generate-001": "exploratory",
+        "vercel/heygen/heygen-decision-1": "exploratory",
+        "vercel/heygen/heygen-decision-1-turbo": "exploratory",
         "vercel/heygen/heygen-video-1": "exploratory",
         "vercel/humansand/ampersand-v0.1": "exploratory",
         "vercel/inception/mercury-2": "exploratory",
@@ -12755,6 +13146,8 @@
         "vercel/klingai/kling-v3.0-t2v": "exploratory",
         "vercel/liquid/d1": "exploratory",
         "vercel/liquid/d1-ultra": "exploratory",
+        "vercel/liquid/d1.2": "exploratory",
+        "vercel/liquid/d1.2-ultra": "exploratory",
         "vercel/liquid/lfm2.5-24b-a2b": "standard",
         "vercel/meituan/longcat-2.5": "exploratory",
         "vercel/meituan/longcat-2.5-preview": "exploratory",
@@ -12773,8 +13166,11 @@
         "vercel/meta/muse-spark-1.3-contributor": "exploratory",
         "vercel/meta/muse-spark-open": "exploratory",
         "vercel/meta/muse-wonder-1.0": "exploratory",
+        "vercel/microsoft/decision-1.1": "exploratory",
         "vercel/microsoft/mai-image-2.6": "exploratory",
         "vercel/microsoft/mai-image-2.6-flash": "exploratory",
+        "vercel/microsoft/mai-image-2.7": "exploratory",
+        "vercel/microsoft/mai-image-2.7-flash": "exploratory",
         "vercel/microsoft/mai-transcribe-2": "exploratory",
         "vercel/microsoft/mai-transcribe-2-streaming": "exploratory",
         "vercel/microsoft/mai-voice-2": "exploratory",
@@ -12810,6 +13206,7 @@
         "vercel/mistral/voxtral-mini-tts-3": "exploratory",
         "vercel/mistral/voxtral-small-transcribe-3": "exploratory",
         "vercel/mixedbread/toast-1": "exploratory",
+        "vercel/modaic/mo": "exploratory",
         "vercel/moonshotai/kimi-k2": "deep",
         "vercel/moonshotai/kimi-k2-thinking": "exploratory",
         "vercel/moonshotai/kimi-k2.5": "exploratory",
@@ -12912,6 +13309,10 @@
         "vercel/openai/gpt-6.1-sol-fast": "exploratory",
         "vercel/openai/gpt-6.1-terra": "exploratory",
         "vercel/openai/gpt-6.1-terra-fast": "exploratory",
+        "vercel/openai/gpt-6.2-astra": "exploratory",
+        "vercel/openai/gpt-6.2-astra-fast": "exploratory",
+        "vercel/openai/gpt-6.2-sol": "exploratory",
+        "vercel/openai/gpt-6.2-sol-fast": "exploratory",
         "vercel/openai/gpt-image-1": "exploratory",
         "vercel/openai/gpt-image-1-mini": "exploratory",
         "vercel/openai/gpt-image-1.5": "exploratory",
@@ -12921,6 +13322,7 @@
         "vercel/openai/gpt-image-2.6-flare": "exploratory",
         "vercel/openai/gpt-image-2.6-sunburst": "exploratory",
         "vercel/openai/gpt-live-1": "exploratory",
+        "vercel/openai/gpt-live-1.1": "exploratory",
         "vercel/openai/gpt-live-transcribe": "exploratory",
         "vercel/openai/gpt-oss-120b": "deep",
         "vercel/openai/gpt-oss-20b": "standard",
@@ -12979,6 +13381,7 @@
         "vercel/sakana/fugu-ultra": "exploratory",
         "vercel/sakana/fugu-ultra-v2": "exploratory",
         "vercel/sakana/namazu": "exploratory",
+        "vercel/scaledown/extract-1": "exploratory",
         "vercel/scaledown/scaledown-classify-1": "exploratory",
         "vercel/scaledown/scaledown-extract-1": "exploratory",
         "vercel/scaledown/scaledown-summarize-1": "exploratory",
@@ -13018,8 +13421,10 @@
         "vercel/tencent/hy-mt2-pro": "exploratory",
         "vercel/tencent/hy3": "exploratory",
         "vercel/tencent/hy4": "exploratory",
+        "vercel/tencent/hy4-flash": "exploratory",
         "vercel/tencent/hy4-preview": "exploratory",
         "vercel/thinkingmachines/inkling": "exploratory",
+        "vercel/thinkingmachines/inkling-2-mini": "exploratory",
         "vercel/thinkingmachines/inkling-2-small": "exploratory",
         "vercel/thinkingmachines/inkling-small": "exploratory",
         "vercel/topaz/proteus": "exploratory",
@@ -13241,6 +13646,12 @@
           "vision"
         ],
         "vercel/alibaba/qwen3.8-omni-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/alibaba/qwen4-max": [
           "json",
           "reasoning",
           "tools",
@@ -13549,6 +13960,9 @@
         "vercel/bytedance/seedance-2.5": [
           "vision"
         ],
+        "vercel/bytedance/seedance-2.5-flash": [
+          "vision"
+        ],
         "vercel/bytedance/seedance-v1.0-pro": [
           "vision"
         ],
@@ -13577,6 +13991,12 @@
           "vision"
         ],
         "vercel/bytedance/seedream-5.0-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/bytedance/seedream-5.5": [
           "json",
           "reasoning",
           "tools",
@@ -13880,6 +14300,12 @@
           "tools",
           "vision"
         ],
+        "vercel/google/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "vercel/google/gemini-decision-1": [
           "vision"
         ],
@@ -13919,6 +14345,12 @@
         "vercel/google/text-multilingual-embedding-002": [
           "reasoning",
           "tools"
+        ],
+        "vercel/heygen/heygen-decision-1": [
+          "vision"
+        ],
+        "vercel/heygen/heygen-decision-1-turbo": [
+          "vision"
         ],
         "vercel/heygen/heygen-video-1": [
           "vision"
@@ -14040,6 +14472,12 @@
           "vision"
         ],
         "vercel/liquid/d1-ultra": [
+          "vision"
+        ],
+        "vercel/liquid/d1.2": [
+          "vision"
+        ],
+        "vercel/liquid/d1.2-ultra": [
           "vision"
         ],
         "vercel/liquid/lfm2.5-24b-a2b": [
@@ -14175,7 +14613,6 @@
           "tools"
         ],
         "vercel/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -14243,6 +14680,9 @@
         "vercel/mixedbread/toast-1": [
           "json",
           "tools"
+        ],
+        "vercel/modaic/mo": [
+          "vision"
         ],
         "vercel/moonshotai/kimi-k2": [
           "tools"
@@ -14806,6 +15246,30 @@
           "tools",
           "vision"
         ],
+        "vercel/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/openai/gpt-6.2-astra-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/openai/gpt-6.2-sol-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "vercel/openai/gpt-image-1": [
           "json",
           "tools",
@@ -14847,6 +15311,11 @@
           "vision"
         ],
         "vercel/openai/gpt-live-1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "vercel/openai/gpt-live-1.1": [
           "json",
           "tools",
           "vision"
@@ -15033,6 +15502,9 @@
           "json",
           "reasoning",
           "tools",
+          "vision"
+        ],
+        "vercel/scaledown/extract-1": [
           "vision"
         ],
         "vercel/scaledown/scaledown-extract-1": [
@@ -15223,6 +15695,12 @@
           "tools",
           "vision"
         ],
+        "vercel/tencent/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "vercel/tencent/hy4-preview": [
           "json",
           "reasoning",
@@ -15230,6 +15708,12 @@
           "vision"
         ],
         "vercel/thinkingmachines/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "vercel/thinkingmachines/inkling-2-mini": [
           "json",
           "reasoning",
           "tools",
@@ -15425,6 +15909,7 @@
         "venice/e2ee-glm-5-3-p": "exploratory",
         "venice/e2ee-gpt-oss-120b-p": "deep",
         "venice/e2ee-kimi-k2-6": "exploratory",
+        "venice/e2ee-kimi-k3-1-pro-p": "exploratory",
         "venice/e2ee-kimi-k3-p": "exploratory",
         "venice/e2ee-qwen-2-5-7b-p": "exploratory",
         "venice/e2ee-qwen3-6-35b-a3b": "standard",
@@ -15440,7 +15925,9 @@
         "venice/gemini-4-argon": "exploratory",
         "venice/gemini-4-carbon": "exploratory",
         "venice/gemini-4-hydrogen": "exploratory",
+        "venice/gemini-4-neon": "exploratory",
         "venice/gemma-4-uncensored": "exploratory",
+        "venice/glm-5-3-flash-uncensored": "exploratory",
         "venice/google-gemma-3-27b-it": "standard",
         "venice/google-gemma-4-26b-a4b-it": "standard",
         "venice/google-gemma-4-31b-it": "standard",
@@ -15452,8 +15939,10 @@
         "venice/grok-4-7": "exploratory",
         "venice/grok-build-0-1": "exploratory",
         "venice/hermes-3-llama-3.1-405b": "deep",
+        "venice/hy4": "exploratory",
         "venice/hy4-preview": "exploratory",
         "venice/inkling": "exploratory",
+        "venice/inkling-2-mini": "exploratory",
         "venice/kimi-k2-5": "exploratory",
         "venice/kimi-k2-6": "exploratory",
         "venice/kimi-k2-7-code": "exploratory",
@@ -15499,6 +15988,10 @@
         "venice/openai-gpt-61-sol": "exploratory",
         "venice/openai-gpt-61-sol-ultrafast": "exploratory",
         "venice/openai-gpt-61-terra": "exploratory",
+        "venice/openai-gpt-62-astra": "exploratory",
+        "venice/openai-gpt-62-astra-pro": "exploratory",
+        "venice/openai-gpt-62-sol": "exploratory",
+        "venice/openai-gpt-62-sol-pro": "exploratory",
         "venice/openai-gpt-oss-120b": "deep",
         "venice/qwen-3-6-plus": "exploratory",
         "venice/qwen-3-7-max": "exploratory",
@@ -15755,6 +16248,12 @@
         "venice/e2ee-kimi-k2-6": [
           "tools"
         ],
+        "venice/e2ee-kimi-k3-1-pro-p": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "venice/e2ee-kimi-k3-p": [
           "json",
           "reasoning",
@@ -15838,11 +16337,22 @@
           "tools",
           "vision"
         ],
+        "venice/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "venice/gemma-4-uncensored": [
           "json",
           "reasoning",
           "tools",
           "vision"
+        ],
+        "venice/glm-5-3-flash-uncensored": [
+          "json",
+          "reasoning",
+          "tools"
         ],
         "venice/google-gemma-3-27b-it": [
           "json",
@@ -15905,6 +16415,12 @@
         "venice/hermes-3-llama-3.1-405b": [
           "json"
         ],
+        "venice/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "venice/hy4-preview": [
           "json",
           "reasoning",
@@ -15912,6 +16428,12 @@
           "vision"
         ],
         "venice/inkling": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "venice/inkling-2-mini": [
+          "json",
           "reasoning",
           "tools",
           "vision"
@@ -15985,7 +16507,6 @@
           "tools"
         ],
         "venice/minimax-m27": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -16154,6 +16675,30 @@
           "tools",
           "vision"
         ],
+        "venice/openai-gpt-62-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "venice/openai-gpt-62-astra-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "venice/openai-gpt-62-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "venice/openai-gpt-62-sol-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "venice/openai-gpt-oss-120b": [
           "json",
           "reasoning",
@@ -16195,6 +16740,12 @@
           "vision"
         ],
         "venice/qwen-3-8-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "venice/qwen-4-max": [
           "json",
           "reasoning",
           "tools",
@@ -16462,6 +17013,16 @@
         "requesty/azure/gpt-6.1-terra@polandcentral": "exploratory",
         "requesty/azure/gpt-6.1-terra@swedencentral": "exploratory",
         "requesty/azure/gpt-6.1-terra@westeurope": "exploratory",
+        "requesty/azure/gpt-6.2-astra@eastus": "exploratory",
+        "requesty/azure/gpt-6.2-astra@francecentral": "exploratory",
+        "requesty/azure/gpt-6.2-astra@germanywestcentral": "exploratory",
+        "requesty/azure/gpt-6.2-astra@swedencentral": "exploratory",
+        "requesty/azure/gpt-6.2-astra@westeurope": "exploratory",
+        "requesty/azure/gpt-6.2-sol@eastus": "exploratory",
+        "requesty/azure/gpt-6.2-sol@francecentral": "exploratory",
+        "requesty/azure/gpt-6.2-sol@germanywestcentral": "exploratory",
+        "requesty/azure/gpt-6.2-sol@swedencentral": "exploratory",
+        "requesty/azure/gpt-6.2-sol@westeurope": "exploratory",
         "requesty/azure/o4-mini@eastus2": "exploratory",
         "requesty/azure/o4-mini@francecentral": "exploratory",
         "requesty/azure/o4-mini@germanywestcentral": "exploratory",
@@ -16696,8 +17257,11 @@
         "requesty/doubleword/deepseek-v4-flash-0424:flex": "exploratory",
         "requesty/doubleword/deepseek-v4-pro-0424": "exploratory",
         "requesty/doubleword/deepseek-v4-pro-0424:flex": "exploratory",
+        "requesty/doubleword/deepseek-v4.1-flash-1017": "exploratory",
         "requesty/doubleword/glm-5.2": "exploratory",
         "requesty/doubleword/glm-5.2:flex": "exploratory",
+        "requesty/doubleword/glm-5.3-flash": "exploratory",
+        "requesty/doubleword/kimi-k3.1-pro": "exploratory",
         "requesty/doubleword/nvidia-nemotron-3-ultra": "exploratory",
         "requesty/doubleword/nvidia-nemotron-3-ultra:flex": "exploratory",
         "requesty/fireworks/deepseek-v4-flash-0731": "exploratory",
@@ -16717,12 +17281,14 @@
         "requesty/fireworks/kimi-k3": "exploratory",
         "requesty/fireworks/kimi-k3.1-pro": "exploratory",
         "requesty/fireworks/minimax-m3": "exploratory",
+        "requesty/fireworks/minimax-m3.1-flash": "exploratory",
         "requesty/fireworks/muse-glimmer-30b": "standard",
         "requesty/fireworks/muse-spark-open": "exploratory",
         "requesty/fireworks/nemotron-3-ultra-nvfp4": "exploratory",
         "requesty/fireworks/nemotron-lightning-3.5-30b-a3b": "standard",
         "requesty/fireworks/qwen3.7-plus": "exploratory",
         "requesty/fireworks/qwen3.8-max": "exploratory",
+        "requesty/fireworks/qwen4-max": "exploratory",
         "requesty/fireworks/ultramarine-1-flash": "exploratory",
         "requesty/google/gemini-2.5-flash": "standard",
         "requesty/google/gemini-2.5-flash-image": "exploratory",
@@ -16752,7 +17318,11 @@
         "requesty/google/gemma-4-31b-it": "standard",
         "requesty/groq/openai/gpt-oss-120b": "deep",
         "requesty/groq/openai/gpt-oss-20b": "standard",
+        "requesty/inceptron/deepseek-v4-flash-0731": "exploratory",
+        "requesty/inceptron/deepseek-v4.1-flash-1017": "exploratory",
         "requesty/inceptron/glm-5.2": "exploratory",
+        "requesty/inceptron/glm-5.3": "exploratory",
+        "requesty/inceptron/glm-5.3-flash": "exploratory",
         "requesty/inceptron/kimi-k2.6": "exploratory",
         "requesty/inceptron/kimi-k2.7-code": "exploratory",
         "requesty/inceptron/minimax-m2.5": "standard",
@@ -16932,6 +17502,8 @@
         "requesty/openai/gpt-6.1-sol:flex": "exploratory",
         "requesty/openai/gpt-6.1-terra": "exploratory",
         "requesty/openai/gpt-6.1-terra:flex": "exploratory",
+        "requesty/openai/gpt-6.2-astra": "exploratory",
+        "requesty/openai/gpt-6.2-sol": "exploratory",
         "requesty/openai/o1": "deep",
         "requesty/openai/o1:high": "exploratory",
         "requesty/openai/o1:low": "exploratory",
@@ -16949,8 +17521,13 @@
         "requesty/openai/o4-mini:low": "exploratory",
         "requesty/openai/o4-mini:medium": "standard",
         "requesty/parasail/deepseek-v4-flash-0424": "exploratory",
+        "requesty/parasail/deepseek-v4.1-flash": "exploratory",
+        "requesty/parasail/deepseek-v4.1-flash-1017": "exploratory",
         "requesty/parasail/gemma3-27b-it": "standard",
+        "requesty/parasail/glm-5.3-flash": "exploratory",
         "requesty/parasail/google/gemma-4-26b-a4b-it": "standard",
+        "requesty/parasail/kimi-k3.1-pro": "exploratory",
+        "requesty/parasail/minimax-m3.1-flash": "exploratory",
         "requesty/parasail/parasail-qwen25-vl-72b-instruct": "standard",
         "requesty/parasail/parasail-qwen3-235b-a22b-instruct-2507": "deep",
         "requesty/particle/particle-1": "exploratory",
@@ -16983,7 +17560,9 @@
         "requesty/sail/kimi-k2.6": "exploratory",
         "requesty/sakana/fugu-ultra": "exploratory",
         "requesty/scaleway/deepseek-v4-flash-0731": "exploratory",
+        "requesty/scaleway/deepseek-v4.1-flash-1017": "exploratory",
         "requesty/scaleway/glm-5.2": "exploratory",
+        "requesty/scaleway/glm-5.3": "exploratory",
         "requesty/scaleway/gpt-oss-120b": "deep",
         "requesty/sference/clef": "exploratory",
         "requesty/sference/deepseek-v4-flash-0731": "exploratory",
@@ -17000,6 +17579,7 @@
         "requesty/tencent/glm-5.3-flashx": "exploratory",
         "requesty/tencent/hy3": "exploratory",
         "requesty/tencent/hy4": "exploratory",
+        "requesty/tencent/hy4-flash": "exploratory",
         "requesty/tencent/hy4-preview": "exploratory",
         "requesty/tencent/kimi-k2.7-code": "exploratory",
         "requesty/tencent/kimi-k2.7-code-highspeed": "exploratory",
@@ -17163,6 +17743,9 @@
         "requesty/vertex/gemini-4-hydrogen": "exploratory",
         "requesty/vertex/gemini-4-hydrogen@eu": "exploratory",
         "requesty/vertex/gemini-4-hydrogen@us": "exploratory",
+        "requesty/vertex/gemini-4-neon": "exploratory",
+        "requesty/vertex/gemini-4-neon@eu": "exploratory",
+        "requesty/vertex/gemini-4-neon@us": "exploratory",
         "requesty/vertex/kimi-k2": "deep",
         "requesty/xai/grok-3": "deep",
         "requesty/xai/grok-3-mini": "standard",
@@ -17903,6 +18486,66 @@
           "vision"
         ],
         "requesty/azure/gpt-6.1-terra@westeurope": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-astra@eastus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-astra@francecentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-astra@germanywestcentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-astra@swedencentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-astra@westeurope": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-sol@eastus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-sol@francecentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-sol@germanywestcentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-sol@swedencentral": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/azure/gpt-6.2-sol@westeurope": [
           "json",
           "reasoning",
           "tools",
@@ -19095,6 +19738,12 @@
           "reasoning",
           "tools"
         ],
+        "requesty/doubleword/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/doubleword/glm-5.2": [
           "json",
           "reasoning",
@@ -19104,6 +19753,18 @@
           "json",
           "reasoning",
           "tools"
+        ],
+        "requesty/doubleword/glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/doubleword/kimi-k3.1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "requesty/doubleword/nvidia-nemotron-3-ultra": [
           "reasoning",
@@ -19207,6 +19868,12 @@
           "tools",
           "vision"
         ],
+        "requesty/fireworks/minimax-m3.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/fireworks/muse-glimmer-30b": [
           "json",
           "reasoning",
@@ -19233,6 +19900,12 @@
           "vision"
         ],
         "requesty/fireworks/qwen3.8-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/fireworks/qwen4-max": [
           "json",
           "reasoning",
           "tools",
@@ -19400,10 +20073,32 @@
           "reasoning",
           "tools"
         ],
+        "requesty/inceptron/deepseek-v4-flash-0731": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "requesty/inceptron/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/inceptron/glm-5.2": [
           "json",
           "reasoning",
           "tools"
+        ],
+        "requesty/inceptron/glm-5.3": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "requesty/inceptron/glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "requesty/inceptron/kimi-k2.6": [
           "json",
@@ -20272,6 +20967,18 @@
           "tools",
           "vision"
         ],
+        "requesty/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/openai/o1": [
           "json",
           "reasoning",
@@ -20317,12 +21024,42 @@
           "reasoning",
           "tools"
         ],
+        "requesty/parasail/deepseek-v4.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/parasail/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/parasail/gemma3-27b-it": [
           "json",
           "tools",
           "vision"
         ],
+        "requesty/parasail/glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/parasail/google/gemma-4-26b-a4b-it": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/parasail/kimi-k3.1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/parasail/minimax-m3.1-flash": [
           "json",
           "reasoning",
           "tools",
@@ -20481,7 +21218,18 @@
           "reasoning",
           "tools"
         ],
+        "requesty/scaleway/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/scaleway/glm-5.2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "requesty/scaleway/glm-5.3": [
           "json",
           "reasoning",
           "tools"
@@ -20564,6 +21312,12 @@
           "tools"
         ],
         "requesty/tencent/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/tencent/hy4-flash": [
           "json",
           "reasoning",
           "tools",
@@ -21470,6 +22224,24 @@
           "tools",
           "vision"
         ],
+        "requesty/vertex/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/vertex/gemini-4-neon@eu": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "requesty/vertex/gemini-4-neon@us": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "requesty/vertex/kimi-k2": [
           "tools"
         ],
@@ -21697,9 +22469,12 @@
         "bai/gpt-6-sol": "exploratory",
         "bai/gpt-6.1-sol": "exploratory",
         "bai/gpt-6.1-terra": "exploratory",
+        "bai/gpt-6.2-astra": "exploratory",
+        "bai/gpt-6.2-sol": "exploratory",
         "bai/gpt-image-2": "exploratory",
         "bai/hy3": "exploratory",
         "bai/hy4": "exploratory",
+        "bai/hy4-flash": "exploratory",
         "bai/hy4-preview": "exploratory",
         "bai/kimi-k2.6": "exploratory",
         "bai/kimi-k2.8-preview": "exploratory",
@@ -21999,6 +22774,18 @@
           "tools",
           "vision"
         ],
+        "bai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "bai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "bai/gpt-image-2": [
           "json",
           "tools",
@@ -22010,6 +22797,12 @@
           "tools"
         ],
         "bai/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "bai/hy4-flash": [
           "json",
           "reasoning",
           "tools",
@@ -22118,6 +22911,12 @@
           "tools",
           "vision"
         ],
+        "bai/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "bai/seedance-2.0": [
           "vision"
         ],
@@ -22194,6 +22993,7 @@
       "model_reasoning": {
         "xkiro/anthropic/claude-fable-5": "exploratory",
         "xkiro/anthropic/claude-fable-5-1": "exploratory",
+        "xkiro/anthropic/claude-fable-5-2": "exploratory",
         "xkiro/anthropic/claude-haiku-4.5": "exploratory",
         "xkiro/anthropic/claude-haiku-5.5": "exploratory",
         "xkiro/anthropic/claude-opus-4.5": "exploratory",
@@ -22224,8 +23024,12 @@
         "xkiro/cohere/tiny-aya-fire": "exploratory",
         "xkiro/cohere/tiny-aya-global": "exploratory",
         "xkiro/cohere/tiny-aya-water": "exploratory",
+        "xkiro/deepseek/deepseek-chat-v3.1": "deep",
+        "xkiro/deepseek/deepseek-v3.2": "exploratory",
+        "xkiro/deepseek/deepseek-v4-flash": "standard",
         "xkiro/deepseek/deepseek-v4-flash-0731": "exploratory",
         "xkiro/deepseek/deepseek-v4-flash-vision-exp": "exploratory",
+        "xkiro/deepseek/deepseek-v4-pro": "exploratory",
         "xkiro/deepseek/deepseek-v4-pro-0813": "exploratory",
         "xkiro/deepseek/deepseek-v4.1-flash": "exploratory",
         "xkiro/dots-studio/dots-3-note-preview:free": "exploratory",
@@ -22241,12 +23045,18 @@
         "xkiro/google/gemini-4-carbon": "exploratory",
         "xkiro/google/gemini-4-hydrogen": "exploratory",
         "xkiro/inclusionai/ling-3.0-flash-sante:free": "exploratory",
+        "xkiro/inclusionai/ling-3.1-flash": "exploratory",
+        "xkiro/inclusionai/ling-3.1-flash-1019": "exploratory",
         "xkiro/liquid/lfm-2.5-2.6b:free": "exploratory",
         "xkiro/meituan/longcat-2.0": "exploratory",
         "xkiro/meituan/longcat-2.5-preview:free": "exploratory",
+        "xkiro/meta/muse-spark-1.2": "exploratory",
         "xkiro/meta/muse-spark-1.2-contributor": "exploratory",
         "xkiro/meta/muse-spark-1.2-contributor:free": "exploratory",
+        "xkiro/meta/muse-spark-1.3": "exploratory",
+        "xkiro/meta/muse-spark-1.3-contributor": "exploratory",
         "xkiro/meta/muse-spark-1.3-contributor:free": "exploratory",
+        "xkiro/meta/muse-spark-open": "exploratory",
         "xkiro/minimax/minimax-m2": "exploratory",
         "xkiro/minimax/minimax-m2.1": "exploratory",
         "xkiro/minimax/minimax-m2.1-highspeed": "exploratory",
@@ -22262,6 +23072,7 @@
         "xkiro/minimax/minimax-m2.7:free": "exploratory",
         "xkiro/minimax/minimax-m2:free": "exploratory",
         "xkiro/minimax/minimax-m3": "exploratory",
+        "xkiro/minimax/minimax-m3.1-flash": "exploratory",
         "xkiro/minimax/minimax-m3:free": "exploratory",
         "xkiro/mistralai/codestral-2508": "exploratory",
         "xkiro/mistralai/devstral-medium": "standard",
@@ -22296,6 +23107,8 @@
         "xkiro/openai/gpt-6-sol": "exploratory",
         "xkiro/openai/gpt-6.1-sol": "exploratory",
         "xkiro/openai/gpt-6.1-terra": "exploratory",
+        "xkiro/openai/gpt-6.2-astra": "exploratory",
+        "xkiro/openai/gpt-6.2-sol": "exploratory",
         "xkiro/qwen/qwen-plus-2025-07-28:free": "exploratory",
         "xkiro/qwen/qwen3-coder-plus:free": "exploratory",
         "xkiro/qwen/qwen3-max:free": "exploratory",
@@ -22316,6 +23129,7 @@
         "xkiro/qwen/qwen3.7-plus": "exploratory",
         "xkiro/qwen/qwen3.7-plus:free": "exploratory",
         "xkiro/qwen/qwen3.8-max": "exploratory",
+        "xkiro/qwen/qwen3.8-max-preview:free": "exploratory",
         "xkiro/qwen/qwen3.8-max:free": "exploratory",
         "xkiro/qwen/qwen3.8-omni-flash:free": "exploratory",
         "xkiro/sensenova/sensenova-6.7-flash-lite": "exploratory",
@@ -22324,6 +23138,7 @@
         "xkiro/stealth/space-bunny-alpha:free": "exploratory",
         "xkiro/tencent/hy3": "exploratory",
         "xkiro/tencent/hy3-preview": "exploratory",
+        "xkiro/tencent/hy4": "exploratory",
         "xkiro/tencent/hy4-preview": "exploratory",
         "xkiro/x-ai/grok-4.5": "exploratory",
         "xkiro/x-ai/grok-4.6": "exploratory",
@@ -22352,6 +23167,8 @@
         "xkiro/z-ai/glm-5.2": "exploratory",
         "xkiro/z-ai/glm-5.3": "exploratory",
         "xkiro/z-ai/glm-5.3-flash": "exploratory",
+        "xkiro/z-ai/glm-5.3-flashx": "exploratory",
+        "xkiro/z-ai/glm-5.3-flashx-legal": "exploratory",
         "xkiro/z-ai/glm-5v-turbo": "exploratory"
       },
       "free_limits": {},
@@ -22363,6 +23180,12 @@
           "vision"
         ],
         "xkiro/anthropic/claude-fable-5-1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/anthropic/claude-fable-5-2": [
           "json",
           "reasoning",
           "tools",
@@ -22500,6 +23323,21 @@
         "xkiro/cohere/tiny-aya-water": [
           "tools"
         ],
+        "xkiro/deepseek/deepseek-chat-v3.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "xkiro/deepseek/deepseek-v3.2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "xkiro/deepseek/deepseek-v4-flash": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
         "xkiro/deepseek/deepseek-v4-flash-0731": [
           "json",
           "reasoning",
@@ -22510,6 +23348,11 @@
           "reasoning",
           "tools",
           "vision"
+        ],
+        "xkiro/deepseek/deepseek-v4-pro": [
+          "json",
+          "reasoning",
+          "tools"
         ],
         "xkiro/deepseek/deepseek-v4-pro-0813": [
           "json",
@@ -22598,10 +23441,28 @@
           "reasoning",
           "tools"
         ],
+        "xkiro/inclusionai/ling-3.1-flash": [
+          "reasoning",
+          "tools"
+        ],
+        "xkiro/inclusionai/ling-3.1-flash-1019": [
+          "reasoning",
+          "tools"
+        ],
         "xkiro/liquid/lfm-2.5-2.6b:free": [
           "json",
           "reasoning",
           "tools"
+        ],
+        "xkiro/meituan/longcat-2.0": [
+          "reasoning",
+          "tools"
+        ],
+        "xkiro/meta/muse-spark-1.2": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "xkiro/meta/muse-spark-1.2-contributor": [
           "json",
@@ -22615,7 +23476,25 @@
           "tools",
           "vision"
         ],
+        "xkiro/meta/muse-spark-1.3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/meta/muse-spark-1.3-contributor": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "xkiro/meta/muse-spark-1.3-contributor:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/meta/muse-spark-open": [
           "json",
           "reasoning",
           "tools",
@@ -22647,7 +23526,6 @@
           "tools"
         ],
         "xkiro/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -22657,6 +23535,12 @@
           "tools"
         ],
         "xkiro/minimax/minimax-m3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/minimax/minimax-m3.1-flash": [
           "json",
           "reasoning",
           "tools",
@@ -22829,12 +23713,92 @@
           "tools",
           "vision"
         ],
+        "xkiro/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen-plus-2025-07-28:free": [
+          "json",
+          "tools"
+        ],
+        "xkiro/qwen/qwen3-coder-plus:free": [
+          "json",
+          "tools"
+        ],
+        "xkiro/qwen/qwen3-max:free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "xkiro/qwen/qwen3.5-397b-a17b:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.5-flash:free": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.5-omni-flash:free": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.5-omni-plus:free": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "xkiro/qwen/qwen3.5-plus": [
           "reasoning",
           "tools",
           "vision"
         ],
+        "xkiro/qwen/qwen3.5-plus:free": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.6-27b:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.6-35b-a3b:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.6-max-preview:free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
         "xkiro/qwen/qwen3.6-plus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.6-plus:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.7-flash:free": [
           "json",
           "reasoning",
           "tools",
@@ -22845,13 +23809,42 @@
           "reasoning",
           "tools"
         ],
+        "xkiro/qwen/qwen3.7-max:free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
         "xkiro/qwen/qwen3.7-plus": [
           "json",
           "reasoning",
           "tools",
           "vision"
         ],
+        "xkiro/qwen/qwen3.7-plus:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "xkiro/qwen/qwen3.8-max": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.8-max-preview:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.8-max:free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/qwen/qwen3.8-omni-flash:free": [
+          "json",
           "reasoning",
           "tools",
           "vision"
@@ -22881,10 +23874,17 @@
           "reasoning",
           "tools"
         ],
+        "xkiro/tencent/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "xkiro/tencent/hy4-preview": [
           "json",
           "reasoning",
-          "tools"
+          "tools",
+          "vision"
         ],
         "xkiro/x-ai/grok-4.5": [
           "json",
@@ -23031,6 +24031,18 @@
           "tools",
           "vision"
         ],
+        "xkiro/z-ai/glm-5.3-flashx": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "xkiro/z-ai/glm-5.3-flashx-legal": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "xkiro/z-ai/glm-5v-turbo": [
           "json",
           "reasoning",
@@ -23091,43 +24103,400 @@
       ],
       "model_reasoning": {
         "aihubmix/agents-a1-free": "exploratory",
+        "aihubmix/agnes-2.5-flash": "exploratory",
+        "aihubmix/agnes-3.0-flash": "exploratory",
+        "aihubmix/auto": "exploratory",
+        "aihubmix/cc-deepseek-v3": "exploratory",
+        "aihubmix/cc-deepseek-v3.1": "deep",
+        "aihubmix/cc-glm-4.6": "exploratory",
+        "aihubmix/cc-glm-4.7": "exploratory",
+        "aihubmix/cc-glm-5": "exploratory",
+        "aihubmix/cc-glm-5-turbo": "exploratory",
+        "aihubmix/cc-glm-5.1": "exploratory",
+        "aihubmix/cc-kimi-k2-instruct": "deep",
+        "aihubmix/cc-kimi-k2-instruct-0905": "exploratory",
+        "aihubmix/cc-kimi-k2-thinking": "exploratory",
+        "aihubmix/cc-minimax-m2": "exploratory",
+        "aihubmix/cc-minimax-m2.1": "exploratory",
+        "aihubmix/cc-minimax-m2.5": "standard",
+        "aihubmix/cc-minimax-m2.5-highspeed": "exploratory",
+        "aihubmix/cc-minimax-m2.7": "exploratory",
+        "aihubmix/cc-minimax-m2.7-highspeed": "exploratory",
+        "aihubmix/cc-minimax-m3": "exploratory",
+        "aihubmix/claude-fable-5": "exploratory",
+        "aihubmix/claude-fable-5-1": "exploratory",
+        "aihubmix/claude-fable-5-2": "exploratory",
+        "aihubmix/claude-haiku-4-5": "exploratory",
+        "aihubmix/claude-haiku-5-5": "exploratory",
+        "aihubmix/claude-opus-4-1": "exploratory",
+        "aihubmix/claude-opus-4-5": "exploratory",
+        "aihubmix/claude-opus-4-6": "exploratory",
+        "aihubmix/claude-opus-4-7": "exploratory",
+        "aihubmix/claude-opus-4-8": "exploratory",
+        "aihubmix/claude-opus-5": "exploratory",
+        "aihubmix/claude-opus-5-5": "exploratory",
+        "aihubmix/claude-sonnet-4-5": "exploratory",
+        "aihubmix/claude-sonnet-4-6": "exploratory",
+        "aihubmix/claude-sonnet-5": "exploratory",
+        "aihubmix/claude-sonnet-5-5": "exploratory",
+        "aihubmix/codestral-latest": "exploratory",
+        "aihubmix/coding-glm-4.5-air": "standard",
+        "aihubmix/coding-glm-4.6": "exploratory",
         "aihubmix/coding-glm-4.6-free": "exploratory",
+        "aihubmix/coding-glm-4.7": "exploratory",
         "aihubmix/coding-glm-4.7-free": "exploratory",
+        "aihubmix/coding-glm-5": "exploratory",
         "aihubmix/coding-glm-5-free": "exploratory",
+        "aihubmix/coding-glm-5-turbo": "exploratory",
         "aihubmix/coding-glm-5-turbo-free": "exploratory",
+        "aihubmix/coding-glm-5.1": "exploratory",
         "aihubmix/coding-glm-5.1-free": "exploratory",
+        "aihubmix/coding-glm-5.2": "exploratory",
         "aihubmix/coding-glm-5.2-free": "exploratory",
+        "aihubmix/coding-glm-5.3": "exploratory",
+        "aihubmix/coding-glm-5.3-flash": "exploratory",
         "aihubmix/coding-glm-5.3-flash-free": "exploratory",
         "aihubmix/coding-glm-5.3-free": "exploratory",
         "aihubmix/coding-glm-5.4-free": "exploratory",
+        "aihubmix/coding-kimi-k3": "exploratory",
         "aihubmix/coding-kimi-k3-free": "exploratory",
+        "aihubmix/coding-kimi-k3.1-pro": "exploratory",
+        "aihubmix/coding-kimi-k3.1-pro-highspeed": "exploratory",
+        "aihubmix/coding-minimax-m2": "exploratory",
         "aihubmix/coding-minimax-m2-free": "exploratory",
+        "aihubmix/coding-minimax-m2.1": "exploratory",
         "aihubmix/coding-minimax-m2.1-free": "exploratory",
-        "aihubmix/coding-minimax-m2.5-free": "exploratory",
+        "aihubmix/coding-minimax-m2.5": "standard",
+        "aihubmix/coding-minimax-m2.5-free": "standard",
+        "aihubmix/coding-minimax-m2.5-highspeed": "exploratory",
+        "aihubmix/coding-minimax-m2.7": "exploratory",
         "aihubmix/coding-minimax-m2.7-free": "exploratory",
+        "aihubmix/coding-minimax-m2.7-highspeed": "exploratory",
+        "aihubmix/coding-minimax-m3": "exploratory",
         "aihubmix/coding-minimax-m3-free": "exploratory",
+        "aihubmix/coding-minimax-m3.1-flash": "exploratory",
+        "aihubmix/coding-qwen4-max-preview": "exploratory",
+        "aihubmix/coding-xiaomi-mimo-v2.6-flash": "exploratory",
+        "aihubmix/command-a-03-2025": "exploratory",
+        "aihubmix/command-a-plus-05-2026": "exploratory",
+        "aihubmix/command-r": "exploratory",
+        "aihubmix/command-r-08-2024": "exploratory",
+        "aihubmix/command-r-plus": "exploratory",
+        "aihubmix/command-r-plus-08-2024": "standard",
+        "aihubmix/computer-use-preview": "exploratory",
+        "aihubmix/davinci-002": "exploratory",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-llama-70b": "deep",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-llama-8b": "deep",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-1.5b": "deep",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-14b": "deep",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-32b": "deep",
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-7b": "deep",
+        "aihubmix/deepseek-r1-distill-llama-70b": "deep",
+        "aihubmix/deepseek-v3.2": "exploratory",
+        "aihubmix/deepseek-v4-flash": "standard",
+        "aihubmix/deepseek-v4-flash-0731": "exploratory",
+        "aihubmix/deepseek-v4-flash-0731-fast": "exploratory",
+        "aihubmix/deepseek-v4-flash-vision-exp": "exploratory",
+        "aihubmix/deepseek-v4-pro": "exploratory",
+        "aihubmix/deepseek-v4-pro-0813": "exploratory",
+        "aihubmix/deepseek-v4.1-flash": "exploratory",
+        "aihubmix/deepseek-v4.1-flash-1017": "exploratory",
         "aihubmix/dots-3-note-preview-free": "exploratory",
+        "aihubmix/doubao-seed-2-1-pro": "exploratory",
+        "aihubmix/ernie-5.5-flash-preview": "exploratory",
         "aihubmix/ernie-5.5-flash-preview-free": "exploratory",
         "aihubmix/flint-v1.0-free": "exploratory",
+        "aihubmix/gemini-2.5-flash-image": "exploratory",
+        "aihubmix/gemini-2.5-pro": "deep",
+        "aihubmix/gemini-3-flash-preview": "standard",
+        "aihubmix/gemini-3-pro-image": "exploratory",
+        "aihubmix/gemini-3-pro-image-preview": "exploratory",
+        "aihubmix/gemini-3.1-flash-image": "exploratory",
+        "aihubmix/gemini-3.1-flash-image-preview": "exploratory",
+        "aihubmix/gemini-3.1-flash-lite": "exploratory",
+        "aihubmix/gemini-3.1-flash-lite-image": "exploratory",
+        "aihubmix/gemini-3.1-pro-preview": "exploratory",
+        "aihubmix/gemini-3.1-pro-preview-customtools": "exploratory",
+        "aihubmix/gemini-3.5-flash": "exploratory",
+        "aihubmix/gemini-3.5-flash-lite": "exploratory",
+        "aihubmix/gemini-3.6-flash": "exploratory",
+        "aihubmix/gemini-3.7-flash": "exploratory",
+        "aihubmix/gemini-3.8-flash": "exploratory",
+        "aihubmix/gemini-4-argon": "exploratory",
+        "aihubmix/gemini-4-carbon": "exploratory",
+        "aihubmix/gemini-4-hydrogen": "exploratory",
+        "aihubmix/gemini-4-neon": "exploratory",
+        "aihubmix/gemini-nano-banana-2.1": "exploratory",
+        "aihubmix/gemini-pro": "exploratory",
+        "aihubmix/gemma-3-12b-it": "exploratory",
+        "aihubmix/gemma-3-1b-it": "exploratory",
+        "aihubmix/gemma-3-27b-it": "standard",
+        "aihubmix/gemma-3-4b-it": "exploratory",
+        "aihubmix/gemma-4-26b-a4b-it": "standard",
         "aihubmix/gemma-4-26b-a4b-it-free": "standard",
+        "aihubmix/gemma-4-31b-it": "standard",
         "aihubmix/gemma-4-31b-it-free": "standard",
+        "aihubmix/gemma-7b-it": "exploratory",
+        "aihubmix/glm-4.5": "deep",
+        "aihubmix/glm-4.5-air": "standard",
+        "aihubmix/glm-4.5-airx": "exploratory",
+        "aihubmix/glm-4.5-x": "exploratory",
+        "aihubmix/glm-4.5v": "exploratory",
+        "aihubmix/glm-4.6": "exploratory",
+        "aihubmix/glm-4.6v": "exploratory",
+        "aihubmix/glm-4.7": "exploratory",
         "aihubmix/glm-4.7-flash-free": "exploratory",
+        "aihubmix/glm-5-turbo": "exploratory",
+        "aihubmix/glm-5.1": "exploratory",
+        "aihubmix/glm-5.2": "exploratory",
+        "aihubmix/glm-5.2-fast-preview": "exploratory",
+        "aihubmix/glm-5.3": "exploratory",
+        "aihubmix/glm-5.3-flash": "exploratory",
+        "aihubmix/glm-5.3-flashx": "exploratory",
+        "aihubmix/glm-5.3-prime": "exploratory",
+        "aihubmix/glm-5v-turbo": "exploratory",
+        "aihubmix/google-gemma-3-27b-it": "standard",
+        "aihubmix/google/gemma-2-27b-it": "standard",
+        "aihubmix/gpt-3.5-turbo": "exploratory",
+        "aihubmix/gpt-3.5-turbo-1106": "exploratory",
+        "aihubmix/gpt-3.5-turbo-16k": "exploratory",
+        "aihubmix/gpt-3.5-turbo-instruct": "exploratory",
+        "aihubmix/gpt-4": "exploratory",
+        "aihubmix/gpt-4-0613": "exploratory",
+        "aihubmix/gpt-4-turbo": "exploratory",
+        "aihubmix/gpt-4-turbo-2024-04-09": "exploratory",
+        "aihubmix/gpt-4.1": "exploratory",
+        "aihubmix/gpt-4.1-mini": "exploratory",
+        "aihubmix/gpt-4.1-nano": "exploratory",
+        "aihubmix/gpt-4o": "standard",
+        "aihubmix/gpt-4o-2024-05-13": "exploratory",
+        "aihubmix/gpt-4o-2024-08-06": "exploratory",
+        "aihubmix/gpt-4o-2024-11-20": "exploratory",
+        "aihubmix/gpt-4o-mini": "exploratory",
+        "aihubmix/gpt-4o-mini-2024-07-18": "exploratory",
+        "aihubmix/gpt-4o-mini-search-preview": "exploratory",
+        "aihubmix/gpt-4o-search-preview": "exploratory",
+        "aihubmix/gpt-5": "exploratory",
+        "aihubmix/gpt-5-chat-latest": "exploratory",
+        "aihubmix/gpt-5-codex": "exploratory",
+        "aihubmix/gpt-5-mini": "exploratory",
+        "aihubmix/gpt-5-nano": "exploratory",
+        "aihubmix/gpt-5-pro": "exploratory",
+        "aihubmix/gpt-5.1": "exploratory",
+        "aihubmix/gpt-5.1-chat-latest": "exploratory",
+        "aihubmix/gpt-5.1-codex": "exploratory",
+        "aihubmix/gpt-5.1-codex-max": "exploratory",
+        "aihubmix/gpt-5.1-codex-mini": "exploratory",
+        "aihubmix/gpt-5.2": "exploratory",
+        "aihubmix/gpt-5.2-chat-latest": "exploratory",
+        "aihubmix/gpt-5.2-codex": "exploratory",
+        "aihubmix/gpt-5.2-pro": "exploratory",
+        "aihubmix/gpt-5.3-chat-latest": "exploratory",
+        "aihubmix/gpt-5.3-codex": "exploratory",
+        "aihubmix/gpt-5.4": "exploratory",
+        "aihubmix/gpt-5.4-mini": "exploratory",
+        "aihubmix/gpt-5.4-nano": "exploratory",
+        "aihubmix/gpt-5.4-pro": "exploratory",
+        "aihubmix/gpt-5.5": "exploratory",
+        "aihubmix/gpt-5.5-pro": "exploratory",
+        "aihubmix/gpt-5.6-luna": "exploratory",
+        "aihubmix/gpt-5.6-sol": "exploratory",
+        "aihubmix/gpt-5.6-sol-pro": "exploratory",
+        "aihubmix/gpt-5.6-terra": "exploratory",
+        "aihubmix/gpt-6-astra": "exploratory",
+        "aihubmix/gpt-6-luna": "exploratory",
+        "aihubmix/gpt-6-sol": "exploratory",
+        "aihubmix/gpt-6.1-sol": "exploratory",
+        "aihubmix/gpt-6.1-terra": "exploratory",
+        "aihubmix/gpt-6.2-astra": "exploratory",
+        "aihubmix/gpt-6.2-sol": "exploratory",
+        "aihubmix/gpt-chat-latest": "exploratory",
+        "aihubmix/gpt-oss-120b": "deep",
+        "aihubmix/gpt-oss-20b": "standard",
+        "aihubmix/grok-3-mini": "standard",
+        "aihubmix/grok-4": "exploratory",
+        "aihubmix/grok-4-1-fast-non-reasoning": "deep",
+        "aihubmix/grok-4-1-fast-reasoning": "deep",
+        "aihubmix/grok-4-20-non-reasoning": "deep",
+        "aihubmix/grok-4-20-reasoning": "deep",
+        "aihubmix/grok-4.3": "exploratory",
+        "aihubmix/grok-4.5": "exploratory",
+        "aihubmix/grok-4.6": "exploratory",
+        "aihubmix/grok-4.7": "exploratory",
+        "aihubmix/grok-build-0.1": "exploratory",
+        "aihubmix/grok-code-fast-1": "exploratory",
+        "aihubmix/groq-llama-3.1-8b-instant": "exploratory",
+        "aihubmix/groq-llama-3.3-70b-versatile": "standard",
+        "aihubmix/gryphe/mythomax-l2-13b": "exploratory",
+        "aihubmix/hy3": "exploratory",
+        "aihubmix/hy4": "exploratory",
+        "aihubmix/hy4-flash": "exploratory",
+        "aihubmix/hy4-preview": "exploratory",
+        "aihubmix/inkling-2-small": "exploratory",
         "aihubmix/intern-s2-free": "exploratory",
         "aihubmix/k2.6-code-preview-free": "exploratory",
         "aihubmix/kimi-for-coding-free": "exploratory",
+        "aihubmix/kimi-k2-instruct": "deep",
+        "aihubmix/kimi-k2-thinking": "exploratory",
+        "aihubmix/kimi-k2.5": "exploratory",
+        "aihubmix/kimi-k2.6": "exploratory",
+        "aihubmix/kimi-k2.7-code": "exploratory",
+        "aihubmix/kimi-k2.7-code-highspeed": "exploratory",
+        "aihubmix/kimi-k3": "exploratory",
+        "aihubmix/kimi-k3.1-pro": "exploratory",
+        "aihubmix/kimi-k3.1-pro-highspeed": "exploratory",
+        "aihubmix/laguna-s-2.1": "exploratory",
+        "aihubmix/laguna-xs-2.1": "exploratory",
         "aihubmix/lfm-2.5-2.6b-free": "exploratory",
         "aihubmix/lfm-3-1.7b-free": "exploratory",
+        "aihubmix/ling-3.0-flash": "exploratory",
+        "aihubmix/ling-3.1-flash": "exploratory",
         "aihubmix/ling-3.2-flash-free": "exploratory",
+        "aihubmix/llama-3.1-405b-instruct": "deep",
+        "aihubmix/llama-3.1-70b": "standard",
+        "aihubmix/llama-3.1-70b-versatile": "standard",
+        "aihubmix/llama-3.1-8b-instant": "exploratory",
+        "aihubmix/llama-3.2-11b-vision-preview": "exploratory",
+        "aihubmix/llama-3.2-1b-preview": "exploratory",
+        "aihubmix/llama-3.2-3b-preview": "exploratory",
+        "aihubmix/llama-3.2-90b-vision-preview": "standard",
+        "aihubmix/llama-3.3-70b": "standard",
+        "aihubmix/llama-4-maverick": "exploratory",
+        "aihubmix/llama-4-scout": "exploratory",
+        "aihubmix/llama3.1-8b": "exploratory",
+        "aihubmix/longcat-2.0": "exploratory",
+        "aihubmix/mercury-2.5-preview": "exploratory",
+        "aihubmix/meta-llama-3-8b": "exploratory",
+        "aihubmix/meta-llama/llama-3.1-405b-instruct:free": "deep",
+        "aihubmix/meta-llama/llama-3.1-70b-instruct:free": "standard",
+        "aihubmix/meta-llama/llama-3.1-8b-instruct:free": "exploratory",
+        "aihubmix/meta-llama/llama-3.2-11b-vision-instruct:free": "exploratory",
+        "aihubmix/meta-llama/llama-3.2-3b-instruct:free": "exploratory",
+        "aihubmix/meta-llama/llama-3.2-90b-vision-instruct": "standard",
+        "aihubmix/meta/llama-3.1-405b-instruct": "deep",
+        "aihubmix/meta/llama3-8b-chat": "exploratory",
         "aihubmix/mimo-v2-flash-free": "exploratory",
+        "aihubmix/mimo-v2.6-flash": "exploratory",
+        "aihubmix/mimo-v2.6-pro": "exploratory",
+        "aihubmix/mimo-v2.6-pro-ultraspeed": "exploratory",
+        "aihubmix/minimax-m2.1": "exploratory",
+        "aihubmix/minimax-m2.5": "standard",
+        "aihubmix/minimax-m2.5-highspeed": "exploratory",
+        "aihubmix/minimax-m2.7": "exploratory",
+        "aihubmix/minimax-m3": "exploratory",
+        "aihubmix/minimax-m3.1-flash": "exploratory",
+        "aihubmix/minimaxai/minimax-m1-80k": "exploratory",
+        "aihubmix/mistral-large-2407": "standard",
+        "aihubmix/mistral-large-3": "standard",
+        "aihubmix/mistral-large-4-0": "standard",
+        "aihubmix/mistralai/mistral-7b-instruct:free": "exploratory",
+        "aihubmix/muse-spark-1.1": "exploratory",
+        "aihubmix/muse-spark-1.2": "exploratory",
+        "aihubmix/muse-spark-1.3": "exploratory",
+        "aihubmix/muse-wonder": "exploratory",
         "aihubmix/nemotron-3-nano-omni-30b-a3b-reasoning-free": "deep",
         "aihubmix/nemotron-3-ultra-550b-a55b-free": "deep",
         "aihubmix/nemotron-3.5-lightning-free": "exploratory",
         "aihubmix/nemotron-3.5-super-vl-free": "exploratory",
         "aihubmix/north-mini-code-free": "exploratory",
+        "aihubmix/nvidia-llama-3.1-nemotron-70b-instruct": "standard",
+        "aihubmix/nvidia-llama-3.3-nemotron-super-49b-v1.5": "standard",
+        "aihubmix/nvidia-nemotron-3-nano-30b-a3b": "standard",
+        "aihubmix/nvidia-nemotron-3-super-120b-a12b": "deep",
+        "aihubmix/nvidia-nemotron-nano-12b-v2-vl": "exploratory",
+        "aihubmix/nvidia-nemotron-nano-9b-v2": "exploratory",
+        "aihubmix/nvidia/llama-3_1-nemotron-ultra-253b-v1": "deep",
+        "aihubmix/o1": "deep",
+        "aihubmix/o1-2024-12-17": "deep",
+        "aihubmix/o1-preview": "deep",
+        "aihubmix/o1-pro": "deep",
+        "aihubmix/o3": "exploratory",
+        "aihubmix/o3-mini": "deep",
+        "aihubmix/o3-pro": "deep",
+        "aihubmix/o4-mini": "exploratory",
         "aihubmix/particle-1-free": "exploratory",
+        "aihubmix/qwen-3-235b-a22b-instruct-2507": "deep",
+        "aihubmix/qwen-3-235b-a22b-thinking-2507": "deep",
+        "aihubmix/qwen-3-32b": "standard",
+        "aihubmix/qwen-3.8-27b": "standard",
+        "aihubmix/qwen-max": "exploratory",
+        "aihubmix/qwen-plus": "exploratory",
+        "aihubmix/qwen-plus-2025-07-28": "exploratory",
+        "aihubmix/qwen-plus-latest": "exploratory",
+        "aihubmix/qwen-turbo": "exploratory",
+        "aihubmix/qwen-turbo-latest": "exploratory",
+        "aihubmix/qwen/qwen2-1.5b-instruct": "exploratory",
+        "aihubmix/qwen/qwen2-72b-instruct": "standard",
+        "aihubmix/qwen/qwen2-7b-instruct": "exploratory",
+        "aihubmix/qwen/qwen2.5-32b-instruct": "standard",
+        "aihubmix/qwen/qwen2.5-72b-instruct": "standard",
+        "aihubmix/qwen/qwen2.5-7b-instruct": "exploratory",
+        "aihubmix/qwen/qwen2.5-coder-32b-instruct": "standard",
+        "aihubmix/qwen/qwen2.5-vl-72b-instruct": "standard",
+        "aihubmix/qwen/qwen3-14b": "exploratory",
+        "aihubmix/qwen/qwen3-30b-a3b": "standard",
+        "aihubmix/qwen/qwen3-32b": "standard",
+        "aihubmix/qwen/qwen3-8b": "exploratory",
+        "aihubmix/qwen/qwq-32b": "deep",
+        "aihubmix/qwen/qwq-32b-preview": "deep",
+        "aihubmix/qwen2-vl-72b-instruct": "standard",
+        "aihubmix/qwen2.5-14b-instruct": "exploratory",
+        "aihubmix/qwen2.5-32b-instruct": "standard",
+        "aihubmix/qwen2.5-3b-instruct": "exploratory",
+        "aihubmix/qwen2.5-72b-instruct": "standard",
+        "aihubmix/qwen2.5-7b-instruct": "exploratory",
+        "aihubmix/qwen2.5-coder-7b-instruct": "exploratory",
+        "aihubmix/qwen2.5-vl-72b-instruct": "standard",
+        "aihubmix/qwen3-0.6b": "exploratory",
+        "aihubmix/qwen3-1.7b": "exploratory",
+        "aihubmix/qwen3-14b": "exploratory",
+        "aihubmix/qwen3-235b-a22b-2507": "deep",
+        "aihubmix/qwen3-235b-a22b-instruct-2507": "deep",
+        "aihubmix/qwen3-235b-a22b-thinking-2507": "deep",
+        "aihubmix/qwen3-30b-a3b": "standard",
+        "aihubmix/qwen3-30b-a3b-instruct-2507": "standard",
+        "aihubmix/qwen3-30b-a3b-thinking-2507": "standard",
+        "aihubmix/qwen3-32b": "standard",
+        "aihubmix/qwen3-8b": "exploratory",
+        "aihubmix/qwen3-coder-30b-a3b-instruct": "standard",
+        "aihubmix/qwen3-coder-480b-a35b-instruct": "deep",
+        "aihubmix/qwen3-coder-flash": "exploratory",
+        "aihubmix/qwen3-coder-next": "exploratory",
+        "aihubmix/qwen3-coder-plus": "exploratory",
+        "aihubmix/qwen3-max-preview": "exploratory",
+        "aihubmix/qwen3-next-80b-a3b-thinking": "standard",
+        "aihubmix/qwen3-vl-plus": "exploratory",
+        "aihubmix/qwen3.5-122b-a10b": "deep",
+        "aihubmix/qwen3.5-27b": "standard",
+        "aihubmix/qwen3.5-35b-a3b": "standard",
+        "aihubmix/qwen3.5-397b-a17b": "deep",
+        "aihubmix/qwen3.5-flash": "exploratory",
+        "aihubmix/qwen3.5-plus": "exploratory",
+        "aihubmix/qwen3.6-27b": "standard",
+        "aihubmix/qwen3.6-35b-a3b": "standard",
+        "aihubmix/qwen3.6-flash": "exploratory",
+        "aihubmix/qwen3.6-plus": "exploratory",
         "aihubmix/qwen3.6-plus-preview-free": "exploratory",
+        "aihubmix/qwen3.7-flash": "exploratory",
+        "aihubmix/qwen3.7-max": "exploratory",
+        "aihubmix/qwen3.7-plus": "exploratory",
+        "aihubmix/qwen3.8-2.4t-a95b": "standard",
+        "aihubmix/qwen3.8-27b": "standard",
+        "aihubmix/qwen3.8-flash": "exploratory",
+        "aihubmix/qwen3.8-max": "exploratory",
+        "aihubmix/qwen3.8-omni-flash": "exploratory",
+        "aihubmix/qwen4-max": "exploratory",
+        "aihubmix/solar-pro4": "exploratory",
+        "aihubmix/step-3.5-flash": "exploratory",
+        "aihubmix/step-3.7-flash": "exploratory",
+        "aihubmix/step-5-preview": "exploratory",
+        "aihubmix/tencent/hunyuan-a13b-instruct": "exploratory",
+        "aihubmix/thudm/glm-4-32b-0414": "standard",
+        "aihubmix/unsloth/gemma-3-12b-it": "exploratory",
+        "aihubmix/unsloth/gemma-3-27b-it": "standard",
         "aihubmix/xiaomi-mimo-v2.6-flash-free": "exploratory",
-        "aihubmix/xiaomi-mimo-v2.6-pro-free": "exploratory"
+        "aihubmix/xiaomi-mimo-v2.6-pro-free": "exploratory",
+        "aihubmix/zai-glm-5-turbo": "exploratory"
       },
       "free_limits": {},
       "cost_observed_free_tier": [
@@ -23142,68 +24511,1173 @@
         "aihubmix/agents-a1-free": [
           "vision"
         ],
+        "aihubmix/auto": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/cc-deepseek-v3": [
+          "tools"
+        ],
+        "aihubmix/cc-deepseek-v3.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-glm-4.6": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-glm-4.7": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-glm-5": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-glm-5-turbo": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-glm-5.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-kimi-k2-instruct": [
+          "tools"
+        ],
+        "aihubmix/cc-kimi-k2-instruct-0905": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/cc-kimi-k2-thinking": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2.5": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2.5-highspeed": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2.7": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m2.7-highspeed": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/cc-minimax-m3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-fable-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-fable-5-1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-fable-5-2": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-haiku-4-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-haiku-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-4-1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-4-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-4-6": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-4-7": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-4-8": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-opus-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-sonnet-4-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-sonnet-4-6": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-sonnet-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/claude-sonnet-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/codestral-latest": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/coding-glm-4.5-air": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-4.6": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
         "aihubmix/coding-glm-4.6-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-4.7": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-4.7-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-5": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-5-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-5-turbo": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-5-turbo-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-5.1": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-5.1-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-5.2": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-5.2-free": [
+          "json",
+          "reasoning",
           "tools"
         ],
+        "aihubmix/coding-glm-5.3": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "aihubmix/coding-glm-5.3-flash-free": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
         "aihubmix/coding-glm-5.3-free": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-glm-5.4-free": [
           "vision"
         ],
-        "aihubmix/coding-kimi-k3-free": [
+        "aihubmix/coding-kimi-k3": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
+        "aihubmix/coding-kimi-k3-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-kimi-k3.1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-kimi-k3.1-pro-highspeed": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-minimax-m2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
         "aihubmix/coding-minimax-m2-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-minimax-m2.1": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-minimax-m2.1-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-minimax-m2.5": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-minimax-m2.5-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-minimax-m2.5-highspeed": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-minimax-m2.7": [
+          "reasoning",
           "tools"
         ],
         "aihubmix/coding-minimax-m2.7-free": [
+          "reasoning",
           "tools"
         ],
+        "aihubmix/coding-minimax-m2.7-highspeed": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/coding-minimax-m3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "aihubmix/coding-minimax-m3-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-minimax-m3.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-qwen4-max-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/coding-xiaomi-mimo-v2.6-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/command-a-03-2025": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/command-a-plus-05-2026": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/command-r-08-2024": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/command-r-plus-08-2024": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-llama-70b": [
+          "reasoning"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-llama-8b": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-1.5b": [
+          "tools"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-14b": [
+          "tools"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-32b": [
+          "tools"
+        ],
+        "aihubmix/deepseek-ai/deepseek-r1-distill-qwen-7b": [
+          "tools"
+        ],
+        "aihubmix/deepseek-r1-distill-llama-70b": [
+          "reasoning"
+        ],
+        "aihubmix/deepseek-v3.2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4-flash": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4-flash-0731": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4-flash-0731-fast": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4-flash-vision-exp": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/deepseek-v4-pro": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4-pro-0813": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/deepseek-v4.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
         "aihubmix/dots-3-note-preview-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/doubao-seed-2-1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/ernie-5.5-flash-preview": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/ernie-5.5-flash-preview-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/flint-v1.0-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/gemini-2.5-flash-image": [
+          "json",
+          "reasoning",
+          "vision"
+        ],
+        "aihubmix/gemini-2.5-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3-flash-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3-pro-image": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3-pro-image-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-flash-image": [
+          "json",
+          "reasoning",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-flash-image-preview": [
+          "json",
+          "reasoning",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-flash-lite": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-flash-lite-image": [
+          "json",
+          "reasoning",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-pro-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.1-pro-preview-customtools": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.5-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.5-flash-lite": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.6-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.7-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-3.8-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-4-argon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-4-carbon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-4-hydrogen": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-nano-banana-2.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemini-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemma-3-12b-it": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemma-3-1b-it": [
+          "json",
+          "vision"
+        ],
+        "aihubmix/gemma-3-27b-it": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemma-3-4b-it": [
+          "json",
+          "vision"
+        ],
+        "aihubmix/gemma-4-26b-a4b-it": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
         "aihubmix/gemma-4-26b-a4b-it-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gemma-4-31b-it": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
         "aihubmix/gemma-4-31b-it-free": [
+          "json",
+          "reasoning",
           "tools",
           "vision"
         ],
-        "aihubmix/glm-4.7-flash-free": [
+        "aihubmix/glm-4.5": [
+          "json",
+          "reasoning",
           "tools"
+        ],
+        "aihubmix/glm-4.5-air": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-4.5-airx": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-4.5-x": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-4.5v": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/glm-4.6": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-4.6v": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/glm-4.7": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-4.7-flash-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5-turbo": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5.2": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5.2-fast-preview": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5.3": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/glm-5.3-flashx": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/glm-5.3-prime": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/glm-5v-turbo": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/google-gemma-3-27b-it": [
+          "json",
+          "vision"
+        ],
+        "aihubmix/google/gemma-2-27b-it": [
+          "json"
+        ],
+        "aihubmix/gpt-3.5-turbo": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-3.5-turbo-1106": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-3.5-turbo-16k": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-3.5-turbo-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-4": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-4-0613": [
+          "json"
+        ],
+        "aihubmix/gpt-4-turbo": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4-turbo-2024-04-09": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/gpt-4.1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4.1-mini": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4.1-nano": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-2024-05-13": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-2024-08-06": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-2024-11-20": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-mini": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-mini-2024-07-18": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-mini-search-preview": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-4o-search-preview": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5-chat-latest": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5-codex": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5-nano": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.1-chat-latest": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.1-codex": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.1-codex-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.1-codex-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.2": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.2-chat-latest": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.2-codex": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.2-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.3-chat-latest": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.3-codex": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.4-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.4-nano": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.4-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.5-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.6-luna": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.6-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.6-sol-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-5.6-terra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6-luna": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6.1-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6.1-terra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-chat-latest": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gpt-oss-120b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/gpt-oss-20b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/grok-3-mini": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4-1-fast-non-reasoning": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4-1-fast-reasoning": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4-20-non-reasoning": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4-20-reasoning": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4.3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4.5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4.6": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-4.7": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-build-0.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/grok-code-fast-1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/gryphe/mythomax-l2-13b": [
+          "json"
+        ],
+        "aihubmix/hy3": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/hy4-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/inkling-2-small": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "aihubmix/intern-s2-free": [
           "vision"
@@ -23216,33 +25690,684 @@
           "tools",
           "vision"
         ],
+        "aihubmix/kimi-k2-instruct": [
+          "tools"
+        ],
+        "aihubmix/kimi-k2-thinking": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/kimi-k2.5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k2.6": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k2.7-code": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k2.7-code-highspeed": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k3.1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/kimi-k3.1-pro-highspeed": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/laguna-s-2.1": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/laguna-xs-2.1": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/lfm-2.5-2.6b-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/lfm-3-1.7b-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/ling-3.0-flash": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/ling-3.1-flash": [
+          "reasoning",
+          "tools"
+        ],
         "aihubmix/ling-3.2-flash-free": [
           "vision"
         ],
+        "aihubmix/llama-3.1-405b-instruct": [
+          "tools"
+        ],
+        "aihubmix/llama-3.1-70b": [
+          "tools"
+        ],
+        "aihubmix/llama-3.1-70b-versatile": [
+          "tools"
+        ],
+        "aihubmix/llama-3.2-11b-vision-preview": [
+          "json"
+        ],
+        "aihubmix/llama-3.2-1b-preview": [
+          "json"
+        ],
+        "aihubmix/llama-3.2-3b-preview": [
+          "json"
+        ],
+        "aihubmix/llama-3.2-90b-vision-preview": [
+          "json"
+        ],
+        "aihubmix/llama-3.3-70b": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/llama-4-maverick": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/llama-4-scout": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/llama3.1-8b": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/longcat-2.0": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/mercury-2.5-preview": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/meta-llama-3-8b": [
+          "json"
+        ],
+        "aihubmix/meta-llama/llama-3.1-405b-instruct:free": [
+          "tools"
+        ],
+        "aihubmix/meta-llama/llama-3.1-70b-instruct:free": [
+          "tools"
+        ],
+        "aihubmix/meta-llama/llama-3.1-8b-instruct:free": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/meta-llama/llama-3.2-11b-vision-instruct:free": [
+          "json"
+        ],
+        "aihubmix/meta-llama/llama-3.2-3b-instruct:free": [
+          "json"
+        ],
+        "aihubmix/meta-llama/llama-3.2-90b-vision-instruct": [
+          "json"
+        ],
+        "aihubmix/meta/llama-3.1-405b-instruct": [
+          "tools"
+        ],
+        "aihubmix/meta/llama3-8b-chat": [
+          "json"
+        ],
+        "aihubmix/mimo-v2-flash-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/mimo-v2.6-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/mimo-v2.6-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/mimo-v2.6-pro-ultraspeed": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/minimax-m2.1": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/minimax-m2.5": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/minimax-m2.5-highspeed": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/minimax-m2.7": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/minimax-m3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/minimax-m3.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/mistral-large-2407": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/mistral-large-3": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/mistral-large-4-0": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/muse-spark-1.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/muse-spark-1.2": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/muse-spark-1.3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/muse-wonder": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "aihubmix/nemotron-3-nano-omni-30b-a3b-reasoning-free": [
+          "reasoning",
           "tools",
           "vision"
         ],
         "aihubmix/nemotron-3-ultra-550b-a55b-free": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/nemotron-3.5-lightning-free": [
+          "json",
+          "reasoning",
           "tools"
         ],
         "aihubmix/nemotron-3.5-super-vl-free": [
+          "json",
+          "reasoning",
+          "tools",
           "vision"
         ],
         "aihubmix/north-mini-code-free": [
+          "reasoning",
           "tools"
         ],
+        "aihubmix/nvidia-nemotron-3-nano-30b-a3b": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/nvidia-nemotron-3-super-120b-a12b": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/nvidia-nemotron-nano-9b-v2": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/nvidia/llama-3_1-nemotron-ultra-253b-v1": [
+          "tools"
+        ],
+        "aihubmix/o1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/o1-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/o1-pro": [
+          "json",
+          "reasoning",
+          "vision"
+        ],
+        "aihubmix/o3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/o3-mini": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/o3-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/o4-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "aihubmix/particle-1-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen-3-235b-a22b-instruct-2507": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen-3-235b-a22b-thinking-2507": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen-3-32b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen-3.8-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen-plus": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen-plus-2025-07-28": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen-plus-latest": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen2.5-32b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen/qwen2.5-72b-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen2.5-7b-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen2.5-coder-32b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen/qwen2.5-vl-72b-instruct": [
+          "json",
+          "vision"
+        ],
+        "aihubmix/qwen/qwen3-14b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen3-30b-a3b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen3-32b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen/qwen3-8b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen2.5-14b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen2.5-32b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen2.5-3b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen2.5-72b-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen2.5-7b-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen2.5-coder-7b-instruct": [
+          "json"
+        ],
+        "aihubmix/qwen2.5-vl-72b-instruct": [
+          "json",
+          "vision"
+        ],
+        "aihubmix/qwen3-0.6b": [
+          "tools"
+        ],
+        "aihubmix/qwen3-1.7b": [
+          "tools"
+        ],
+        "aihubmix/qwen3-14b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-235b-a22b-2507": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-235b-a22b-instruct-2507": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-235b-a22b-thinking-2507": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-30b-a3b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-30b-a3b-instruct-2507": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-30b-a3b-thinking-2507": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-32b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-8b": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-coder-30b-a3b-instruct": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-coder-480b-a35b-instruct": [
+          "tools"
+        ],
+        "aihubmix/qwen3-coder-flash": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-coder-next": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-coder-plus": [
+          "json",
+          "tools"
+        ],
+        "aihubmix/qwen3-max-preview": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-next-80b-a3b-thinking": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3-vl-plus": [
+          "tools"
+        ],
+        "aihubmix/qwen3.5-122b-a10b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.5-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.5-35b-a3b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.5-397b-a17b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.5-flash": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.5-plus": [
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.6-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.6-35b-a3b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.6-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.6-plus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.6-plus-preview-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.7-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.7-max": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/qwen3.7-plus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.8-2.4t-a95b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.8-27b": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.8-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.8-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen3.8-omni-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/solar-pro4": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/step-3.5-flash": [
+          "reasoning",
+          "tools"
+        ],
+        "aihubmix/step-3.7-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/step-5-preview": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/tencent/hunyuan-a13b-instruct": [
+          "json",
+          "reasoning"
+        ],
+        "aihubmix/thudm/glm-4-32b-0414": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/unsloth/gemma-3-12b-it": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "aihubmix/unsloth/gemma-3-27b-it": [
+          "json",
+          "tools",
           "vision"
         ],
         "aihubmix/xiaomi-mimo-v2.6-flash-free": [
+          "json",
+          "reasoning",
+          "tools",
           "vision"
         ],
         "aihubmix/xiaomi-mimo-v2.6-pro-free": [
           "vision"
+        ],
+        "aihubmix/zai-glm-5-turbo": [
+          "json",
+          "reasoning",
+          "tools"
         ]
       }
     },
@@ -23290,7 +26415,11 @@
         "teamorouter/gemini-4-argon": "exploratory",
         "teamorouter/gemini-4-carbon": "exploratory",
         "teamorouter/gemini-4-hydrogen": "exploratory",
+        "teamorouter/gemini-4-hydrogen-free": "exploratory",
+        "teamorouter/gemini-4-neon": "exploratory",
+        "teamorouter/gemini-flash-latest": "exploratory",
         "teamorouter/gemini-nano-banana-2.1": "exploratory",
+        "teamorouter/gemini-pro-latest": "exploratory",
         "teamorouter/glm-5.2": "exploratory",
         "teamorouter/glm-5.3": "exploratory",
         "teamorouter/glm-5.3-flash": "exploratory",
@@ -23306,6 +26435,8 @@
         "teamorouter/gpt-6-sol": "exploratory",
         "teamorouter/gpt-6.1-sol": "exploratory",
         "teamorouter/gpt-6.1-terra": "exploratory",
+        "teamorouter/gpt-6.2-astra": "exploratory",
+        "teamorouter/gpt-6.2-sol": "exploratory",
         "teamorouter/gpt-image-2": "exploratory",
         "teamorouter/gpt-image-2-4k-upscale": "exploratory",
         "teamorouter/gpt-image-2.5-flare": "exploratory",
@@ -23319,6 +26450,7 @@
         "teamorouter/grok-4.6": "exploratory",
         "teamorouter/grok-4.7": "exploratory",
         "teamorouter/hy4": "exploratory",
+        "teamorouter/hy4-flash": "exploratory",
         "teamorouter/kimi-k3": "exploratory",
         "teamorouter/kimi-k3.1-pro": "exploratory",
         "teamorouter/kimi-k3.1-pro[1m]": "exploratory",
@@ -23550,7 +26682,31 @@
           "tools",
           "vision"
         ],
+        "teamorouter/gemini-4-hydrogen-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "teamorouter/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "teamorouter/gemini-flash-latest": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "teamorouter/gemini-nano-banana-2.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "teamorouter/gemini-pro-latest": [
           "json",
           "reasoning",
           "tools",
@@ -23644,6 +26800,18 @@
           "tools",
           "vision"
         ],
+        "teamorouter/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "teamorouter/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "teamorouter/gpt-image-2": [
           "json",
           "tools",
@@ -23707,6 +26875,12 @@
           "vision"
         ],
         "teamorouter/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "teamorouter/hy4-flash": [
           "json",
           "reasoning",
           "tools",
@@ -23779,6 +26953,12 @@
           "reasoning",
           "tools",
           "vision"
+        ],
+        "teamorouter/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ]
       }
     },
@@ -23823,6 +27003,7 @@
         "tokenharbor/gemini-4-argon": "exploratory",
         "tokenharbor/gemini-4-carbon": "exploratory",
         "tokenharbor/gemini-4-hydrogen": "exploratory",
+        "tokenharbor/gemini-4-neon": "exploratory",
         "tokenharbor/glm-5.1": "exploratory",
         "tokenharbor/glm-5.2": "exploratory",
         "tokenharbor/glm-5.3": "exploratory",
@@ -23847,6 +27028,10 @@
         "tokenharbor/gpt-6.1-sol-fast": "exploratory",
         "tokenharbor/gpt-6.1-terra": "exploratory",
         "tokenharbor/gpt-6.1-terra-fast": "exploratory",
+        "tokenharbor/gpt-6.2-astra": "exploratory",
+        "tokenharbor/gpt-6.2-astra-fast": "exploratory",
+        "tokenharbor/gpt-6.2-sol": "exploratory",
+        "tokenharbor/gpt-6.2-sol-fast": "exploratory",
         "tokenharbor/grok-4.5": "exploratory",
         "tokenharbor/grok-4.6": "exploratory",
         "tokenharbor/grok-4.7": "exploratory",
@@ -24054,6 +27239,12 @@
           "tools",
           "vision"
         ],
+        "tokenharbor/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "tokenharbor/glm-5.1": [
           "json",
           "reasoning",
@@ -24189,6 +27380,30 @@
           "vision"
         ],
         "tokenharbor/gpt-6.1-terra-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenharbor/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenharbor/gpt-6.2-astra-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenharbor/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenharbor/gpt-6.2-sol-fast": [
           "json",
           "reasoning",
           "tools",
@@ -24384,6 +27599,12 @@
           "reasoning",
           "tools",
           "vision"
+        ],
+        "tokenharbor/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ]
       }
     },
@@ -24418,6 +27639,7 @@
         "tokenrouter/anthropic/claude-sonnet-4.6": "exploratory",
         "tokenrouter/anthropic/claude-sonnet-5": "exploratory",
         "tokenrouter/anthropic/claude-sonnet-5.5": "exploratory",
+        "tokenrouter/anthropic/claude-sonnet-5.5-clould": "exploratory",
         "tokenrouter/bytedance-seed/seedream-4.5": "exploratory",
         "tokenrouter/bytedance-seed/seedream-5.0-lite": "exploratory",
         "tokenrouter/bytedance-seed/seedream-5.0-pro": "exploratory",
@@ -24435,6 +27657,7 @@
         "tokenrouter/deepseek/deepseek-v4-pro-0813": "exploratory",
         "tokenrouter/deepseek/deepseek-v4.1-flash": "exploratory",
         "tokenrouter/deepseek/deepseek-v4.1-flash-1017": "exploratory",
+        "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free": "exploratory",
         "tokenrouter/dreamina-seedance-2-0-eva": "exploratory",
         "tokenrouter/dreamina-seedance-2-0-fast-eva": "exploratory",
         "tokenrouter/dreamina-seedance-2-0-fast-xm": "exploratory",
@@ -24459,6 +27682,7 @@
         "tokenrouter/google/gemini-3.7-flash": "exploratory",
         "tokenrouter/google/gemini-3.8-flash": "exploratory",
         "tokenrouter/google/gemini-4-argon": "exploratory",
+        "tokenrouter/google/gemini-4-neon": "exploratory",
         "tokenrouter/google/gemini-nano-banana-2.1": "exploratory",
         "tokenrouter/google/gemma-4-26b-a4b-it": "standard",
         "tokenrouter/happyhorse-1.0-i2v": "exploratory",
@@ -24512,6 +27736,8 @@
         "tokenrouter/openai/gpt-6-luna": "exploratory",
         "tokenrouter/openai/gpt-6-sol": "exploratory",
         "tokenrouter/openai/gpt-6.1-sol": "exploratory",
+        "tokenrouter/openai/gpt-6.2-astra": "exploratory",
+        "tokenrouter/openai/gpt-6.2-sol": "exploratory",
         "tokenrouter/openai/gpt-audio": "exploratory",
         "tokenrouter/openai/gpt-audio-mini": "exploratory",
         "tokenrouter/openai/gpt-image-2.5-flare": "exploratory",
@@ -24519,6 +27745,7 @@
         "tokenrouter/openai/gpt-image-2.6-flare": "exploratory",
         "tokenrouter/openai/gpt-image-2.6-sunburst": "exploratory",
         "tokenrouter/openai/gpt-oss-120b": "deep",
+        "tokenrouter/qwen/qwen-3.8-flash-next-qoder": "exploratory",
         "tokenrouter/qwen/qwen-4-max": "exploratory",
         "tokenrouter/qwen/qwen3-coder-next": "exploratory",
         "tokenrouter/qwen/qwen3.5-122b-a10b": "deep",
@@ -24545,6 +27772,7 @@
         "tokenrouter/stepfun/step-3.7-flash": "exploratory",
         "tokenrouter/tencent/hy3-preview": "exploratory",
         "tokenrouter/tencent/hy4": "exploratory",
+        "tokenrouter/tencent/hy4-flash": "exploratory",
         "tokenrouter/tencent/hy4-preview": "exploratory",
         "tokenrouter/wan3.0-video": "exploratory",
         "tokenrouter/wan3.0-video-prime": "exploratory",
@@ -24696,6 +27924,12 @@
           "tools",
           "vision"
         ],
+        "tokenrouter/anthropic/claude-sonnet-5.5-clould": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "tokenrouter/bytedance-seed/seedream-4.5": [
           "json",
           "reasoning",
@@ -24788,6 +28022,12 @@
           "vision"
         ],
         "tokenrouter/deepseek/deepseek-v4.1-flash-1017": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free": [
           "json",
           "reasoning",
           "tools",
@@ -24906,6 +28146,12 @@
           "tools",
           "vision"
         ],
+        "tokenrouter/google/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "tokenrouter/google/gemini-nano-banana-2.1": [
           "json",
           "reasoning",
@@ -24962,7 +28208,6 @@
           "tools"
         ],
         "tokenrouter/minimax/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -25164,6 +28409,18 @@
           "tools",
           "vision"
         ],
+        "tokenrouter/openai/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenrouter/openai/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "tokenrouter/openai/gpt-audio": [
           "json",
           "tools"
@@ -25196,6 +28453,18 @@
           "json",
           "reasoning",
           "tools"
+        ],
+        "tokenrouter/qwen/qwen-3.8-flash-next-qoder": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenrouter/qwen/qwen-4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "tokenrouter/qwen/qwen3-coder-next": [
           "json",
@@ -25322,6 +28591,12 @@
           "tools"
         ],
         "tokenrouter/tencent/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "tokenrouter/tencent/hy4-flash": [
           "json",
           "reasoning",
           "tools",
@@ -25496,8 +28771,369 @@
       "models_url": "https://opencode.ai/inference/v1/models",
       "_note": "Formerly OpenCode Zen (https://opencode.ai/zen/v1). Console inference serves the OpenAI-compatible API under /inference/openai/v1, but the model list lives at /inference/v1/models (no /openai segment), so models_url overrides discovery. Free chat models answer 403 to clients other than OpenCode itself even with a key, so none are listed as believed_free (docs checked November 2026).",
       "believed_free": [],
-      "model_reasoning": {},
-      "free_limits": {}
+      "model_reasoning": {
+        "opencode-console/beam-free": "exploratory",
+        "opencode-console/big-pickle": "standard",
+        "opencode-console/claude-fable-5-1": "exploratory",
+        "opencode-console/claude-fable-5-2": "exploratory",
+        "opencode-console/claude-haiku-5-5": "exploratory",
+        "opencode-console/claude-opus-5-5": "exploratory",
+        "opencode-console/claude-sonnet-5-5": "exploratory",
+        "opencode-console/deepseek-v4-pro": "exploratory",
+        "opencode-console/deepseek-v4.1-flash": "exploratory",
+        "opencode-console/deepseek-v4.1-flash-free": "exploratory",
+        "opencode-console/gemini-3.5-flash-lite": "exploratory",
+        "opencode-console/gemini-3.8-flash": "exploratory",
+        "opencode-console/gemini-4-argon": "exploratory",
+        "opencode-console/gemini-4-carbon": "exploratory",
+        "opencode-console/gemini-4-hydrogen": "exploratory",
+        "opencode-console/gemini-4-neon": "exploratory",
+        "opencode-console/gemini-decision-1": "exploratory",
+        "opencode-console/gemini-nano-banana-2.1": "exploratory",
+        "opencode-console/gemini-omni-1.2-flash": "exploratory",
+        "opencode-console/glm-5.3": "exploratory",
+        "opencode-console/glm-5.3-flash": "exploratory",
+        "opencode-console/gpt-5.3-codex": "exploratory",
+        "opencode-console/gpt-5.3-codex-spark": "exploratory",
+        "opencode-console/gpt-5.4-mini": "exploratory",
+        "opencode-console/gpt-5.4-nano": "exploratory",
+        "opencode-console/gpt-5.5": "exploratory",
+        "opencode-console/gpt-5.5-pro": "exploratory",
+        "opencode-console/gpt-5.6-terra": "exploratory",
+        "opencode-console/gpt-6-astra": "exploratory",
+        "opencode-console/gpt-6-luna": "exploratory",
+        "opencode-console/gpt-6.1-sol": "exploratory",
+        "opencode-console/gpt-6.2-astra": "exploratory",
+        "opencode-console/gpt-6.2-sol": "exploratory",
+        "opencode-console/gpt-image-2.5-sunburst": "exploratory",
+        "opencode-console/gpt-live-1": "exploratory",
+        "opencode-console/gpt-live-1.1": "exploratory",
+        "opencode-console/gpt-transcribe": "exploratory",
+        "opencode-console/grok-4.7": "exploratory",
+        "opencode-console/grok-build-0.1": "exploratory",
+        "opencode-console/grok-imagine-image-2.0": "exploratory",
+        "opencode-console/grok-imagine-video-1.5": "exploratory",
+        "opencode-console/grok-imagine-video-1.5-lite": "exploratory",
+        "opencode-console/hy4-flash-free": "exploratory",
+        "opencode-console/kimi-k2.7-code": "exploratory",
+        "opencode-console/kimi-k3": "exploratory",
+        "opencode-console/kimi-k3.1-pro": "exploratory",
+        "opencode-console/mimo-v2.6-flash-free": "exploratory",
+        "opencode-console/minimax-m3": "exploratory",
+        "opencode-console/mistral-large-4": "standard",
+        "opencode-console/muse-ember-1.0": "exploratory",
+        "opencode-console/muse-spark-1.3": "exploratory",
+        "opencode-console/muse-wonder-1.0": "exploratory",
+        "opencode-console/nemotron-3.5-lightning-free": "exploratory",
+        "opencode-console/nemotron-3.5-super-vl-free": "exploratory",
+        "opencode-console/qwen3.6-plus": "exploratory",
+        "opencode-console/qwen3.8-flash": "exploratory"
+      },
+      "free_limits": {},
+      "model_capabilities": {
+        "opencode-console/beam-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "opencode-console/claude-fable-5-1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/claude-fable-5-2": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/claude-haiku-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/claude-opus-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/claude-sonnet-5-5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/deepseek-v4-pro": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "opencode-console/deepseek-v4.1-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/deepseek-v4.1-flash-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-3.5-flash-lite": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-3.8-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-4-argon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-4-carbon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-4-hydrogen": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-4-neon": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-decision-1": [
+          "vision"
+        ],
+        "opencode-console/gemini-nano-banana-2.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gemini-omni-1.2-flash": [
+          "reasoning",
+          "vision"
+        ],
+        "opencode-console/glm-5.3": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "opencode-console/glm-5.3-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.3-codex": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.4-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.4-nano": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.5": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.5-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-5.6-terra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-6-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-6-luna": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-6.1-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-6.2-astra": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-6.2-sol": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-image-2.5-sunburst": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-live-1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-live-1.1": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/gpt-transcribe": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/grok-4.7": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/grok-build-0.1": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/grok-imagine-image-2.0": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/grok-imagine-video-1.5": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/grok-imagine-video-1.5-lite": [
+          "json",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/hy4-flash-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/kimi-k2.7-code": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/kimi-k3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/kimi-k3.1-pro": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/mimo-v2.6-flash-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/minimax-m3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/mistral-large-4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/muse-spark-1.3": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/muse-wonder-1.0": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/nemotron-3.5-lightning-free": [
+          "json",
+          "reasoning",
+          "tools"
+        ],
+        "opencode-console/nemotron-3.5-super-vl-free": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/qwen3.6-plus": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "opencode-console/qwen3.8-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ]
+      }
     },
     "together": {
       "display": "Together AI",
@@ -25558,6 +29194,7 @@
         "together/deepseek-ai/deepseek-v4-pro-0813": "exploratory",
         "together/deepseek-ai/deepseek-v4.1-flash": "exploratory",
         "together/deepseek-ai/deepseek-v4.1-flash-1017": "exploratory",
+        "together/deepseek-ai/deepseek-v4.1-flash-1017-fast": "exploratory",
         "together/elorian-labs/glimpse-1.0": "exploratory",
         "together/facebook/cwm": "exploratory",
         "together/google/flash-image-2.5": "exploratory",
@@ -25899,6 +29536,12 @@
           "tools",
           "vision"
         ],
+        "together/deepseek-ai/deepseek-v4.1-flash-1017-fast": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "together/google/gemini-3-pro-image": [
           "json",
           "reasoning",
@@ -26100,7 +29743,6 @@
           "tools"
         ],
         "together/minimaxai/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -26465,6 +30107,12 @@
           "tools",
           "vision"
         ],
+        "together/qwen/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "together/reflection/beam-1.0-501b-a23b": [
           "json",
           "reasoning",
@@ -26615,7 +30263,10 @@
         "fireworks/accounts/fireworks/models/glm-5p3": "exploratory",
         "fireworks/accounts/fireworks/models/glm-5p3-flash": "exploratory",
         "fireworks/accounts/fireworks/models/gpt-oss-120b": "deep",
+        "fireworks/accounts/fireworks/models/hy4-flash": "exploratory",
         "fireworks/accounts/fireworks/models/inkling": "exploratory",
+        "fireworks/accounts/fireworks/models/inkling-2-mini": "exploratory",
+        "fireworks/accounts/fireworks/models/inkling-2-small": "exploratory",
         "fireworks/accounts/fireworks/models/kimi-k2p6": "exploratory",
         "fireworks/accounts/fireworks/models/kimi-k2p7-code": "exploratory",
         "fireworks/accounts/fireworks/models/kimi-k3": "exploratory",
@@ -26631,6 +30282,7 @@
         "fireworks/accounts/fireworks/models/qwen3p7-plus": "exploratory",
         "fireworks/accounts/fireworks/models/qwen3p8-2p4t-a95b": "standard",
         "fireworks/accounts/fireworks/models/qwen3p8-max": "exploratory",
+        "fireworks/accounts/fireworks/models/qwen4-max": "exploratory",
         "fireworks/accounts/fireworks/models/rune": "exploratory",
         "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": "exploratory",
         "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "exploratory",
@@ -26697,7 +30349,25 @@
           "reasoning",
           "tools"
         ],
+        "fireworks/accounts/fireworks/models/hy4-flash": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
         "fireworks/accounts/fireworks/models/inkling": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "fireworks/accounts/fireworks/models/inkling-2-mini": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "fireworks/accounts/fireworks/models/inkling-2-small": [
           "json",
           "reasoning",
           "tools",
@@ -26754,6 +30424,12 @@
         ],
         "fireworks/accounts/fireworks/models/qwen3p8-max": [
           "tools"
+        ],
+        "fireworks/accounts/fireworks/models/qwen4-max": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
         ],
         "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": [
           "tools"
@@ -26951,6 +30627,7 @@
         "gmi/tencent/hy3": "exploratory",
         "gmi/tencent/hy3-preview": "exploratory",
         "gmi/tencent/hy4": "exploratory",
+        "gmi/tencent/hy4-flash": "exploratory",
         "gmi/tencent/hy4-preview": "exploratory",
         "gmi/x-ai/grok-4.5": "exploratory",
         "gmi/xai/grok4.6": "exploratory",
@@ -27114,7 +30791,6 @@
           "tools"
         ],
         "gmi/minimaxai/minimax-m2.7": [
-          "json",
           "reasoning",
           "tools"
         ],
@@ -27375,6 +31051,12 @@
           "tools"
         ],
         "gmi/tencent/hy4": [
+          "json",
+          "reasoning",
+          "tools",
+          "vision"
+        ],
+        "gmi/tencent/hy4-flash": [
           "json",
           "reasoning",
           "tools",
