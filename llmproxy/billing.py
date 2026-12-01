@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import time
 import urllib.parse
@@ -44,6 +45,58 @@ def estimate_conservative_cost(usage: dict | None) -> float:
         return CONSERVATIVE_MIN_PER_CALL_USD
     est = prompt * CONSERVATIVE_INPUT_PER_TOKEN + completion * CONSERVATIVE_OUTPUT_PER_TOKEN
     return round(max(est, CONSERVATIVE_MIN_PER_CALL_USD), 8)
+
+
+# A paid response that carried no usage block at all (a stream without a usage
+# chunk, a client that disconnected first, a passthrough endpoint) still cost
+# money. Without token counts the best we can do is size the request and assume
+# the model wrote a full default reply, priced at the conservative rates above
+# (or the model's own rates, whichever is higher).
+UNMETERED_DEFAULT_COMPLETION_TOKENS: int = 4096
+_CHARS_PER_TOKEN_ESTIMATE: int = 3  # fewer chars per token than usual: over-estimates
+
+
+def _requested_output_cap(payload: dict) -> int | None:
+    for key in ("max_completion_tokens", "max_output_tokens", "max_tokens"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def estimate_unmetered_cost(
+    payload: dict | None,
+    pricing_entry=None,
+) -> tuple[float, int]:
+    """Estimate ``(usd, estimated_tokens)`` for a paid call that reported no usage.
+
+    Prompt tokens are the serialized request size at three characters a token;
+    completion tokens are the request's own output cap, else
+    ``UNMETERED_DEFAULT_COMPLETION_TOKENS``. Each side is priced at the higher of
+    the conservative rate and the model's known rate (*pricing_entry*, a
+    ``PricingEntry`` or None), never below ``CONSERVATIVE_MIN_PER_CALL_USD``.
+    """
+    import json as _json
+
+    prompt_tokens = 0
+    completion_tokens = UNMETERED_DEFAULT_COMPLETION_TOKENS
+    if isinstance(payload, dict) and payload:
+        try:
+            size = len(_json.dumps(payload, separators=(",", ":"), default=str))
+        except (TypeError, ValueError):
+            size = 0
+        prompt_tokens = size // _CHARS_PER_TOKEN_ESTIMATE + 1
+        cap = _requested_output_cap(payload)
+        if cap is not None:
+            completion_tokens = cap
+    in_rate = CONSERVATIVE_INPUT_PER_TOKEN
+    out_rate = CONSERVATIVE_OUTPUT_PER_TOKEN
+    if pricing_entry is not None:
+        with contextlib.suppress(AttributeError, TypeError, ValueError):
+            in_rate = max(in_rate, float(pricing_entry.input or 0.0))
+            out_rate = max(out_rate, float(pricing_entry.output or 0.0))
+    est = prompt_tokens * in_rate + completion_tokens * out_rate
+    return round(max(est, CONSERVATIVE_MIN_PER_CALL_USD), 8), prompt_tokens + completion_tokens
 
 
 def effective_provider_spend(
@@ -194,27 +247,51 @@ def month_time_bounds_utc(month: str) -> tuple[int, int, str, str]:
     )
 
 
-def _api_origin(base_url: str, default_origin: str) -> str:
-    parsed = urllib.parse.urlsplit((base_url or "").strip())
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}"
-    return default_origin
+# The organization admin key can manage a whole provider organization, so it
+# only ever goes to the provider's own billing API. These origins are pinned:
+# they are never derived from a provider's base_url (which may name a gateway,
+# relay or reseller), and redirects are never followed with the key attached.
+OPENAI_BILLING_ORIGIN = "https://api.openai.com"
+ANTHROPIC_BILLING_ORIGIN = "https://api.anthropic.com"
+_FIRST_PARTY_HOSTS = {
+    "api.openai.com": "openai",
+    "api.anthropic.com": "anthropic",
+}
+
+
+def _get_no_redirects(url, headers=None, params=None, timeout=None):
+    """``requests.get`` that never follows a redirect with credentials attached."""
+    return requests.get(
+        url, headers=headers, params=params, timeout=timeout, allow_redirects=False,
+    )
+
+
+def _check_response(resp) -> None:
+    status = getattr(resp, "status_code", 200)
+    if isinstance(status, int) and 300 <= status < 400:
+        raise RuntimeError(f"billing API answered HTTP {status} (redirect refused)")
+    resp.raise_for_status()
 
 
 def _billing_kind(provider_name: str, provider_cfg: dict | None) -> str | None:
+    """Which first-party billing API this provider's admin key belongs to, if any.
+
+    Decided by the provider's actual host, never by its name or protocol alone:
+    a provider called ``openai`` whose ``base_url`` points at a gateway, or an
+    Anthropic-compatible third party, gets no reconciliation (and so never sees
+    the admin key). A provider with no base_url at all falls back to an exact
+    name match, since llmproxy then talks to the first-party default host.
+    """
     cfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    raw_url = (provider_base_url(cfg) or "").strip()
+    if raw_url:
+        parsed = urllib.parse.urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() != "https":
+            return None
+        return _FIRST_PARTY_HOSTS.get(host)
     pname = (provider_name or "").strip().lower()
-    if pname in ("openai", "anthropic"):
-        return pname
-    proto = str(cfg.get("protocol") or "").strip().lower()
-    if proto == "anthropic":
-        return "anthropic"
-    url = (provider_base_url(cfg) or "").lower()
-    if "anthropic.com" in url:
-        return "anthropic"
-    if "api.openai.com" in url:
-        return "openai"
-    return None
+    return pname if pname in ("openai", "anthropic") else None
 
 
 def _sanitize_error(exc: Exception, secrets: tuple[str, ...]) -> str:
@@ -230,16 +307,17 @@ def _sanitize_error(exc: Exception, secrets: tuple[str, ...]) -> str:
 def fetch_openai_month_costs(
     admin_api_key: str,
     *,
-    base_url: str = "https://api.openai.com",
     month: str | None = None,
-    http_get=requests.get,
+    http_get=_get_no_redirects,
     timeout: int = 20,
 ) -> dict:
-    """Query OpenAI ``GET /v1/organization/costs`` with pagination and sum USD spend."""
+    """Query OpenAI ``GET /v1/organization/costs`` with pagination and sum USD spend.
+
+    Always sent to the pinned first-party origin; see ``OPENAI_BILLING_ORIGIN``.
+    """
     m = month or current_month_utc()
     start_ts, end_ts, _, _ = month_time_bounds_utc(m)
-    origin = _api_origin(base_url, "https://api.openai.com")
-    url = f"{origin}/v1/organization/costs"
+    url = f"{OPENAI_BILLING_ORIGIN}/v1/organization/costs"
     headers = {"Authorization": f"Bearer {admin_api_key}"}
 
     total = Decimal("0")
@@ -258,7 +336,7 @@ def fetch_openai_month_costs(
         if page:
             params["page"] = page
         resp = http_get(url, headers=headers, params=params, timeout=timeout)
-        resp.raise_for_status()
+        _check_response(resp)
         payload = resp.json() or {}
         pages += 1
         for bucket in payload.get("data") or []:
@@ -286,16 +364,17 @@ def fetch_openai_month_costs(
 def fetch_anthropic_month_costs(
     admin_api_key: str,
     *,
-    base_url: str = "https://api.anthropic.com",
     month: str | None = None,
-    http_get=requests.get,
+    http_get=_get_no_redirects,
     timeout: int = 20,
 ) -> dict:
-    """Query Anthropic ``GET /v1/organizations/cost_report`` (amounts in USD cents)."""
+    """Query Anthropic ``GET /v1/organizations/cost_report`` (amounts in USD cents).
+
+    Always sent to the pinned first-party origin; see ``ANTHROPIC_BILLING_ORIGIN``.
+    """
     m = month or current_month_utc()
     _, _, start_iso, end_iso = month_time_bounds_utc(m)
-    origin = _api_origin(base_url, "https://api.anthropic.com")
-    url = f"{origin}/v1/organizations/cost_report"
+    url = f"{ANTHROPIC_BILLING_ORIGIN}/v1/organizations/cost_report"
     headers = {
         "x-api-key": admin_api_key,
         "anthropic-version": ANTHROPIC_VERSION,
@@ -317,7 +396,7 @@ def fetch_anthropic_month_costs(
         if page:
             params["page"] = page
         resp = http_get(url, headers=headers, params=params, timeout=timeout)
-        resp.raise_for_status()
+        _check_response(resp)
         payload = resp.json() or {}
         pages += 1
         for bucket in payload.get("data") or []:
@@ -348,7 +427,7 @@ def reconcile_provider_billing(
     state,
     *,
     month: str | None = None,
-    http_get=requests.get,
+    http_get=_get_no_redirects,
     timeout: int = 20,
 ) -> dict | None:
     """Poll billing API for *provider_name* if admin_api_key is set and persist result."""
@@ -361,7 +440,6 @@ def reconcile_provider_billing(
         return None
 
     m = month or current_month_utc()
-    base = provider_base_url(cfg)
     source = (
         "openai:/v1/organization/costs"
         if kind == "openai"
@@ -370,11 +448,11 @@ def reconcile_provider_billing(
     try:
         if kind == "openai":
             res = fetch_openai_month_costs(
-                admin_key, base_url=base, month=m, http_get=http_get, timeout=timeout,
+                admin_key, month=m, http_get=http_get, timeout=timeout,
             )
         else:
             res = fetch_anthropic_month_costs(
-                admin_key, base_url=base, month=m, http_get=http_get, timeout=timeout,
+                admin_key, month=m, http_get=http_get, timeout=timeout,
             )
         if state is not None:
             state.upsert_billing_reconcile(
@@ -404,7 +482,7 @@ def reconcile_all_providers(
     state,
     *,
     month: str | None = None,
-    http_get=requests.get,
+    http_get=_get_no_redirects,
     timeout: int = 20,
 ) -> dict[str, dict]:
     """Reconcile billing for all providers configured with an admin_api_key."""

@@ -59,7 +59,6 @@ def test_fetch_openai_month_costs_paginated_usd():
 
     res = billing.fetch_openai_month_costs(
         "sk-admin-oai-test",
-        base_url="https://api.openai.com/v1",
         month="2026-11",
         http_get=_fake_get,
     )
@@ -87,7 +86,6 @@ def test_fetch_anthropic_month_costs_converts_cents_to_usd():
 
     res = billing.fetch_anthropic_month_costs(
         "sk-ant-admin-test",
-        base_url="https://api.anthropic.com/v1",
         month="2026-11",
         http_get=_fake_get,
     )
