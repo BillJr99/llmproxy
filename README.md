@@ -3555,8 +3555,15 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   refused (`/v1/budget` shows `status: "unavailable"` with the file name)
   until an operator has checked it, recorded its spend if it was real, and
   removed the file. Only if the journal cannot be written either is the amount
-  held in memory; budgeted calls are then refused until it is saved, and
-  reopen as soon as it is. A budget check waits at most about a second for a
+  held in memory; that worker then records the held entries (with ids) in a
+  marker, `billing.db.unsaved.<pid>-<start>-<random>`, and budgeted calls are
+  refused in every worker until it is saved, and reopen as soon as it is. A
+  worker that crashes never blocks: on every budget check and at startup,
+  another worker finds markers whose process is gone (or whose pid now belongs
+  to a different process), applies their entries once by id, logs it and
+  removes the marker. A dead worker's marker that cannot be read is charged a
+  conservative $5 per provider named in it and removed. If the shared
+  directory cannot take a marker at all, only the affected worker refuses. A budget check waits at most about a second for a
   busy database before refusing. Nothing latches until a
   restart. Each further paid attempt in one request (a fusion account
   rotation, a retry with a larger token budget) re-checks the budget first. When a provider reaches its limit, paid calls to it return HTTP `402`
@@ -3615,19 +3622,25 @@ How spend is counted:
   as $0. Passthrough endpoints that are free or not billed per token
   (moderations, files, uploads, batches, vector stores, images, audio) are
   counted as requests and charged only if their response reports usage.
-- **Provider reports raise spend, day by day, and never lower it.** Local
-  spend is kept in UTC day buckets, the unit both cost reports use, and each
-  poll stores the report's per-day buckets with the time the poll started,
-  read and written as one snapshot (a slower, older poll never replaces a
-  newer one). Only a day the report lists explicitly is covered; a day it
-  omits keeps llmproxy's own spend. On a covered day the larger of the
-  provider's figure and llmproxy's own spend for that day (estimates
-  included) counts. The report is organization-wide and cannot be attributed
-  to llmproxy's traffic, so it never replaces llmproxy's figures: an estimate
-  stays until the month ends even if the bill turns out lower, and the report
-  can only push spend up. It can under-count other organization traffic the
-  report has not caught up with yet, which llmproxy did not route; the
-  provider console's own spend limits cover that.
+- **Settled provider bills replace estimates, day by day.** Local spend is
+  kept in UTC day buckets, the unit both cost reports use, and each poll
+  stores the report's per-day buckets with the time the poll started, read
+  and written as one snapshot (a slower, older poll never replaces a newer
+  one). Only a day the report lists explicitly is covered; a day it omits
+  keeps llmproxy's own spend, estimates included. A covered day that has had
+  24 hours after its end to settle counts the larger of the provider's figure
+  and llmproxy's spend priced from real usage: the settled bill replaces the
+  day's estimates, up or down (an interrupted-stream estimate of $4.80 on a
+  day billed $0.31 becomes $0.31), and priced spend is never lowered. A
+  covered day that has not settled counts the larger of the provider's figure
+  and all of llmproxy's spend, estimates included, so a report still catching
+  up never lowers the balance. The report is organization-wide and cannot be
+  split by caller, so a covered day is treated as overlapping llmproxy's own
+  spend (the larger figure counts, never the sum). So the budget is a cap on
+  llmproxy's own spend with the organization report as a floor, not a hard
+  organization-wide cap: on a day with $12 routed through llmproxy and $15 of
+  other organization spend already reported, it counts $15, not $27. The
+  provider console's own limits are the organization-wide cap.
 - **Every completed paid response counts**, including ones routing throws
   away: an empty fusion panel answer, an unusable judge or synthesizer reply,
   a cycling candidate that ignored a forced capability, and a budget-starved
