@@ -32,6 +32,7 @@ complement, but not authoritative.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable
 
 import requests
@@ -166,6 +167,12 @@ def _finite_nonneg_float(v) -> float | None:
     return val
 
 
+_TIER_KEY_RE = re.compile(
+    r"^(?:input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
+    r"|cache_creation_input_token_cost(?:_above_1hr)?)_above_\d+k_tokens$"
+)
+
+
 def build_pricing_map(data: dict) -> dict[str, dict]:
     """Build ``provider/model`` -> per-token pricing dict (including cache rates).
 
@@ -209,6 +216,16 @@ def build_pricing_map(data: dict) -> dict[str, dict]:
         cache_write = _finite_nonneg_float(meta.get("cache_creation_input_token_cost"))
         if cache_write is not None:
             entry["cache_creation_input_token_cost"] = cache_write
+        # Higher tiers, kept so usage.compute_cost never prices them at the
+        # cheaper base rate: 1-hour cache writes and long-context rates
+        # (``<rate>_above_<N>k_tokens``, litellm's own naming).
+        for extra_key, extra_val in meta.items():
+            if extra_key == "cache_creation_input_token_cost_above_1hr" or _TIER_KEY_RE.match(
+                str(extra_key)
+            ):
+                rate = _finite_nonneg_float(extra_val)
+                if rate is not None:
+                    entry[extra_key] = rate
         out[f"{provider_key}/{bare}".lower()] = entry
     return out
 

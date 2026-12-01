@@ -341,6 +341,11 @@ def extract_usage(body) -> dict | None:
         out["cache_read_tokens"] = read
     if written:
         out["cache_creation_tokens"] = written
+        breakdown = usage.get("cache_creation")
+        if isinstance(breakdown, dict):
+            one_hour = _coerce_int(breakdown.get("ephemeral_1h_input_tokens"))
+            if one_hour:
+                out["cache_creation_1h_tokens"] = one_hour
     if reasoning > 0:
         out["reasoning_tokens"] = reasoning
     return out
@@ -438,6 +443,49 @@ def load_detailed_pricing_map(
         return _detailed_pricing_cache
 
 
+def _cache_write_1h_tokens(usage: dict) -> int:
+    """Tokens written to the 1-hour prompt cache, from any usage shape we keep."""
+    direct = _coerce_int(usage.get("cache_creation_1h_tokens"))
+    if direct:
+        return direct
+    breakdown = usage.get("cache_creation")
+    if isinstance(breakdown, dict):
+        return _coerce_int(breakdown.get("ephemeral_1h_input_tokens"))
+    return 0
+
+
+def _rates_for_prompt(entry, prompt_tokens: int) -> tuple[float, float, float, float, float]:
+    """``(input, output, cache_read, cache_write_5m, cache_write_1h)`` for this request.
+
+    Picks the highest long-context tier whose threshold the prompt is over (both
+    OpenAI and Anthropic price the whole request at the tier). Missing rates
+    never fall back to something cheaper: a cache read rate the entry does not
+    give is charged at the input rate, a cache write rate at 1.25x input, and a
+    1-hour cache write with no published rate at max(5-minute write, 2x input),
+    Anthropic's documented multiplier.
+    """
+    in_rate = entry.input
+    out_rate = entry.output
+    read_rate = entry.cache_read
+    write_rate = entry.cache_write
+    write_1h_rate = getattr(entry, "cache_write_1h", None)
+    for tier in getattr(entry, "tiers", ()) or ():
+        if prompt_tokens > tier.threshold:
+            tier_in = tier.input if tier.input is not None else in_rate
+            in_rate = tier_in
+            out_rate = tier.output if tier.output is not None else out_rate
+            read_rate = tier.cache_read if tier.cache_read is not None else tier_in
+            write_rate = tier.cache_write if tier.cache_write is not None else None
+            write_1h_rate = tier.cache_write_1h if tier.cache_write_1h is not None else None
+    if read_rate is None:
+        read_rate = in_rate
+    if write_rate is None:
+        write_rate = in_rate * 1.25  # the 5-minute write multiplier both providers use
+    if write_1h_rate is None:
+        write_1h_rate = max(write_rate, 2.0 * in_rate)
+    return in_rate, out_rate, read_rate, write_rate, write_1h_rate
+
+
 def compute_cost(
     provider: str,
     model: str,
@@ -471,8 +519,11 @@ def compute_cost(
                 cache_read = max(0, cr)
                 cache_write = max(0, cw)
             uncached_in = max(0, prompt - cache_read - cache_write)
-            read_rate = entry.cache_read if entry.cache_read is not None else entry.input
-            write_rate = entry.cache_write if entry.cache_write is not None else entry.input
+            write_1h = min(cache_write, max(0, _cache_write_1h_tokens(usage)))
+            write_5m = cache_write - write_1h
+            in_rate, out_rate, read_rate, write_rate, write_1h_rate = _rates_for_prompt(
+                entry, prompt,
+            )
             reasoning = _extract_reasoning_tokens(usage)
             if reasoning > 0:
                 if completion == 0:
@@ -487,10 +538,11 @@ def compute_cost(
                 billable_out = completion
             try:
                 cost = (
-                    uncached_in * entry.input
+                    uncached_in * in_rate
                     + cache_read * read_rate
-                    + cache_write * write_rate
-                    + billable_out * entry.output
+                    + write_5m * write_rate
+                    + write_1h * write_1h_rate
+                    + billable_out * out_rate
                 )
             except OverflowError:
                 return 0.0, "unknown"

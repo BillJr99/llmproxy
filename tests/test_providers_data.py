@@ -7,6 +7,8 @@ is to make these properties unmissable in CI.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from llmproxy.providers import FREE_LIMIT_KEYS, VALID_REASONING_LEVELS, load_data
@@ -154,12 +156,18 @@ def test_pricing_block_shape():
     pricing = SIDE.get("pricing", {})
     assert isinstance(pricing, dict)
     required = {"input_cost_per_token", "output_cost_per_token"}
-    allowed = required | {"cache_read_input_token_cost", "cache_creation_input_token_cost"}
+    allowed = required | {"cache_read_input_token_cost", "cache_creation_input_token_cost",
+                          "cache_creation_input_token_cost_above_1hr"}
+    tier_re = re.compile(
+        r"^(?:input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
+        r"|cache_creation_input_token_cost(?:_above_1hr)?)_above_\d+k_tokens$"
+    )
     for key, val in pricing.items():
         assert isinstance(key, str) and "/" in key, f"bad pricing key {key!r}"
         assert key == key.lower(), f"pricing key not lowercased: {key!r}"
         assert required.issubset(val.keys()), f"{key} pricing missing required keys: {set(val.keys())}"
-        assert set(val.keys()).issubset(allowed), f"{key} pricing keys {set(val.keys())} unexpected"
+        unexpected = {k for k in val if k not in allowed and not tier_re.match(k)}
+        assert not unexpected, f"{key} pricing keys {unexpected} unexpected"
         for k, v in val.items():
             assert isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0, (
                 f"{key}.{k} must be a non-negative number, got {v!r}"
