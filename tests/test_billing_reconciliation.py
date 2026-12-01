@@ -159,7 +159,9 @@ def test_reconciliation_disabled_without_admin_key_and_budget_uses_higher_report
             "messages": [{"role": "user", "content": "hi"}],
         })
         assert r_402.status_code == 402
-        assert r_402.get_json()["error"]["spend_usd"] == pytest.approx(18.25)
+        # per-day: the report's settled days ($18.25) plus today's local $1.00,
+        # which no report covers yet
+        assert r_402.get_json()["error"]["spend_usd"] == pytest.approx(19.25)
 
         # GET /v1/billing surfaces both computed & reported spend, delta, and zero secrets.
         report = client.get("/v1/billing").get_json()
@@ -171,7 +173,7 @@ def test_reconciliation_disabled_without_admin_key_and_budget_uses_higher_report
         assert oai_b["reconciliation_enabled"] is True
         assert oai_b["computed_usd"] == pytest.approx(1.0)
         assert oai_b["reported_usd"] == pytest.approx(18.25)
-        assert oai_b["effective_usd"] == pytest.approx(18.25)
+        assert oai_b["effective_usd"] == pytest.approx(19.25)
         assert oai_b["delta_usd"] == pytest.approx(17.25)
         assert oai_b["last_error"] is None
         assert oai_b["budget"]["exceeded"] is True

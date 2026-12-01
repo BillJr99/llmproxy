@@ -3545,10 +3545,15 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   opened, budgets fail closed: paid calls to every provider that has a
   `monthly_budget_usd` get HTTP `503` (`budget_ledger_unavailable`) and
   `GET /v1/budget` shows `status: "unavailable"` with the reason, while free,
-  local and unbudgeted providers keep working. A write that fails (for example
-  a busy database) is held in memory and retried on the next write and on
-  every budget check; budgeted calls are refused only while that retry still
-  fails, and reopen as soon as it succeeds. Nothing latches until a restart. When a provider reaches its limit, paid calls to it return HTTP `402`
+  local and unbudgeted providers keep working. A spend write that fails (for
+  example a busy database) is appended to an fsync'd journal beside it,
+  `billing.db.pending`, which every worker counts in its budget checks and
+  which is replayed into the database exactly once (each entry has an id) as
+  soon as writes succeed again, and on startup. Only if the journal cannot be
+  written either is the amount held in memory; budgeted calls are then refused
+  until it is saved, and reopen as soon as it is. Nothing latches until a
+  restart. Each further paid attempt in one request (a fusion account
+  rotation, a retry with a larger token budget) re-checks the budget first. When a provider reaches its limit, paid calls to it return HTTP `402`
   (`budget_exceeded`), virtual cycling and fusion (panel, judge and
   synthesizer) skip it and use candidates still within budget, and free or
   local routes keep working.
@@ -3590,20 +3595,29 @@ How spend is counted:
   token-billed `/v1/<subpath>` passthrough) count as unpriced too, charged an
   estimate. Input is the request text at four characters a token, with each
   inline image or base64 payload counted as 1,600 tokens. Output is what was
-  actually streamed (one token per delta, plus 25% and 256 tokens for unseen
-  tokens), capped by `max_tokens`; with nothing streamed it is `max_tokens`
-  bounded at 4,096. A priced model is charged its own list rates times 1.25,
-  so the estimate is at most 1.25x the list price of a call of that size; only
-  a model with no known price uses the conservative $15 / $75 per million.
+  actually relayed: the text and tool-call arguments of the streamed deltas
+  (or of a response body that came back without usage) at three characters a
+  token and at least one token per delta, plus 25% and 256 tokens for unseen
+  tokens such as hidden reasoning, capped by `max_tokens`. When nothing could
+  be measured it is the request's `max_tokens` in full, else 4,096. A priced
+  model is charged its own list rates (its long-context tier when the input is
+  that large) times 1.25, so the estimate is at most 1.25x the list price of a
+  call of that size; only a model with no known price uses the conservative
+  $15 / $75 per million.
   Usage with no input/output split (only a total, or all zeros) is never priced
   as $0. Passthrough endpoints that are free or not billed per token
   (moderations, files, uploads, batches, vector stores, images, audio) are
   counted as requests and charged only if their response reports usage.
-- **Provider reports replace estimates.** When reconciliation is on, the
-  provider's month-to-date figure replaces llmproxy's own (estimates included)
-  up to the moment it was fetched; only spend recorded after that sync is added
-  on top, and spend llmproxy priced from real usage is a floor. So an
-  over-estimate made for an interrupted stream is corrected at the next poll.
+- **Provider reports replace estimates, day by day.** Local spend is kept in
+  UTC day buckets, the unit both cost reports use, and each poll stores the
+  report's per-day totals with the time the poll started. A day the report has
+  had 24 hours after its end to settle counts the larger of the provider's
+  figure and llmproxy's priced spend for that day, so estimates for it are
+  replaced by the real bill. Any other day (today, yesterday, a report still
+  catching up) counts the larger of the provider's figure and all of
+  llmproxy's spend for it, estimates included: a lagging report never drops
+  spend, and a charge in both is counted once. Spend llmproxy priced from real
+  usage is always a floor.
 - **Every completed paid response counts**, including ones routing throws
   away: an empty fusion panel answer, an unusable judge or synthesizer reply,
   a cycling candidate that ignored a forced capability, and a budget-starved

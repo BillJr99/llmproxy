@@ -971,9 +971,11 @@ def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dic
     if not isinstance(provider_cfg, dict) or provider_monthly_budget(provider_cfg) is None:
         return None
     from . import state as _state
+    # Build (and attach the ledger to) the backend first: attaching can be what
+    # discovers the ledger is unavailable, and that must count for this check.
+    backend = get_backend()
     reason = _state.billing_unavailable_reason()
     if reason is None:
-        backend = get_backend()
         # Spend a busy ledger could not take yet is retried here. While that
         # write still fails the balance is not durable, so the budget refuses;
         # the first flush that succeeds reopens it (nothing latches).
@@ -1045,6 +1047,7 @@ def _record_usage(
     final: bool = True,
     request_payload: dict | None = None,
     streamed_output_tokens: int | None = None,
+    response_body=None,
 ) -> None:
     """Record a served request and/or its token + cost usage.
 
@@ -1115,10 +1118,14 @@ def _record_usage(
     )):
         unpriced_tokens = total
         if is_unmetered_paid:
+            measured = streamed_output_tokens
+            if measured is None and response_body is not None:
+                # A finished body without usage: size the output it holds.
+                measured = _billing.estimate_output_tokens_from_body(response_body)
             conservative, unpriced_tokens = _billing.estimate_unmetered_cost(
                 _unmetered_payload(request_payload),
                 _pricing_entry_for(provider_name, upstream_model),
-                streamed_output_tokens=streamed_output_tokens,
+                streamed_output_tokens=measured,
             )
         elif is_unpriced_paid:
             conservative = _billing.estimate_conservative_cost(usage)
@@ -1191,6 +1198,37 @@ def _pricing_entry_for(provider_name: str, upstream_model: str):
         return None
 
 
+_CHARGED_ATTR = "_llmproxy_spend_recorded"
+
+
+def _mark_charged(resp) -> None:
+    """Remember that this upstream response's spend has been recorded."""
+    with contextlib.suppress(Exception):
+        setattr(resp, _CHARGED_ATTR, True)
+
+
+def _already_charged(resp) -> bool:
+    return bool(getattr(resp, _CHARGED_ATTR, False))
+
+
+def _charge_response_once(provider_name: str, upstream_model: str, resp, config,
+                          *, account_id: str | None = None,
+                          request_payload: dict | None = None) -> None:
+    """Record a used upstream response's usage unless it was already charged.
+
+    The account failover charges a quota-shaped 2xx it rotates past and may
+    still hand that same response back when every account is exhausted; the
+    mark keeps the caller from charging it a second time.
+    """
+    if resp is None or _already_charged(resp):
+        return
+    body = resp.get_data()
+    _record_usage(provider_name, upstream_model, usage=extract_usage(body),
+                  config=config, account_id=account_id, request_payload=request_payload,
+                  response_body=body)
+    _mark_charged(resp)
+
+
 def _charge_discarded_response(
     provider_name: str,
     upstream_model: str,
@@ -1210,6 +1248,12 @@ def _charge_discarded_response(
     report quota exhaustion that way) and no usage is not a billed completion
     and is skipped.
     """
+    resp_obj = None
+    if hasattr(body, "get_data"):
+        resp_obj = body
+        if _already_charged(resp_obj):
+            return
+        body = resp_obj.get_data()
     usage = extract_usage(body)
     if usage is None:
         try:
@@ -1219,7 +1263,10 @@ def _charge_discarded_response(
         if isinstance(obj, dict) and obj.get("error"):
             return
     _record_usage(provider_name, upstream_model, usage=usage, config=config,
-                  account_id=account_id, request_payload=request_payload)
+                  account_id=account_id, request_payload=request_payload,
+                  response_body=body)
+    if resp_obj is not None:
+        _mark_charged(resp_obj)
 
 
 def _record_stream_usage(
@@ -5676,6 +5723,91 @@ def _proxy_request(
 # Generic upstream proxy (streaming / SSE)
 # ---------------------------------------------------------------------------
 
+class _DeltaMeter:
+    """Measure the output a stream relayed, for a stream that ends without usage.
+
+    Fed raw SSE bytes (identity relays) or canonical chunk dicts (translated
+    relays); counts deltas and the characters of generated text and tool-call
+    arguments in them. ``tokens`` is ``billing.output_tokens_from_chars``.
+    """
+
+    def __init__(self) -> None:
+        self.deltas = 0
+        self.chars = 0
+        self._buf = b""
+
+    def feed_chunk(self, chunk: dict) -> None:
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if isinstance(choices, list) and choices:
+            self.deltas += 1
+            for ch in choices:
+                if isinstance(ch, dict):
+                    self.chars += _billing._choice_text_len(ch)
+
+    def feed_bytes(self, data: bytes) -> None:
+        self._buf += data
+        if len(self._buf) > 4 * 1024 * 1024:  # a runaway line: keep counting by bytes
+            self.chars += len(self._buf) // 2
+            self._buf = b""
+            return
+        *lines, self._buf = self._buf.split(b"\n")
+        for line in lines:
+            line = line.strip()
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == b"[DONE]":
+                continue
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                self.deltas += 1
+                self.chars += len(payload)
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("choices"), list):
+                self.feed_chunk(obj)
+            elif isinstance(obj, dict):
+                # Responses / Anthropic native events: size their text deltas
+                d = obj.get("delta")
+                if isinstance(d, str):
+                    self.deltas += 1
+                    self.chars += len(d)
+                elif isinstance(d, dict):
+                    t = d.get("text") or d.get("partial_json") or d.get("thinking") or ""
+                    if isinstance(t, str) and t:
+                        self.deltas += 1
+                        self.chars += len(t)
+
+    @property
+    def tokens(self) -> int:
+        return _billing.output_tokens_from_chars(self.chars, self.deltas)
+
+
+class _OnceFinalizer:
+    """Run a stream's close-and-account step exactly once.
+
+    Called from the body generator's ``finally`` (normal end, error, client
+    disconnect mid-stream) and registered with ``Response.call_on_close`` for
+    a response that is closed before its body was ever iterated, which never
+    enters the generator at all. Whichever comes first does the work.
+    """
+
+    def __init__(self, fn) -> None:
+        self._fn = fn
+        self._done = False
+        self._lock = threading.Lock()
+
+    def __call__(self) -> None:
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+        try:
+            self._fn()
+        except Exception as exc:  # noqa: BLE001 -- teardown must never raise
+            logger.error("[stream] finalizer failed: %s: %s", type(exc).__name__, exc)
+
+
 def _translated_stream_response(
     upstream_resp,
     outbound,
@@ -5700,10 +5832,30 @@ def _translated_stream_response(
     ``inbound.render_stream`` renders them into the client's dialect. The
     canonical-in-the-middle design means any inbound × upstream combination works.
     """
+    captured: dict = {}
+    meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
+
+    def _finish() -> None:
+        with contextlib.suppress(Exception):
+            upstream_resp.close()
+        # Spend is keyed by the model, or by the caller's accounting label
+        # (a passthrough routed by ?provider= with no model in the body).
+        record_model = upstream_model or usage_model or ""
+        if config is not None and record_model:
+            # No captured usage still closes the accounting: a paid stream
+            # that never sent a usage chunk is charged conservatively. The
+            # request itself was already counted when the stream was opened.
+            _record_usage(provider_name, record_model, usage=captured or None,
+                          config=config, account_id=account_id,
+                          count_request=False,
+                          request_payload=request_payload,
+                          streamed_output_tokens=meter.tokens,
+                          final=charge_missing_usage)
+
+    finish = _OnceFinalizer(_finish)
+
     @stream_with_context
     def generate(r=upstream_resp):
-        captured: dict = {}
-        deltas = [0]  # output chunks relayed, sizing a usage-less stream's estimate
         try:
             with r:
                 def raw():
@@ -5727,8 +5879,8 @@ def _translated_stream_response(
                             norm.normalize(c)
                         if isinstance(c, dict) and c.get("usage"):
                             captured.update(c["usage"])
-                        if isinstance(c, dict) and c.get("choices"):
-                            deltas[0] += 1
+                        if isinstance(c, dict):
+                            meter.feed_chunk(c)
                         yield c
 
                 yield from inbound.render_stream(teed(outbound.parse_stream(raw())))
@@ -5749,20 +5901,11 @@ def _translated_stream_response(
             ):
                 yield frame
         finally:
-            # Spend is keyed by the model, or by the caller's accounting label
-            # (a passthrough routed by ?provider= with no model in the body).
-            record_model = upstream_model or usage_model or ""
-            if config is not None and record_model:
-                # No captured usage still closes the accounting: a paid stream
-                # that never sent a usage chunk is charged conservatively.
-                _record_usage(provider_name, record_model, usage=captured or None,
-                              config=config, account_id=account_id,
-                              count_request=bool(captured),
-                              request_payload=request_payload,
-                              streamed_output_tokens=deltas[0],
-                              final=charge_missing_usage)
+            finish()
 
-    return Response(generate(), content_type="text/event-stream")
+    resp = Response(generate(), content_type="text/event-stream")
+    resp.call_on_close(finish)
+    return resp
 
 
 # Terminal SSE frames for a stream that dies *after* llmproxy has committed to
@@ -6000,10 +6143,21 @@ def _proxy_streaming(
         )
         return Response(content, status=status, content_type=ct)
 
+    tail = bytearray()
+    meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
+
+    def _finish() -> None:
+        with contextlib.suppress(Exception):
+            upstream_resp.close()
+        if config is not None and record_model:
+            _record_stream_usage(provider_name, record_model, bytes(tail), config,
+                                 request_payload=payload, streamed_output_tokens=meter.tokens,
+                                 final=charge_missing_usage)
+
+    finish = _OnceFinalizer(_finish)
+
     @stream_with_context
     def generate(r=upstream_resp):
-        tail = bytearray()
-        events = 0  # SSE data events relayed: about one output token each
         try:
             with r:
                 first = True
@@ -6011,7 +6165,7 @@ def _proxy_streaming(
                     r.iter_content(chunk_size=None), endpoint, upstream_model, config,
                 ):
                     if chunk:
-                        events += chunk.count(b"data:")
+                        meter.feed_bytes(chunk)
                         if first:
                             logger.info(
                                 "  upstream %d  first chunk: %s",
@@ -6020,7 +6174,7 @@ def _proxy_streaming(
                             )
                             first = False
                         yield chunk
-                        tail += chunk
+                        tail.extend(chunk)
                         if len(tail) > _STREAM_TAIL_BYTES:
                             del tail[:-_STREAM_TAIL_BYTES]
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
@@ -6040,12 +6194,11 @@ def _proxy_streaming(
             for frame in _stream_error_frames(f"Upstream error: {msg}", upstream_model):
                 yield frame
         finally:
-            if config is not None and record_model:
-                _record_stream_usage(provider_name, record_model, bytes(tail), config,
-                                     request_payload=payload, streamed_output_tokens=events,
-                                     final=charge_missing_usage)
+            finish()
 
-    return Response(generate(), content_type="text/event-stream")
+    resp = Response(generate(), content_type="text/event-stream")
+    resp.call_on_close(finish)
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -7534,20 +7687,22 @@ def _call_with_account_failover(
     cycling engine's account rotation, used by the panel, judge, and synthesizer.
     """
     upstream_model = payload.get("model")
-    # Every fusion upstream call (panel, reserve backfill, retries, judge,
-    # synthesizer) passes through here, so this is where a provider that has
-    # reached its monthly budget is refused before any money is spent.
-    budget_err = _enforce_provider_budget(
-        provider_name, provider_cfg, upstream_model, config if config is not None else load_config(),
-    )
-    if budget_err is not None:
-        return budget_err, None
+    cfg_for_budget = config if config is not None else load_config()
     accounts = provider_accounts(provider_cfg)
     fresh = [a for a in accounts if not _is_candidate_saturated(provider_name, upstream_model, a.id)]
     cooling = [a for a in accounts if _is_candidate_saturated(provider_name, upstream_model, a.id)]
     last_resp: Response | None = None
     last_acct: str | None = None
     for acct in fresh + cooling:
+        # Every fusion upstream call (panel, reserve backfill, retries, judge,
+        # synthesizer) passes through here, and each account rotation is a new
+        # paid attempt: re-check the budget (and ledger) before every one, so a
+        # charge that just crossed the limit stops the next attempt.
+        budget_err = _enforce_provider_budget(
+            provider_name, provider_cfg, upstream_model, cfg_for_budget,
+        )
+        if budget_err is not None:
+            return budget_err, None
         bound = account_bound_cfg(provider_cfg, acct)
         resp = _proxy_request(endpoint, provider_name, bound, payload, timeout,
                               forwarded_headers=forwarded_headers)
@@ -7557,7 +7712,7 @@ def _call_with_account_failover(
                 return resp, acct.id
             if _is_quota_error(200, resp.get_data()):
                 _record_quota_saturation(provider_name, bound, upstream_model, None)
-                _charge_discarded_response(provider_name, upstream_model, resp.get_data(),
+                _charge_discarded_response(provider_name, upstream_model, resp,
                                            config, account_id=acct.id, request_payload=payload)
                 continue
             return resp, acct.id  # unusable but not quota — let the caller decide
@@ -7642,7 +7797,18 @@ def _escalate_budget_if_starved(
         # The starved reply was a completed, billed call even though it is
         # discarded for a retry with more room.
         _charge_discarded_response(provider_name, upstream_payload.get("model") or "",
-                                   resp.get_data(), None, request_payload=payload)
+                                   resp, None, request_payload=payload)
+        # The retry is another paid call: re-check the budget (and the ledger)
+        # now that the starved reply is charged. Refused -> hand back the
+        # starved reply, which the caller fails over from like any empty body.
+        if _enforce_provider_budget(provider_name, provider_cfg,
+                                    upstream_payload.get("model"), load_config()) is not None:
+            logger.warning(
+                "  [%s] %s/%s: not retrying the budget-starved reply, monthly budget "
+                "reached or spend ledger unavailable", label, provider_name,
+                upstream_payload.get("model"),
+            )
+            return resp
         payload = bumped
         resp = _proxy_request(endpoint, provider_name, provider_cfg, payload, attempt_timeout)
     return resp
@@ -7944,7 +8110,7 @@ def _proxy_cycling_non_streaming(
                 # fixes that, not demoting the provider's health.
                 _record_outcome(provider_name, upstream_model, True,
                                 latency_ms=_elapsed_ms, account_id=account_id)
-                _charge_discarded_response(provider_name, upstream_model, body, config,
+                _charge_discarded_response(provider_name, upstream_model, resp, config,
                                            account_id=account_id, request_payload=upstream_payload)
                 logger.warning(
                     "  [%s] %s/%s returned 200 but did not honor a forced capability, trying next",
@@ -7957,7 +8123,7 @@ def _proxy_cycling_non_streaming(
                 # body — cool it so the rotation is sticky across requests.
                 if _is_quota_error(200, body):
                     _record_quota_saturation(provider_name, provider_cfg, upstream_model, None)
-                _charge_discarded_response(provider_name, upstream_model, body, config,
+                _charge_discarded_response(provider_name, upstream_model, resp, config,
                                            account_id=account_id, request_payload=upstream_payload)
                 _record_outcome(provider_name, upstream_model, False,
                                 latency_ms=_elapsed_ms, account_id=account_id)
@@ -8438,12 +8604,22 @@ def _proxy_cycling_streaming(
             else b""
         )
 
+        tail = bytearray()
+        meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
+
+        def _finish(r=captured_resp, pn=captured_provider, um=captured_model,
+                    acct=account_id, tail=tail, meter=meter) -> None:
+            with contextlib.suppress(Exception):
+                r.close()
+            _record_stream_usage(pn, um, bytes(tail), config, account_id=acct,
+                                 streamed_output_tokens=meter.tokens)
+
+        finish = _OnceFinalizer(_finish)
+
         @stream_with_context
         def generate(r=captured_resp, pn=captured_provider, um=captured_model,
                      pfx=captured_prefix, rst=captured_rest, acct=account_id,
-                     lead=captured_lead):
-            tail = bytearray()
-            events = 0  # SSE data events relayed: about one output token each
+                     lead=captured_lead, tail=tail, meter=meter, finish=finish):
             try:
                 if lead:
                     yield lead
@@ -8453,12 +8629,12 @@ def _proxy_cycling_streaming(
                         itertools.chain(pfx, rst), endpoint, um, config,
                     ):
                         if chunk:
-                            events += chunk.count(b"data:")
+                            meter.feed_bytes(chunk)
                             if first:
                                 logger.info("  upstream %d  first chunk: %s", r.status_code, chunk[:200])
                                 first = False
                             yield chunk
-                            tail += chunk
+                            tail.extend(chunk)
                             if len(tail) > _STREAM_TAIL_BYTES:
                                 del tail[:-_STREAM_TAIL_BYTES]
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
@@ -8474,12 +8650,12 @@ def _proxy_cycling_streaming(
                 for frame in _stream_error_frames(f"Upstream error: {msg}", um):
                     yield frame
             finally:
-                _record_stream_usage(pn, um, bytes(tail), config, account_id=acct,
-                                     streamed_output_tokens=events)
+                finish()
 
+        stream_resp = Response(generate(), content_type="text/event-stream")
+        stream_resp.call_on_close(finish)
         return _stamp_route_headers(
-            Response(generate(), content_type="text/event-stream"),
-            route_reason, provider_name, upstream_model, idx,
+            stream_resp, route_reason, provider_name, upstream_model, idx,
         )
 
     if last_error:
@@ -11154,15 +11330,15 @@ def _proxy_fusion(
                     body = resp.get_data()
                     text = _fusion.extract_message_text(body)
                     if text.strip():
-                        _record_usage(pn, uid, usage=extract_usage(body), config=config, account_id=acct,
-                                      request_payload={**stripped, "model": uid})
+                        _charge_response_once(pn, uid, resp, config, account_id=acct,
+                                              request_payload={**stripped, "model": uid})
                         entries.append({"label": key, "content": text})
                         used.append(key)
                         success.append((cand, body))
                         continue
                     # Empty, but still a completed (billed) call: charge it
                     # before a backfill candidate is budget-checked.
-                    _charge_discarded_response(pn, uid, body, config, account_id=acct,
+                    _charge_discarded_response(pn, uid, resp, config, account_id=acct,
                                                request_payload={**stripped, "model": uid})
                     failed.append({"model": key, "reason": "empty response"})
                 else:
@@ -11227,11 +11403,11 @@ def _proxy_fusion(
             traceback.print_exc()
             continue
         if jresp is not None and jresp.status_code < 400 and _response_unusable(jresp.get_data()):
-            _charge_discarded_response(jpn, juid, jresp.get_data(), config, account_id=jacct,
+            _charge_discarded_response(jpn, juid, jresp, config, account_id=jacct,
                                        request_payload={"model": juid, "messages": jmsgs})
         if jresp is not None and jresp.status_code < 400 and not _response_unusable(jresp.get_data()):
-            _record_usage(jpn, juid, usage=extract_usage(jresp.get_data()), config=config, account_id=jacct,
-                          request_payload={"model": juid, "messages": jmsgs})
+            _charge_response_once(jpn, juid, jresp, config, account_id=jacct,
+                                  request_payload={"model": juid, "messages": jmsgs})
             analysis = _fusion.parse_analysis(_fusion.extract_message_text(jresp.get_data()))
             judge_id = f"{jpn}/{juid}"
             judge_tuple = cand
@@ -11342,7 +11518,7 @@ def _proxy_fusion(
             synth_id = f"{spn}/{suid}"
             break
         if r is not None and r.status_code < 400:
-            _charge_discarded_response(cpn, cuid, r.get_data(), config, account_id=a,
+            _charge_discarded_response(cpn, cuid, r, config, account_id=a,
                                        request_payload={**stripped, "model": cuid, "messages": smsgs})
         status = r.status_code if r is not None else "error"
         logger.warning("  [fusion] synth %s/%s -> %s, trying next", cpn, cuid, status)
@@ -11354,8 +11530,8 @@ def _proxy_fusion(
         _note_selected_model(fallback_pn, fallback_um)
         out = _fusion.inject_report(panel_success[0][1], _report(True, with_analysis=True))
     else:
-        _record_usage(spn, suid, usage=extract_usage(sresp.get_data()), config=config, account_id=sacct,
-                      request_payload={**stripped, "model": suid, "messages": smsgs})
+        _charge_response_once(spn, suid, sresp, config, account_id=sacct,
+                              request_payload={**stripped, "model": suid, "messages": smsgs})
         _note_selected_model(spn, suid)
         out = _fusion.inject_report(sresp.get_data(), _report(False, with_analysis=True))
 
@@ -11589,6 +11765,7 @@ def _proxy_endpoint(
                 config=config,
                 account_id=account_id,
                 final=body is not None,
+                response_body=body,
             )
             # Pin this conversation to whatever actually served it, so the next
             # turn keeps the same model (and therefore the same prompt cache and
@@ -11762,7 +11939,8 @@ def _proxy_endpoint(
         # from the canonical (OpenAI-shaped) body before any inbound rendering.
         if 200 <= resp.status_code < 300:
             _record_usage(provider_name, upstream_model,
-                          usage=extract_usage(resp.get_data()), config=config)
+                          usage=extract_usage(resp.get_data()), config=config,
+                          response_body=resp.get_data())
 
     # Render the canonical response into the client's dialect (no-op for openai).
     if not inbound_adapter.is_identity and 200 <= resp.status_code < 300:
@@ -12163,8 +12341,9 @@ def usage_stats() -> Response:
 def budget_status() -> Response:
     """Report per-provider monthly budget status, spend, and warn/exceeded state."""
     from . import state as _state
+    backend = get_backend()
     reason = _state.billing_unavailable_reason()
-    flush = getattr(get_backend(), "flush_pending_spend", None)
+    flush = getattr(backend, "flush_pending_spend", None)
     pending_error = flush() if callable(flush) else None
     if reason is None and pending_error is not None:
         reason = f"spend not yet saved: {pending_error}"
@@ -12571,7 +12750,8 @@ def passthrough(subpath: str) -> Response:
             except Exception:  # noqa: BLE001 -- a binary body simply has no usage
                 body_usage = None
             _record_usage(provider_name, usage_model, usage=body_usage, config=config,
-                          request_payload=upstream_payload, final=bills_tokens)
+                          request_payload=upstream_payload, final=bills_tokens,
+                          response_body=resp.get_data())
         return resp
 
     else:  # GET / DELETE
