@@ -56,14 +56,18 @@ def estimate_conservative_cost(usage: dict | None) -> float:
 # * input: the request's text at four characters a token, with each inline
 #   image or other base64 payload counted as ``UNMETERED_MEDIA_TOKENS`` rather
 #   than by its encoded size;
-# * output: what was actually streamed (one token per delta chunk) plus
-#   ``UNMETERED_STREAM_MARGIN`` for unseen tokens, when known; otherwise the
-#   request's output cap, bounded by ``UNMETERED_DEFAULT_COMPLETION_TOKENS``;
-# * rates: the model's own list rates times ``UNMETERED_PRICE_FACTOR`` when the
-#   model is priced; the conservative $15 / $75 per million only when it is not.
+# * output: what was actually relayed (the text and tool-call arguments of the
+#   streamed deltas or of the response body, at three characters a token, and
+#   at least one token per delta) plus ``UNMETERED_STREAM_MARGIN`` and
+#   ``UNMETERED_STREAM_MIN_EXTRA`` for unseen tokens, capped by the request's
+#   output cap; when nothing could be measured, the request's output cap in
+#   full, else ``UNMETERED_DEFAULT_COMPLETION_TOKENS``;
+# * rates: the model's own list rates (at its long-context tier when the input
+#   is that large) times ``UNMETERED_PRICE_FACTOR`` when the model is priced;
+#   the conservative $15 / $75 per million only when it is not.
 #
 # So for a priced model the estimate is at most 1.25x the list price of a call
-# with that input and that output, and never assumes the whole max_tokens.
+# with that input and the measured (or capped) output.
 UNMETERED_DEFAULT_COMPLETION_TOKENS: int = 4096
 UNMETERED_MEDIA_TOKENS: int = 1600
 UNMETERED_PRICE_FACTOR: float = 1.25
@@ -122,6 +126,80 @@ def estimate_request_input_tokens(payload: dict | None) -> int:
     return size // _CHARS_PER_TOKEN_ESTIMATE + 1 + len(media) * UNMETERED_MEDIA_TOKENS
 
 
+_OUTPUT_CHARS_PER_TOKEN = 3  # fewer than the usual ~4: over-estimates output a little
+
+
+def _choice_text_len(choice: dict) -> int:
+    """Characters of generated text and tool arguments in one choice or delta."""
+    n = 0
+    for part_key in ("message", "delta"):
+        part = choice.get(part_key)
+        if not isinstance(part, dict):
+            continue
+        for k in ("content", "reasoning_content", "reasoning", "refusal"):
+            v = part.get(k)
+            if isinstance(v, str):
+                n += len(v)
+            elif isinstance(v, list):
+                n += sum(len(x.get("text") or "") for x in v if isinstance(x, dict))
+        for call in part.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if isinstance(fn, dict):
+                n += len(fn.get("name") or "") + len(fn.get("arguments") or "")
+    text = choice.get("text")
+    if isinstance(text, str):
+        n += len(text)
+    return n
+
+
+def output_tokens_from_chars(chars: int, deltas: int = 0) -> int:
+    """Output tokens for *chars* of generated text, at least one per delta."""
+    return max(int(deltas), -(-int(chars) // _OUTPUT_CHARS_PER_TOKEN))
+
+
+def estimate_output_tokens_from_body(body) -> int | None:
+    """Output tokens a finished response body holds, or None if it cannot be read.
+
+    Reads OpenAI-shaped chat/completion bodies (``choices``), Responses
+    (``output``) and Anthropic messages (``content``); anything else that is
+    text is sized by its length.
+    """
+    import json as _json
+
+    if body is None:
+        return None
+    obj = body
+    if isinstance(body, (bytes, bytearray, str)):
+        try:
+            obj = _json.loads(body)
+        except (TypeError, ValueError):
+            try:
+                text = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body
+            except UnicodeDecodeError:
+                return None
+            return output_tokens_from_chars(len(text))
+    if not isinstance(obj, dict):
+        return None
+    chars = 0
+    for ch in obj.get("choices") or []:
+        if isinstance(ch, dict):
+            chars += _choice_text_len(ch)
+    for item in obj.get("output") or []:
+        if isinstance(item, dict):
+            for c in item.get("content") or []:
+                if isinstance(c, dict) and isinstance(c.get("text"), str):
+                    chars += len(c["text"])
+            if isinstance(item.get("arguments"), str):
+                chars += len(item["arguments"])
+    for c in obj.get("content") or []:
+        if isinstance(c, dict):
+            if isinstance(c.get("text"), str):
+                chars += len(c["text"])
+            if c.get("input") is not None:
+                chars += len(_json.dumps(c["input"]))
+    return output_tokens_from_chars(chars)
+
+
 def estimate_unmetered_cost(
     payload: dict | None,
     pricing_entry=None,
@@ -143,13 +221,16 @@ def estimate_unmetered_cost(
         if cap is not None:
             completion_tokens = min(completion_tokens, cap)
     else:
-        completion_tokens = min(cap or UNMETERED_DEFAULT_COMPLETION_TOKENS,
-                                UNMETERED_DEFAULT_COMPLETION_TOKENS)
+        # Nothing measured: assume the caller's own output cap was used in
+        # full (the most the provider can bill), else the default allowance.
+        completion_tokens = cap or UNMETERED_DEFAULT_COMPLETION_TOKENS
     in_rate = out_rate = None
     if pricing_entry is not None:
         with contextlib.suppress(AttributeError, TypeError, ValueError):
-            in_rate = float(pricing_entry.input or 0.0) * UNMETERED_PRICE_FACTOR
-            out_rate = float(pricing_entry.output or 0.0) * UNMETERED_PRICE_FACTOR
+            from .usage import _rates_for_prompt
+            tier_in, tier_out, _r, _w, _w1h = _rates_for_prompt(pricing_entry, prompt_tokens)
+            in_rate = float(tier_in or 0.0) * UNMETERED_PRICE_FACTOR
+            out_rate = float(tier_out or 0.0) * UNMETERED_PRICE_FACTOR
     if in_rate is None or out_rate is None or (in_rate == 0 and out_rate == 0):
         est = (prompt_tokens * CONSERVATIVE_INPUT_PER_TOKEN
                + completion_tokens * CONSERVATIVE_OUTPUT_PER_TOKEN)
@@ -159,19 +240,46 @@ def estimate_unmetered_cost(
     return round(est, 8), prompt_tokens + completion_tokens
 
 
+# A provider's cost report lags its usage by hours, so a day is treated as
+# fully reported only once this long after it ended, measured from when the
+# poll started. Before that, local spend for the day (estimates included) is
+# kept whenever it is higher than the report.
+REPORT_SETTLE_S: float = 24 * 3600
+
+
+def _day_end_epoch(day: str) -> float:
+    d = datetime.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=datetime.UTC)
+    return (d + datetime.timedelta(days=1)).timestamp()
+
+
 def effective_provider_spend(
     month_row: dict | None,
     reconcile_row: dict | None,
+    *,
+    local_days: dict | None = None,
+    reported_days: dict | None = None,
 ) -> dict:
     """Month-to-date spend for budgets, from local accounting and the provider's report.
 
     Without a provider report, spend is llmproxy's own: computed cost plus the
-    conservative estimates for unpriced and usage-less calls. With one, the
-    report replaces every local figure up to the moment it was fetched (it is
-    the provider's actual bill, so an over-estimate made earlier is corrected),
-    and only what llmproxy recorded after that sync is added on top. Spend
-    computed from real usage is a floor, so a report that lags behind is never
-    allowed to lower the balance below what llmproxy has priced itself.
+    conservative estimates for unpriced and usage-less calls.
+
+    With a day-by-day report (*reported_days*: ``{"fetched_at": epoch,
+    "days": {"YYYY-MM-DD": usd}}``) spend is combined per UTC day, the unit
+    both providers report in, so a report is only ever matched against local
+    spend for the same period:
+
+    * a settled day (the poll started ``REPORT_SETTLE_S`` after the day ended)
+      counts ``max(reported, priced)``: the provider's bill replaces llmproxy's
+      estimates for that day, but never drops spend priced from real usage;
+    * any other day (today, yesterday, a report that is still catching up)
+      counts ``max(reported, local)``: local spend, estimates included, stays
+      until a report that covers it arrives, and a charge that appears in both
+      is counted once, never twice.
+
+    Local spend recorded without a day (rows written before daily buckets
+    existed) is added as it is. A report with no day breakdown (an older
+    stored row) can only be used safely as ``max(reported, local)``.
     """
     mr = month_row or {}
     rr = reconcile_row or {}
@@ -180,24 +288,60 @@ def effective_provider_spend(
     local_usd = round(computed + conservative, 10)
     raw_rep = rr.get("reported_cost")
     reported_usd = round(float(raw_rep), 10) if raw_rep is not None else None
-    since_sync = None
-    if reported_usd is None:
-        effective_usd = local_usd
+    days_used = None
+    if reported_days and isinstance(reported_days.get("days"), dict):
+        fetched_at = float(reported_days.get("fetched_at") or 0.0)
+        rep_days = {d: float(v or 0.0) for d, v in reported_days["days"].items()}
+        loc_days = local_days or {}
+        total = 0.0
+        bucketed_local = 0.0
+        settled_n = 0
+        for day in sorted(set(rep_days) | set(loc_days)):
+            loc = loc_days.get(day) or {}
+            d_comp = float(loc.get("computed_cost") or 0.0)
+            d_cons = float(loc.get("conservative_cost") or 0.0)
+            bucketed_local += d_comp + d_cons
+            rep = rep_days.get(day, 0.0)
+            try:
+                settled = fetched_at >= _day_end_epoch(day) + REPORT_SETTLE_S
+            except ValueError:
+                settled = False
+            if settled:
+                settled_n += 1
+                total += max(rep, d_comp)
+            else:
+                total += max(rep, d_comp + d_cons)
+        unbucketed = max(0.0, local_usd - bucketed_local)
+        effective_usd = round(max(total + unbucketed, computed), 10)
+        days_used = settled_n
+    elif reported_usd is not None:
+        effective_usd = round(max(local_usd, reported_usd), 10)
     else:
-        at_sync = rr.get("local_at_sync")
-        at_sync = local_usd if at_sync is None else float(at_sync)
-        since_sync = round(max(0.0, local_usd - at_sync), 10)
-        effective_usd = round(max(reported_usd + since_sync, computed), 10)
+        effective_usd = local_usd
     return {
         "computed_usd": round(computed, 6),
         "conservative_unpriced_usd": round(conservative, 6),
         "local_usd": round(local_usd, 6),
         "reported_usd": round(reported_usd, 6) if reported_usd is not None else None,
-        "local_since_sync_usd": round(since_sync, 6) if since_sync is not None else None,
+        "settled_report_days": days_used,
         "effective_usd": round(effective_usd, 6),
         "unpriced_requests": int(mr.get("unpriced_requests") or 0),
         "unpriced_tokens": int(mr.get("unpriced_tokens") or 0),
     }
+
+
+def _spend_inputs(state, month: str, provider_name: str) -> dict:
+    """Day buckets and the day-by-day report for one provider, when the store has them."""
+    out: dict = {}
+    if state is None:
+        return out
+    daily = getattr(state, "daily_spend_rows", None)
+    reported = getattr(state, "reported_day_rows", None)
+    if callable(daily):
+        out["local_days"] = daily(month).get(provider_name) or {}
+    if callable(reported):
+        out["reported_days"] = reported(month).get(provider_name)
+    return out
 
 
 def evaluate_provider_budget(
@@ -214,7 +358,9 @@ def evaluate_provider_budget(
     warn_fraction = provider_budget_warn_fraction(cfg)
     spend_rows = state.monthly_spend_rows(m) if state is not None else {}
     reconcile_rows = state.billing_reconcile_rows(m) if state is not None else {}
-    spend = effective_provider_spend(spend_rows.get(provider_name), reconcile_rows.get(provider_name))
+    spend = effective_provider_spend(spend_rows.get(provider_name),
+                                     reconcile_rows.get(provider_name),
+                                     **_spend_inputs(state, m, provider_name))
     eff = spend["effective_usd"]
 
     if limit is None:
@@ -417,6 +563,21 @@ def _billing_kind(provider_name: str, provider_cfg: dict | None) -> str | None:
     return pname if pname in ("openai", "anthropic") else None
 
 
+def _bucket_day(start) -> str | None:
+    """UTC day (``YYYY-MM-DD``) of a cost bucket's start (epoch seconds or ISO-8601)."""
+    try:
+        if isinstance(start, (int, float)) and not isinstance(start, bool):
+            return datetime.datetime.fromtimestamp(float(start), datetime.UTC).strftime("%Y-%m-%d")
+        if isinstance(start, str) and start:
+            ts = datetime.datetime.fromisoformat(start.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=datetime.UTC)
+            return ts.astimezone(datetime.UTC).strftime("%Y-%m-%d")
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
+
+
 def _sanitize_error(exc: Exception, secrets: tuple[str, ...]) -> str:
     msg = str(exc) or type(exc).__name__
     for s in secrets:
@@ -444,6 +605,7 @@ def fetch_openai_month_costs(
     headers = {"Authorization": f"Bearer {admin_api_key}"}
 
     total = Decimal("0")
+    days: dict[str, Decimal] = {}
     currency = "usd"
     buckets = 0
     pages = 0
@@ -464,10 +626,13 @@ def fetch_openai_month_costs(
         pages += 1
         for bucket in payload.get("data") or []:
             buckets += 1
+            day = _bucket_day(bucket.get("start_time"))
             for res in bucket.get("results") or []:
                 amt = res.get("amount") or {}
                 if amt.get("value") is not None:
                     total += Decimal(str(amt["value"]))
+                    if day:
+                        days[day] = days.get(day, Decimal("0")) + Decimal(str(amt["value"]))
                 if amt.get("currency"):
                     currency = str(amt["currency"]).lower()
         if payload.get("has_more") and payload.get("next_page"):
@@ -481,6 +646,7 @@ def fetch_openai_month_costs(
         "source": "openai:/v1/organization/costs",
         "buckets": buckets,
         "pages": pages,
+        "days": {d: float(v.quantize(Decimal("0.00000001"))) for d, v in days.items()},
     }
 
 
@@ -504,6 +670,7 @@ def fetch_anthropic_month_costs(
     }
 
     total = Decimal("0")
+    days: dict[str, Decimal] = {}
     currency = "usd"
     buckets = 0
     pages = 0
@@ -524,10 +691,14 @@ def fetch_anthropic_month_costs(
         pages += 1
         for bucket in payload.get("data") or []:
             buckets += 1
+            day = _bucket_day(bucket.get("starting_at"))
             for res in bucket.get("results") or []:
                 if res.get("amount") is not None:
                     # Anthropic reports cost_report amounts as decimal strings in USD cents.
-                    total += Decimal(str(res["amount"])) / Decimal("100")
+                    amount = Decimal(str(res["amount"])) / Decimal("100")
+                    total += amount
+                    if day:
+                        days[day] = days.get(day, Decimal("0")) + amount
                 if res.get("currency"):
                     currency = str(res["currency"]).lower()
         if payload.get("has_more") and payload.get("next_page"):
@@ -541,6 +712,7 @@ def fetch_anthropic_month_costs(
         "source": "anthropic:/v1/organizations/cost_report",
         "buckets": buckets,
         "pages": pages,
+        "days": {d: float(v.quantize(Decimal("0.00000001"))) for d, v in days.items()},
     }
 
 
@@ -563,13 +735,9 @@ def reconcile_provider_billing(
         return None
 
     m = month or current_month_utc()
-    # Local spend as of this poll: the report replaces everything up to here.
-    local_at_sync = None
-    if state is not None:
-        with contextlib.suppress(Exception):
-            row = state.monthly_spend_rows(m).get(provider_name) or {}
-            local_at_sync = float(row.get("computed_cost") or 0.0) + float(
-                row.get("conservative_cost") or 0.0)
+    # The report can include nothing after the moment the poll starts; that
+    # moment, not the response time, decides which days count as settled.
+    poll_started = time.time()
     source = (
         "openai:/v1/organization/costs"
         if kind == "openai"
@@ -592,8 +760,10 @@ def reconcile_provider_billing(
                 currency=res["currency"],
                 error=None,
                 source=res["source"],
-                local_at_sync=local_at_sync,
             )
+            upsert_days = getattr(state, "upsert_reported_days", None)
+            if callable(upsert_days):
+                upsert_days(m, provider_name, res.get("days") or {}, fetched_at=poll_started)
         return res
     except Exception as exc:  # noqa: BLE001 - reconcile must never raise out of pollers
         safe_err = _sanitize_error(exc, (admin_key, provider_admin_api_key(cfg)))
@@ -648,7 +818,7 @@ def build_billing_report(
         cfg = providers_cfg.get(name) if isinstance(providers_cfg.get(name), dict) else {}
         s_row = spend_rows.get(name)
         r_row = rec_rows.get(name) or {}
-        combined = effective_provider_spend(s_row, r_row)
+        combined = effective_provider_spend(s_row, r_row, **_spend_inputs(state, m, name))
         budget = evaluate_provider_budget(name, cfg, state, month=m)
         reported = combined["reported_usd"]
         computed = combined["computed_usd"]
@@ -660,7 +830,7 @@ def build_billing_report(
             "conservative_unpriced_usd": combined["conservative_unpriced_usd"],
             "reported_usd": reported,
             "effective_usd": combined["effective_usd"],
-            "local_since_sync_usd": combined["local_since_sync_usd"],
+            "settled_report_days": combined["settled_report_days"],
             "delta_usd": delta,
             "unpriced_requests": combined["unpriced_requests"],
             "unpriced_tokens": combined["unpriced_tokens"],
