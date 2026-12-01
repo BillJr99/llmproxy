@@ -3615,20 +3615,19 @@ How spend is counted:
   as $0. Passthrough endpoints that are free or not billed per token
   (moderations, files, uploads, batches, vector stores, images, audio) are
   counted as requests and charged only if their response reports usage.
-- **Provider reports replace estimates, day by day.** Local spend is kept in
-  UTC day buckets, the unit both cost reports use, and each poll stores the
-  report's per-day buckets with the time the poll started (a slower, older
-  poll never replaces a newer one). Only a day the report lists explicitly is
-  covered; a day it omits is unknown and keeps llmproxy's own spend. A covered
-  day that has had 24 hours after its end to settle counts the larger of the
-  provider's figure and llmproxy's priced spend for that day, so estimates for
-  it are replaced by the real bill. Any other covered day counts the larger of
-  the provider's figure and all of llmproxy's spend for it, estimates
-  included. Because the report is organization-wide and cannot be split by
-  caller, a covered day is treated as overlapping llmproxy's own spend: the
-  larger figure counts, never the sum. That never drops llmproxy's own spend;
-  it can only under-count other organization spend the report has not caught
-  up with. Spend llmproxy priced from real usage is always a floor.
+- **Provider reports raise spend, day by day, and never lower it.** Local
+  spend is kept in UTC day buckets, the unit both cost reports use, and each
+  poll stores the report's per-day buckets with the time the poll started,
+  read and written as one snapshot (a slower, older poll never replaces a
+  newer one). Only a day the report lists explicitly is covered; a day it
+  omits keeps llmproxy's own spend. On a covered day the larger of the
+  provider's figure and llmproxy's own spend for that day (estimates
+  included) counts. The report is organization-wide and cannot be attributed
+  to llmproxy's traffic, so it never replaces llmproxy's figures: an estimate
+  stays until the month ends even if the bill turns out lower, and the report
+  can only push spend up. It can under-count other organization traffic the
+  report has not caught up with yet, which llmproxy did not route; the
+  provider console's own spend limits cover that.
 - **Every completed paid response counts**, including ones routing throws
   away: an empty fusion panel answer, an unusable judge or synthesizer reply,
   a cycling candidate that ignored a forced capability, and a budget-starved

@@ -901,7 +901,7 @@ def test_ledger_read_error_refuses_instead_of_passing(monkeypatch, tmp_path):
     def boom(month):
         raise RuntimeError("disk I/O error")
 
-    monkeypatch.setattr(state.get_backend(), "monthly_spend_rows", boom)
+    monkeypatch.setattr(state.get_backend(), "billing_snapshot", boom)
     status = srv._check_provider_budget("budgeted", srv.load_config()["providers"]["budgeted"])
     assert status["exceeded"] is True and status["status"] == "unavailable"
     assert srv._check_provider_budget("open", srv.load_config()["providers"]["open"]) is None
@@ -1040,13 +1040,13 @@ def _day_epoch(day: str) -> float:
     return _dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.UTC).timestamp()
 
 
-def test_settled_report_day_replaces_that_days_estimates():
-    """The reviewer's $50-vs-$5 probe, per day: a settled day's bill replaces estimates."""
+def test_report_never_lowers_local_spend():
+    """Round 7 policy: no attribution, so a lower bill never replaces local estimates."""
     s = billing.effective_provider_spend(
         {"computed_cost": 1.0, "conservative_cost": 49.0}, {"reported_cost": 5.0},
         local_days={"2026-11-10": {"computed_cost": 1.0, "conservative_cost": 49.0}},
         reported_days={"fetched_at": _day_epoch("2026-11-12"), "days": {"2026-11-10": 5.0}})
-    assert s["effective_usd"] == pytest.approx(5.0)
+    assert s["effective_usd"] == pytest.approx(50.0)
     # priced spend is a floor even on a settled day
     s2 = billing.effective_provider_spend(
         {"computed_cost": 9.0}, {"reported_cost": 5.0},
@@ -1121,7 +1121,7 @@ def test_reconcile_stores_per_day_report_with_poll_start(tmp_path, monkeypatch):
     assert rep["fetched_at"] == start and rep["days"] == {"2026-11-10": 5.0}
     status = billing.evaluate_provider_budget("openai", {"monthly_budget_usd": 10}, st,
                                               month="2026-11")
-    assert status["spend_usd"] == pytest.approx(5.0) and not status["exceeded"]
+    assert status["spend_usd"] == pytest.approx(50.0) and status["exceeded"]
     # a failed poll keeps the last good per-day report
     billing.reconcile_provider_billing(
         "openai", {"base_url": "https://api.openai.com/v1", "admin_api_key": "k"}, st,
@@ -1866,12 +1866,12 @@ def test_absent_day_is_not_a_zero_bucket():
         local_days={"2026-11-10": {"conservative_cost": 12.0}},
         reported_days={"fetched_at": _day_epoch("2026-11-20"), "days": {}})
     assert s["effective_usd"] == pytest.approx(12.0)
-    # an explicit $0 bucket on a settled day is the bill: estimates go, priced stays
+    # even an explicit $0 bucket does not lower local spend
     s2 = billing.effective_provider_spend(
         {"computed_cost": 2.0, "conservative_cost": 12.0}, {"reported_cost": 0.0},
         local_days={"2026-11-10": {"computed_cost": 2.0, "conservative_cost": 12.0}},
         reported_days={"fetched_at": _day_epoch("2026-11-20"), "days": {"2026-11-10": 0.0}})
-    assert s2["effective_usd"] == pytest.approx(2.0)
+    assert s2["effective_usd"] == pytest.approx(14.0)
 
 
 def test_legacy_unbucketed_spend_is_not_double_counted():
@@ -1952,9 +1952,212 @@ def test_meter_distinguishes_unseen_from_zero():
     m = server._DeltaMeter()
     assert m.tokens is None
     m.feed_bytes(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
-    assert m.tokens == 1
+    assert m.tokens is None                      # a role-only opener measures nothing
+    m.feed_bytes(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+    assert m.tokens == 2                         # a finished, empty reply is a measurement
 
 
 def test_unknown_body_shape_is_unmeasured():
     assert billing.estimate_output_tokens_from_body({"id": "x", "object": "thing"}) is None
     assert billing.estimate_output_tokens_from_body(b'{"choices": []}') == 0
+
+
+# ═══ fix round 7 (codex re-review 5 of 34d50b39) ═════════════════════════════
+
+# ── finding 1: journal values bounded without raising; checks under the lock ──
+
+@pytest.mark.parametrize("bad", [
+    {"unpriced_tokens": 2**63},                   # codex: SQLite cannot bind it
+    {"computed_cost": 10**400},                   # codex: raised inside the validator
+    {"computed_cost": 1e12},
+    {"unpriced_requests": -1},
+])
+def test_out_of_range_journal_values_are_rejected_without_raising(bad):
+    entry = {"id": "h" * 32, "month": "2026-11", "provider": "openai", **bad}
+    assert state._valid_journal_entry(entry) is False
+
+
+def test_huge_token_count_is_quarantined_not_stuck(tmp_path):
+    led = state.BillingLedger(tmp_path / "billing.db")
+    journal = tmp_path / "billing.db.pending"
+    journal.write_text(
+        json.dumps({"id": "i" * 32, "month": "2026-11", "provider": "openai",
+                    "unpriced_tokens": 2**63}) + "\n"
+        + json.dumps({"id": "j" * 32, "month": "2026-11", "provider": "openai",
+                      "computed_cost": 12.0}) + "\n")
+    assert led.replay_journal() is None                  # later entries still replay
+    assert led.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(12.0)
+    assert led.unresolved_reason() and "rejected" in led.unresolved_reason()
+
+
+def test_uncertainty_check_never_raises(tmp_path, monkeypatch):
+    led = state.BillingLedger(tmp_path / "billing.db")
+    (tmp_path / "billing.db.pending").write_text("x\n")
+
+    def boom(self, rejects=None):
+        raise RuntimeError("disk error")
+
+    monkeypatch.setattr(state.BillingLedger, "_journal_entries", boom)
+    reason = led.unresolved_reason()
+    assert reason and "cannot check" in reason
+
+
+# ── finding 2: compaction never loses spend appended during replay ────────────
+
+def test_charge_appended_during_replay_survives_compaction(tmp_path, monkeypatch):
+    path = tmp_path / "billing.db"
+    replayer = state.BillingLedger(path)
+    sibling = state.BillingLedger(path)
+    journal = tmp_path / "billing.db.pending"
+    journal.write_text(json.dumps({"id": "k" * 32, "month": "2026-11", "day": "2026-11-05",
+                                   "provider": "openai", "computed_cost": 2.0}) + "\n")
+    monkeypatch.setattr(state, "BILLING_BUSY_TIMEOUT_S", 0.2)
+    real = state._spend_params
+    fired = {"n": 0}
+
+    def during_apply(month, provider, amounts):
+        if fired["n"] == 0:
+            fired["n"] = 1
+            # the replayer holds the SQLite write lock right now, so the sibling's
+            # charge goes to the journal, after the replayer's snapshot
+            import threading as _t
+            t = _t.Thread(target=lambda: sibling.record_monthly_spend(
+                "2026-11", "openai", computed_cost=3.0, day="2026-11-05"))
+            t.start()
+            t.join(10)
+        return real(month, provider, amounts)
+
+    monkeypatch.setattr(state, "_spend_params", during_apply)
+    assert replayer.replay_journal() is None
+    monkeypatch.setattr(state, "_spend_params", real)
+    assert "3.0" in journal.read_text()                  # kept, not truncated away
+    assert replayer.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(5.0)
+    assert replayer.replay_journal() is None
+    assert replayer.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(5.0)
+
+
+def test_failed_compaction_leaves_the_journal_intact(tmp_path, monkeypatch):
+    path = tmp_path / "billing.db"
+    led = state.BillingLedger(path)
+    journal = tmp_path / "billing.db.pending"
+    line = json.dumps({"id": "l" * 32, "month": "2026-11", "provider": "openai",
+                       "computed_cost": 4.0}) + "\n"
+    journal.write_text(line)
+
+    def crash(path_, text):
+        raise OSError("crash during compaction")
+
+    monkeypatch.setattr(state, "_durable_replace", crash)
+    assert led.replay_journal() is not None
+    assert journal.read_text() == line                   # never truncated
+    # applied once in SQLite, and its id keeps the journal copy from counting twice
+    assert led.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(4.0)
+
+
+# ── finding 3: success only when nothing at all is held; visible to siblings ──
+
+def test_flush_drains_amounts_added_while_it_runs(tmp_path):
+    st = state.InMemoryState()
+    real = state.BillingLedger(tmp_path / "billing.db")
+    added = {"done": False}
+
+    class Adds:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def record_monthly_spend(self, *a, **k):
+            if not added["done"]:
+                added["done"] = True
+                with st._billing_lock:          # another recorder adds during the write
+                    state._add_amounts(st._pending_spend.setdefault(
+                        ("2026-11", "openai", "2026-11-05"), state._zero_amounts()),
+                        {"computed_cost": 7.0})
+            return real.record_monthly_spend(*a, **k)
+
+    st._billing_ledger = Adds()
+    with st._billing_lock:
+        state._add_amounts(st._pending_spend.setdefault(
+            ("2026-11", "openai", "2026-11-05"), state._zero_amounts()), {"computed_cost": 1.0})
+    assert st.flush_pending_spend() is None
+    assert not st._pending_spend
+    assert real.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(8.0)
+
+
+def test_unsaved_spend_is_visible_to_a_sibling_worker(tmp_path):
+    path = tmp_path / "billing.db"
+    st = state.InMemoryState()
+    real = state.BillingLedger(path)
+
+    class Broken:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def record_monthly_spend(self, *a, **k):
+            raise OSError("disk full")
+
+    st._billing_ledger = Broken()
+    st.record_monthly_spend("2026-11", "openai", computed_cost=6.0, day="2026-11-05")
+    sibling = state.BillingLedger(path)
+    reason = sibling.unresolved_reason()
+    assert reason and "unsaved spend" in reason
+    st._billing_ledger = real                         # storage recovers
+    assert st.flush_pending_spend() is None
+    assert sibling.unresolved_reason() is None
+    assert sibling.billing_snapshot("2026-11")["spend"]["openai"]["computed_cost"] == \
+        pytest.approx(6.0)
+
+
+# ── finding 4: one snapshot; a stale poll never wins; reports never lower ─────
+
+def test_stale_monthly_report_does_not_replace_a_newer_one(tmp_path):
+    led = state.BillingLedger(tmp_path / "billing.db")
+    led.upsert_billing_reconcile("2026-11", "openai", 9.0, synced_at=200.0, source="new")
+    led.upsert_billing_reconcile("2026-11", "openai", 1.0, synced_at=100.0, source="old")
+    row = led.billing_snapshot("2026-11")["reconcile"]["openai"]
+    assert row["reported_cost"] == pytest.approx(9.0) and row["last_synced_at"] == 200.0
+
+
+def test_snapshot_reads_report_timestamp_and_days_together(tmp_path, monkeypatch):
+    led = state.BillingLedger(tmp_path / "billing.db")
+    led.upsert_reported_days("2026-11", "openai", {"2026-11-04": 1.0}, fetched_at=100.0)
+    other = state.BillingLedger(tmp_path / "billing.db")
+    # a newer poll lands between the reader's statements: the reader's single
+    # snapshot shows either the old report or the new one, never a mix
+    orig_query = state.BillingLedger._read_with_journal
+
+    def racing(self, month, query):
+        def q(conn):
+            conn.execute("SELECT fetched_at FROM reported_meta").fetchall()  # snapshot starts
+            other.upsert_reported_days("2026-11", "openai", {"2026-11-04": 5.0},
+                                       fetched_at=200.0)
+            return query(conn)
+        return orig_query(self, month, q)
+
+    monkeypatch.setattr(state.BillingLedger, "_read_with_journal", racing)
+    rep = led.billing_snapshot("2026-11")["reported"]["openai"]
+    assert (rep["fetched_at"], rep["days"]["2026-11-04"]) == (100.0, 1.0)
+
+
+# ── finding 5: a heartbeat or partial frame is not a measurement ──────────────
+
+@pytest.mark.parametrize("data", [
+    b": keep-alive\n\n",
+    b'data: {"choices":[{"delta":{"content":"par',
+    b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+    b"event: ping\ndata: {}\n\n",
+])
+def test_transport_bytes_alone_select_the_full_cap_estimate(data):
+    from llmproxy import server
+
+    m = server._DeltaMeter()
+    m.feed_bytes(data)
+    assert m.tokens is None
+    payload = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64000}
+    cost, toks = billing.estimate_unmetered_cost(payload, None,
+                                                 streamed_output_tokens=m.tokens)
+    assert cost >= 64000 * billing.CONSERVATIVE_OUTPUT_PER_TOKEN

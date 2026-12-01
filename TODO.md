@@ -11,14 +11,14 @@ Deferred items, each with the reason it was deferred and what would reopen it.
   recorded locally at finish on D+1, and the priced floor holds on D+1). It
   errs high by the cost of those calls only. Reopen if per-day figures are
   used for anything finer than budgets; record the day at request start.
-- **On a day the report covers, the organization-wide figure is assumed to
-  overlap llmproxy's own spend** (the larger counts, not the sum), because the
-  report cannot be split by caller. This never drops llmproxy's spend but can
-  under-count other organization traffic the report has not caught up with.
-  Reopen if the budget must also cover traffic from other machines precisely;
-  that needs per-key or per-project cost reports. The settle window
-  (`REPORT_SETTLE_S`, 24 h) is fixed; reopen if a provider's report is seen
-  lagging more than a day, and make it configurable per provider.
+- **Provider reports never lower spend.** The organization-wide report cannot
+  be attributed to llmproxy's own traffic, so on a covered day the larger of
+  the report and local spend counts, and an over-estimate is never corrected
+  by a lower bill. It can also under-count other organization traffic the
+  report has not caught up with (outside what llmproxy routes). Reopen if
+  per-key or per-project cost reports become available: with explicit
+  attribution, a settled report could replace llmproxy's estimates for its
+  own key, and other traffic could be added rather than maxed.
 - **Body sizing ignores Anthropic `thinking` blocks and Responses `reasoning`
   items** when a reply arrives without usage. The 256-token margin covers short
   ones and reconciliation the rest. Reopen if usage-less replies with long

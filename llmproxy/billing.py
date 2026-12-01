@@ -242,18 +242,6 @@ def estimate_unmetered_cost(
     return round(est, 8), prompt_tokens + completion_tokens
 
 
-# A provider's cost report lags its usage by hours, so a day is treated as
-# fully reported only once this long after it ended, measured from when the
-# poll started. Before that, local spend for the day (estimates included) is
-# kept whenever it is higher than the report.
-REPORT_SETTLE_S: float = 24 * 3600
-
-
-def _day_end_epoch(day: str) -> float:
-    d = datetime.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=datetime.UTC)
-    return (d + datetime.timedelta(days=1)).timestamp()
-
-
 def effective_provider_spend(
     month_row: dict | None,
     reconcile_row: dict | None,
@@ -269,20 +257,16 @@ def effective_provider_spend(
     With a day-by-day report (*reported_days*: ``{"fetched_at": epoch,
     "days": {"YYYY-MM-DD": usd}}``, one poll's snapshot) spend is combined per
     UTC day, the unit both providers report in. A day counts as covered only
-    when the report has an explicit bucket for it; a day it omits is unknown,
-    never $0. Per day:
+    when the report has an explicit bucket for it; a day it omits is unknown
+    and keeps local spend. On a covered day the larger of the provider's
+    figure and llmproxy's own spend (estimates included) counts.
 
-    * covered and settled (the poll started ``REPORT_SETTLE_S`` after the day
-      ended): ``max(reported, priced)``. The bill replaces llmproxy's estimates
-      for that day but never drops spend priced from real usage;
-    * covered but not settled: ``max(reported, local)``, estimates included;
-    * not covered: local spend, estimates included.
-
-    The report is organization-wide and cannot be split by caller, so on a day
-    it covers it is treated as overlapping llmproxy's own spend (the larger
-    figure counts, never the sum). That never drops llmproxy's own spend; it
-    can under-count only other organization spend that has not reached the
-    report yet, which is outside what llmproxy routed.
+    The report is organization-wide and cannot be attributed to llmproxy's own
+    traffic, so it never replaces local spend: overlap between the two is not
+    known, and the larger figure is the conservative choice that never drops
+    llmproxy's own charges. (It can under-count other organization traffic
+    the report has not caught up with; that traffic is outside what llmproxy
+    routes and is covered by the provider's own console limits.)
 
     Local spend recorded without a day (rows from before day buckets) has no
     coverage boundary, so when there is any the whole local month is a floor.
@@ -298,7 +282,6 @@ def effective_provider_spend(
     reported_usd = round(float(raw_rep), 10) if raw_rep is not None else None
     days_used = None
     if reported_days and isinstance(reported_days.get("days"), dict):
-        fetched_at = float(reported_days.get("fetched_at") or 0.0)
         rep_days = {d: float(v or 0.0) for d, v in reported_days["days"].items()}
         loc_days = local_days or {}
         total = 0.0
@@ -312,16 +295,10 @@ def effective_provider_spend(
             if day not in rep_days:
                 total += d_comp + d_cons
                 continue
-            rep = rep_days[day]
-            try:
-                settled = fetched_at >= _day_end_epoch(day) + REPORT_SETTLE_S
-            except ValueError:
-                settled = False
-            if settled:
-                settled_n += 1
-                total += max(rep, d_comp)
-            else:
-                total += max(rep, d_comp + d_cons)
+            # The report cannot be attributed to llmproxy's traffic, so it never
+            # replaces local spend (estimates included): the larger counts.
+            settled_n += 1
+            total += max(rep_days[day], d_comp + d_cons)
         unbucketed = local_usd - bucketed_local
         floor = local_usd if unbucketed > 1e-9 else computed
         effective_usd = round(max(total, floor), 10)
@@ -335,25 +312,30 @@ def effective_provider_spend(
         "conservative_unpriced_usd": round(conservative, 6),
         "local_usd": round(local_usd, 6),
         "reported_usd": round(reported_usd, 6) if reported_usd is not None else None,
-        "settled_report_days": days_used,
+        "covered_report_days": days_used,
         "effective_usd": round(effective_usd, 6),
         "unpriced_requests": int(mr.get("unpriced_requests") or 0),
         "unpriced_tokens": int(mr.get("unpriced_tokens") or 0),
     }
 
 
-def _spend_inputs(state, month: str, provider_name: str) -> dict:
-    """Day buckets and the day-by-day report for one provider, when the store has them."""
-    out: dict = {}
+def _snapshot(state, month: str) -> dict:
+    """All billing rows for *month* from one consistent read, when the store can."""
     if state is None:
-        return out
-    daily = getattr(state, "daily_spend_rows", None)
-    reported = getattr(state, "reported_day_rows", None)
-    if callable(daily):
-        out["local_days"] = daily(month).get(provider_name) or {}
-    if callable(reported):
-        out["reported_days"] = reported(month).get(provider_name)
-    return out
+        return {"spend": {}, "daily": {}, "reconcile": {}, "reported": {}}
+    snap = getattr(state, "billing_snapshot", None)
+    if callable(snap):
+        return snap(month)
+    return {"spend": state.monthly_spend_rows(month),
+            "daily": {}, "reconcile": state.billing_reconcile_rows(month), "reported": {}}
+
+
+def _spend_for(snap: dict, provider_name: str) -> dict:
+    return effective_provider_spend(
+        snap["spend"].get(provider_name), snap["reconcile"].get(provider_name),
+        local_days=snap["daily"].get(provider_name) or {},
+        reported_days=snap["reported"].get(provider_name),
+    )
 
 
 def evaluate_provider_budget(
@@ -368,11 +350,7 @@ def evaluate_provider_budget(
     cfg = provider_cfg if isinstance(provider_cfg, dict) else {}
     limit = provider_monthly_budget(cfg)
     warn_fraction = provider_budget_warn_fraction(cfg)
-    spend_rows = state.monthly_spend_rows(m) if state is not None else {}
-    reconcile_rows = state.billing_reconcile_rows(m) if state is not None else {}
-    spend = effective_provider_spend(spend_rows.get(provider_name),
-                                     reconcile_rows.get(provider_name),
-                                     **_spend_inputs(state, m, provider_name))
+    spend = _spend_for(_snapshot(state, m), provider_name)
     eff = spend["effective_usd"]
 
     if limit is None:
@@ -776,6 +754,7 @@ def reconcile_provider_billing(
                 provider_name,
                 res["reported_usd"],
                 currency=res["currency"],
+                synced_at=poll_started,
                 error=None,
                 source=res["source"],
             )
@@ -827,16 +806,15 @@ def build_billing_report(
     """Build the JSON payload for GET /v1/billing without ever exposing admin keys."""
     m = month or current_month_utc()
     providers_cfg = config.get("providers") or {}
-    spend_rows = state.monthly_spend_rows(m) if state is not None else {}
-    rec_rows = state.billing_reconcile_rows(m) if state is not None else {}
+    snap = _snapshot(state, m)
+    spend_rows, rec_rows = snap["spend"], snap["reconcile"]
     names = sorted(set(providers_cfg.keys()) | set(spend_rows.keys()) | set(rec_rows.keys()))
 
     providers: dict[str, dict] = {}
     for name in names:
         cfg = providers_cfg.get(name) if isinstance(providers_cfg.get(name), dict) else {}
-        s_row = spend_rows.get(name)
         r_row = rec_rows.get(name) or {}
-        combined = effective_provider_spend(s_row, r_row, **_spend_inputs(state, m, name))
+        combined = _spend_for(snap, name)
         budget = evaluate_provider_budget(name, cfg, state, month=m)
         reported = combined["reported_usd"]
         computed = combined["computed_usd"]
@@ -848,7 +826,7 @@ def build_billing_report(
             "conservative_unpriced_usd": combined["conservative_unpriced_usd"],
             "reported_usd": reported,
             "effective_usd": combined["effective_usd"],
-            "settled_report_days": combined["settled_report_days"],
+            "covered_report_days": combined["covered_report_days"],
             "delta_usd": delta,
             "unpriced_requests": combined["unpriced_requests"],
             "unpriced_tokens": combined["unpriced_tokens"],

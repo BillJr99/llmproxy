@@ -5752,29 +5752,39 @@ class _DeltaMeter:
     Fed raw SSE bytes (identity relays) or canonical chunk dicts (translated
     relays); counts deltas and the characters of generated text and tool-call
     arguments in them. ``tokens`` is ``billing.output_tokens_from_chars``.
+
+    A measurement exists only once generated content, or a finished response
+    (a finish reason or a completion event), was actually recognized. Bytes
+    alone (a keep-alive comment, a role-only opener, half an event) are not
+    evidence of how much was generated, so they leave ``tokens`` at None and
+    the estimate falls back to the request's ``max_tokens``.
     """
+
+    _DONE_EVENTS = frozenset({"message_stop", "response.completed", "response.done"})
 
     def __init__(self) -> None:
         self.deltas = 0
         self.chars = 0
-        self.observed = False  # any body seen at all; unseen is not a measured zero
+        self.measured = False  # generated content or a completion was recognized
         self._buf = b""
 
     def feed_chunk(self, chunk: dict) -> None:
-        self.observed = True
         choices = chunk.get("choices") if isinstance(chunk, dict) else None
         if isinstance(choices, list) and choices:
             self.deltas += 1
             for ch in choices:
-                if isinstance(ch, dict):
-                    self.chars += _billing._choice_text_len(ch)
+                if not isinstance(ch, dict):
+                    continue
+                n = _billing._choice_text_len(ch)
+                self.chars += n
+                if n > 0 or ch.get("finish_reason"):
+                    self.measured = True
 
     def feed_bytes(self, data: bytes) -> None:
-        if data:
-            self.observed = True
         self._buf += data
         if len(self._buf) > 4 * 1024 * 1024:  # a runaway line: keep counting by bytes
             self.chars += len(self._buf) // 2
+            self.measured = True
             self._buf = b""
             return
         *lines, self._buf = self._buf.split(b"\n")
@@ -5783,37 +5793,37 @@ class _DeltaMeter:
             if not line.startswith(b"data:"):
                 continue
             payload = line[5:].strip()
-            if not payload or payload == b"[DONE]":
+            if not payload:
+                continue
+            if payload == b"[DONE]":
+                self.measured = True  # the stream finished: what we counted is all there is
                 continue
             try:
                 obj = json.loads(payload)
             except ValueError:
-                self.deltas += 1
-                self.chars += len(payload)
-                continue
+                continue  # unreadable: not evidence either way
             if isinstance(obj, dict) and isinstance(obj.get("choices"), list):
                 self.feed_chunk(obj)
             elif isinstance(obj, dict):
                 # Responses / Anthropic native events: size their text deltas
+                if obj.get("type") in self._DONE_EVENTS:
+                    self.measured = True
                 d = obj.get("delta")
-                if isinstance(d, str):
+                if isinstance(d, str) and d:
                     self.deltas += 1
                     self.chars += len(d)
+                    self.measured = True
                 elif isinstance(d, dict):
                     t = d.get("text") or d.get("partial_json") or d.get("thinking") or ""
                     if isinstance(t, str) and t:
                         self.deltas += 1
                         self.chars += len(t)
+                        self.measured = True
 
     @property
     def tokens(self) -> int | None:
-        """Output tokens relayed, or None when no stream body was seen at all.
-
-        None makes the estimate use the request's ``max_tokens`` (or the
-        default), as for any unobserved output, instead of pricing a stream
-        closed before its first read as a measured zero.
-        """
-        if not self.observed:
+        """Output tokens relayed, or None when nothing measurable was seen."""
+        if not self.measured:
             return None
         return _billing.output_tokens_from_chars(self.chars, self.deltas)
 
