@@ -1697,3 +1697,264 @@ def test_cycling_stream_finalizer_carries_the_request_payload():
     src = (ROOT / "llmproxy" / "server.py").read_text()
     assert "sent=upstream_payload" in src and "request_payload=sent" in src
     assert "account_id=account_id,\n                    request_payload=upstream_payload," in src
+
+
+# ═══ fix round 6 (codex re-review 4 of b08cd404) ═════════════════════════════
+
+# ── finding 1: unappliable journal records keep budgeted providers refused ────
+
+def test_bad_amount_record_is_rejected_and_keeps_admission_closed(tmp_path, monkeypatch):
+    """Codex's probe: computed_cost "oops" before a valid $12 entry."""
+    from llmproxy import server
+
+    path = tmp_path / "billing.db"
+    st = state.InMemoryState()
+    st.attach_billing_ledger(state.BillingLedger(path))
+    state.set_backend(st)
+    month = billing.current_month_utc()
+    day = state.utc_day()
+    journal = tmp_path / "billing.db.pending"
+    journal.write_text(
+        json.dumps({"id": "b" * 32, "month": month, "day": day, "provider": "openai",
+                    "computed_cost": "oops"}) + "\n"
+        + json.dumps({"id": "c" * 32, "month": month, "day": day, "provider": "openai",
+                      "computed_cost": 12.0}) + "\n")
+    # reads never raise on it, and the valid entry still counts
+    assert st.monthly_spend_rows(month)["openai"]["computed_cost"] == pytest.approx(12.0)
+    pcfg = {"base_url": "https://api.openai.com/v1", "monthly_budget_usd": 100}
+    status = server._check_provider_budget("openai", pcfg)
+    assert status["status"] == "unavailable"
+    assert "pending.rejected" in status["ledger_error"]
+    assert st.billing_ledger.monthly_spend_rows(month)["openai"]["computed_cost"] == \
+        pytest.approx(12.0)                                      # applied exactly once
+    assert journal.stat().st_size == 0
+    rejected = tmp_path / "billing.db.pending.rejected"
+    assert '"oops"' in rejected.read_text()
+    # still refused on the next check, until an operator removes the file
+    assert server._check_provider_budget("openai", pcfg)["status"] == "unavailable"
+    rejected.unlink()
+    assert server._check_provider_budget("openai", pcfg)["status"] == "ok"
+
+
+@pytest.mark.parametrize("bad", [
+    {"month": "2026-13", "provider": "openai", "computed_cost": 1.0},
+    {"month": "2026-11", "provider": "", "computed_cost": 1.0},
+    {"month": "2026-11", "provider": "openai", "computed_cost": -1.0},
+    {"month": "2026-11", "provider": "openai", "computed_cost": float("nan")},
+    {"month": "2026-11", "provider": "openai", "unpriced_requests": 1.5},
+    {"month": "2026-11", "day": "2026-12-01", "provider": "openai", "computed_cost": 1.0},
+    {"month": "2026-11", "provider": ["x"], "computed_cost": 1.0},
+])
+def test_every_journal_field_is_validated(bad):
+    assert not state._valid_journal_entry({"id": "d" * 32, **bad})
+    assert state._valid_journal_entry({"id": "d" * 32, "month": "2026-11", "day": "2026-11-02",
+                                       "provider": "openai", "computed_cost": 1.0,
+                                       "unpriced_requests": 2})
+
+
+def test_unreadable_journal_line_refuses_even_before_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "BILLING_BUSY_TIMEOUT_S", 0.2)
+    path = tmp_path / "billing.db"
+    led = state.BillingLedger(path)
+    (tmp_path / "billing.db.pending").write_text('{"id": "torn", "mon\n')
+    holder = _hold_write_lock(path)                  # replay cannot run yet
+    try:
+        assert led.unresolved_reason() and "unreadable" in led.unresolved_reason()
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
+# ── finding 2: no false success while a flush is undecided; bounded waits ─────
+
+def test_second_flush_never_reports_success_during_an_undecided_retry(tmp_path):
+    import threading as _t
+
+    st = state.InMemoryState()
+    st.attach_billing_ledger(state.BillingLedger(tmp_path / "billing.db"))
+    gate, entered = _t.Event(), _t.Event()
+
+    class Stuck:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def record_monthly_spend(self, *a, **k):
+            entered.set()
+            gate.wait(5)
+            raise OSError("disk full")              # SQLite and journal both failed
+
+    real = st.billing_ledger
+    st._billing_ledger = Stuck(real)
+    t = _t.Thread(target=lambda: st.record_monthly_spend("2026-11", "openai",
+                                                         computed_cost=5.0))
+    t.start()
+    assert entered.wait(5)
+    # a budget check's flush finds the map empty but the first flush undecided
+    assert st.flush_pending_spend(wait_s=0.2) is not None
+    gate.set()
+    t.join(5)
+    assert st.ledger_write_error and "disk full" in st.ledger_write_error
+    assert st.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == pytest.approx(5.0)
+    st._billing_ledger = real                     # storage works again
+    assert st.flush_pending_spend() is None
+    assert real.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == pytest.approx(5.0)
+
+
+def test_stalled_writer_with_a_nonempty_journal_does_not_block_reads(tmp_path, monkeypatch):
+    import threading as _t
+    import time as _time
+
+    monkeypatch.setattr(state, "BILLING_BUSY_TIMEOUT_S", 3.0)
+    path = tmp_path / "billing.db"
+    led = state.BillingLedger(path)
+    month = "2026-11"
+    (tmp_path / "billing.db.pending").write_text(json.dumps(
+        {"id": "e" * 32, "month": month, "day": "2026-11-05", "provider": "openai",
+         "computed_cost": 4.0}) + "\n")
+    holder = _hold_write_lock(path)
+    try:
+        replayer = _t.Thread(target=led.replay_journal)   # waits on SQLite for ~3 s
+        replayer.start()
+        _time.sleep(0.3)
+        reader = state.BillingLedger.__new__(state.BillingLedger)
+        reader.path, reader._local = path, _t.local()
+        reader._journal = path.with_name(path.name + ".pending")
+        reader._journal_lock = path.with_name(path.name + ".pending.lock")
+        t0 = _time.monotonic()
+        rows = reader.monthly_spend_rows(month)
+        assert _time.monotonic() - t0 < 0.5
+        assert rows["openai"]["computed_cost"] == pytest.approx(4.0)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+        replayer.join(10)
+
+
+def test_budget_check_wait_is_bounded_during_a_stall(tmp_path, monkeypatch):
+    import time as _time
+
+    from llmproxy import server
+
+    path = tmp_path / "billing.db"
+    st = state.InMemoryState()
+    st.attach_billing_ledger(state.BillingLedger(path))
+    state.set_backend(st)
+    (tmp_path / "billing.db.pending").write_text(json.dumps(
+        {"id": "f" * 32, "month": billing.current_month_utc(), "provider": "openai",
+         "computed_cost": 1.0}) + "\n")
+    holder = _hold_write_lock(path)
+    try:
+        t0 = _time.monotonic()
+        status = server._check_provider_budget(
+            "openai", {"base_url": "https://api.openai.com/v1", "monthly_budget_usd": 100})
+        assert _time.monotonic() - t0 < 4.0           # not the 30 s busy timeout
+        assert status["status"] in ("ok", "unavailable")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
+# ── finding 3: explicit coverage; legacy spend; newest poll; one clock ────────
+
+def test_absent_day_is_not_a_zero_bucket():
+    """Codex: an empty report plus $12 of estimates dropped to $0 at settle."""
+    s = billing.effective_provider_spend(
+        {"conservative_cost": 12.0}, {"reported_cost": 0.0},
+        local_days={"2026-11-10": {"conservative_cost": 12.0}},
+        reported_days={"fetched_at": _day_epoch("2026-11-20"), "days": {}})
+    assert s["effective_usd"] == pytest.approx(12.0)
+    # an explicit $0 bucket on a settled day is the bill: estimates go, priced stays
+    s2 = billing.effective_provider_spend(
+        {"computed_cost": 2.0, "conservative_cost": 12.0}, {"reported_cost": 0.0},
+        local_days={"2026-11-10": {"computed_cost": 2.0, "conservative_cost": 12.0}},
+        reported_days={"fetched_at": _day_epoch("2026-11-20"), "days": {"2026-11-10": 0.0}})
+    assert s2["effective_usd"] == pytest.approx(2.0)
+
+
+def test_legacy_unbucketed_spend_is_not_double_counted():
+    """Codex: $12 legacy spend plus the same reported $12 gave $24."""
+    s = billing.effective_provider_spend(
+        {"computed_cost": 12.0}, {"reported_cost": 12.0}, local_days={},
+        reported_days={"fetched_at": _day_epoch("2026-11-20"), "days": {"2026-11-10": 12.0}})
+    assert s["effective_usd"] == pytest.approx(12.0)
+
+
+def test_organization_report_overlaps_local_spend_by_design():
+    """Codex: independent $12 local and $15 organization. Documented: the larger counts."""
+    s = billing.effective_provider_spend(
+        {"computed_cost": 12.0}, {"reported_cost": 15.0},
+        local_days={"2026-11-30": {"computed_cost": 12.0}},
+        reported_days={"fetched_at": _day_epoch("2026-11-30") + 60,
+                       "days": {"2026-11-30": 15.0}})
+    assert s["effective_usd"] == pytest.approx(15.0)
+
+
+def test_bucket_without_results_is_explicit_coverage():
+    page = {"data": [{"start_time": int(_day_epoch("2026-11-04")), "results": []}],
+            "has_more": False}
+    res = billing.fetch_openai_month_costs("k", month="2026-11",
+                                           http_get=lambda *a, **k: _R(payload=page))
+    assert res["days"] == {"2026-11-04": 0.0}
+
+
+@pytest.mark.parametrize("use_ledger", [True, False])
+def test_an_older_poll_never_replaces_a_newer_report(tmp_path, use_ledger):
+    st = state.InMemoryState()
+    if use_ledger:
+        st.attach_billing_ledger(state.BillingLedger(tmp_path / "billing.db"))
+    st.upsert_reported_days("2026-11", "openai", {"2026-11-04": 9.0}, fetched_at=200.0)
+    st.upsert_reported_days("2026-11", "openai", {"2026-11-04": 1.0}, fetched_at=100.0)
+    row = st.reported_day_rows("2026-11")["openai"]
+    assert row["fetched_at"] == 200.0 and row["days"] == {"2026-11-04": 9.0}
+
+
+def test_month_and_day_come_from_one_clock_reading(monkeypatch):
+    from llmproxy import server
+
+    st = state.InMemoryState()
+    state.set_backend(st)
+    edge = _day_epoch("2026-12-01") - 0.001           # 2026-11-30T23:59:59.999Z
+    monkeypatch.setattr(server.time, "time", lambda: edge)
+    server._record_usage("openai", "gpt-6.2-sol", config=_budgeted_cfg(),
+                         usage={"prompt_tokens": 10, "completion_tokens": 5,
+                                "total_tokens": 15})
+    assert "openai" in st.monthly_spend_rows("2026-11")
+    assert "2026-11-30" in st.daily_spend_rows("2026-11")["openai"]
+
+
+# ── finding 4: unobserved output is not a measured zero ───────────────────────
+
+def test_stream_closed_before_first_read_uses_max_tokens(monkeypatch, tmp_path):
+    cfg = {"providers": {"paidco": {"base_url": "http://paid.invalid/v1", "api_key": "k",
+                                    "model_filter": ["big"], "monthly_budget_usd": 100}},
+           "sync_believed_free_on_startup": False,
+           "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"}}
+    srv = _setup_app(monkeypatch, tmp_path, cfg)
+    upstream = _ClosableStream([b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'])
+    monkeypatch.setattr(srv.requests, "post", lambda *a, **k: upstream)
+    payload = {"model": "big", "messages": [{"role": "user", "content": "hi"}],
+               "stream": True, "max_tokens": 64000}
+    with srv.app.test_request_context(json=payload):
+        resp = srv._proxy_streaming("chat/completions", "paidco",
+                                    srv.load_config()["providers"]["paidco"], payload, 10,
+                                    config=srv.load_config())
+    resp.close()
+    row, _ = _spend_and_requests("paidco")
+    assert row["conservative_cost"] >= 64000 * billing.CONSERVATIVE_OUTPUT_PER_TOKEN  # >= $4.80
+
+
+def test_meter_distinguishes_unseen_from_zero():
+    from llmproxy import server
+
+    m = server._DeltaMeter()
+    assert m.tokens is None
+    m.feed_bytes(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
+    assert m.tokens == 1
+
+
+def test_unknown_body_shape_is_unmeasured():
+    assert billing.estimate_output_tokens_from_body({"id": "x", "object": "thing"}) is None
+    assert billing.estimate_output_tokens_from_body(b'{"choices": []}') == 0

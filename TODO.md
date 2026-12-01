@@ -4,14 +4,6 @@ Deferred items, each with the reason it was deferred and what would reopen it.
 
 ## Billing and budgets (from the PR 191 reviews)
 
-- **Journal lock wait during a database stall.** `BillingLedger.replay_journal`
-  holds the journal file lock while each entry waits on SQLite's busy timeout
-  (30 s), and budget reads take the same lock, so during a long SQLite stall a
-  sibling worker's budget check can wait behind a replay (measured 2.7 s for a
-  3 s stall). It fails safe: requests slow down, spend is never undercounted.
-  Deferred because it only happens while the database is stalled. Reopen if
-  budget checks are seen waiting in production; the fix is to skip the replay
-  when the lock is busy (`LOCK_NB`) and give the replay a short busy timeout.
 - **`pending_applied` is never pruned.** It gains one row per journaled entry
   (only spend written while SQLite was failing). Small and harmless. Reopen if
   billing.db grows noticeably; prune ids older than the month being kept.
@@ -19,11 +11,14 @@ Deferred items, each with the reason it was deferred and what would reopen it.
   recorded locally at finish on D+1, and the priced floor holds on D+1). It
   errs high by the cost of those calls only. Reopen if per-day figures are
   used for anything finer than budgets; record the day at request start.
-- **A settled day the provider report omits counts only priced spend**, so
-  that day's estimates drop. Intended (the report is the bill), but a report
-  that lags by more than `REPORT_SETTLE_S` (24 h) would drop them too early.
-  Reopen if a provider's report is seen lagging more than a day; make the
-  settle window configurable per provider.
+- **On a day the report covers, the organization-wide figure is assumed to
+  overlap llmproxy's own spend** (the larger counts, not the sum), because the
+  report cannot be split by caller. This never drops llmproxy's spend but can
+  under-count other organization traffic the report has not caught up with.
+  Reopen if the budget must also cover traffic from other machines precisely;
+  that needs per-key or per-project cost reports. The settle window
+  (`REPORT_SETTLE_S`, 24 h) is fixed; reopen if a provider's report is seen
+  lagging more than a day, and make it configurable per provider.
 - **Body sizing ignores Anthropic `thinking` blocks and Responses `reasoning`
   items** when a reply arrives without usage. The 256-token margin covers short
   ones and reconciliation the rest. Reopen if usage-less replies with long

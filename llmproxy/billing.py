@@ -180,6 +180,8 @@ def estimate_output_tokens_from_body(body) -> int | None:
             return output_tokens_from_chars(len(text))
     if not isinstance(obj, dict):
         return None
+    if not any(isinstance(obj.get(k), list) for k in ("choices", "output", "content")):
+        return None  # not a shape we can read: unmeasured, not a measured zero
     chars = 0
     for ch in obj.get("choices") or []:
         if isinstance(ch, dict):
@@ -265,21 +267,27 @@ def effective_provider_spend(
     conservative estimates for unpriced and usage-less calls.
 
     With a day-by-day report (*reported_days*: ``{"fetched_at": epoch,
-    "days": {"YYYY-MM-DD": usd}}``) spend is combined per UTC day, the unit
-    both providers report in, so a report is only ever matched against local
-    spend for the same period:
+    "days": {"YYYY-MM-DD": usd}}``, one poll's snapshot) spend is combined per
+    UTC day, the unit both providers report in. A day counts as covered only
+    when the report has an explicit bucket for it; a day it omits is unknown,
+    never $0. Per day:
 
-    * a settled day (the poll started ``REPORT_SETTLE_S`` after the day ended)
-      counts ``max(reported, priced)``: the provider's bill replaces llmproxy's
-      estimates for that day, but never drops spend priced from real usage;
-    * any other day (today, yesterday, a report that is still catching up)
-      counts ``max(reported, local)``: local spend, estimates included, stays
-      until a report that covers it arrives, and a charge that appears in both
-      is counted once, never twice.
+    * covered and settled (the poll started ``REPORT_SETTLE_S`` after the day
+      ended): ``max(reported, priced)``. The bill replaces llmproxy's estimates
+      for that day but never drops spend priced from real usage;
+    * covered but not settled: ``max(reported, local)``, estimates included;
+    * not covered: local spend, estimates included.
 
-    Local spend recorded without a day (rows written before daily buckets
-    existed) is added as it is. A report with no day breakdown (an older
-    stored row) can only be used safely as ``max(reported, local)``.
+    The report is organization-wide and cannot be split by caller, so on a day
+    it covers it is treated as overlapping llmproxy's own spend (the larger
+    figure counts, never the sum). That never drops llmproxy's own spend; it
+    can under-count only other organization spend that has not reached the
+    report yet, which is outside what llmproxy routed.
+
+    Local spend recorded without a day (rows from before day buckets) has no
+    coverage boundary, so when there is any the whole local month is a floor.
+    A report with no day breakdown (an older stored row) is only used as
+    ``max(reported, local)``.
     """
     mr = month_row or {}
     rr = reconcile_row or {}
@@ -301,7 +309,10 @@ def effective_provider_spend(
             d_comp = float(loc.get("computed_cost") or 0.0)
             d_cons = float(loc.get("conservative_cost") or 0.0)
             bucketed_local += d_comp + d_cons
-            rep = rep_days.get(day, 0.0)
+            if day not in rep_days:
+                total += d_comp + d_cons
+                continue
+            rep = rep_days[day]
             try:
                 settled = fetched_at >= _day_end_epoch(day) + REPORT_SETTLE_S
             except ValueError:
@@ -311,8 +322,9 @@ def effective_provider_spend(
                 total += max(rep, d_comp)
             else:
                 total += max(rep, d_comp + d_cons)
-        unbucketed = max(0.0, local_usd - bucketed_local)
-        effective_usd = round(max(total + unbucketed, computed), 10)
+        unbucketed = local_usd - bucketed_local
+        floor = local_usd if unbucketed > 1e-9 else computed
+        effective_usd = round(max(total, floor), 10)
         days_used = settled_n
     elif reported_usd is not None:
         effective_usd = round(max(local_usd, reported_usd), 10)
@@ -627,6 +639,10 @@ def fetch_openai_month_costs(
         for bucket in payload.get("data") or []:
             buckets += 1
             day = _bucket_day(bucket.get("start_time"))
+            if day:
+                # The bucket itself is the coverage: a day the report lists
+                # with no results is an explicit $0, a day it omits is unknown.
+                days.setdefault(day, Decimal("0"))
             for res in bucket.get("results") or []:
                 amt = res.get("amount") or {}
                 if amt.get("value") is not None:
@@ -692,6 +708,8 @@ def fetch_anthropic_month_costs(
         for bucket in payload.get("data") or []:
             buckets += 1
             day = _bucket_day(bucket.get("starting_at"))
+            if day:
+                days.setdefault(day, Decimal("0"))
             for res in bucket.get("results") or []:
                 if res.get("amount") is not None:
                     # Anthropic reports cost_report amounts as decimal strings in USD cents.
