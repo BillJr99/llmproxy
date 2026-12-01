@@ -983,6 +983,8 @@ def _record_usage(
     config: dict | None = None,
     count_request: bool = True,
     account_id: str | None = None,
+    final: bool = True,
+    request_payload: dict | None = None,
 ) -> None:
     """Record a served request and/or its token + cost usage.
 
@@ -990,6 +992,13 @@ def _record_usage(
     balancer; the streaming path counts the request up front (no usage yet) and
     calls again post-stream with ``count_request=False`` to add the token totals
     parsed from the final SSE chunk.
+
+    *final* says this call closes the request's accounting. A final call on a
+    paid route with no usage at all (a stream without a usage chunk, a client
+    that disconnected first, a passthrough endpoint) is counted as unpriced and
+    charged a conservative estimate sized from *request_payload* (or the
+    current Flask request), so a provider that omits usage cannot spend past a
+    budget. The streaming pre-count passes ``final=False``.
 
     *account_id* scopes the request to one of a provider's credentials so each
     account meters its own free-tier quota; ``None`` (the default) keeps the
@@ -1020,11 +1029,10 @@ def _record_usage(
     prov_cfg = (cfg.get("providers") or {}).get(provider_name) or {}
     is_free = _is_model_free(provider_name, upstream_model, cfg)
     is_local = is_local_provider(prov_cfg) if isinstance(prov_cfg, dict) else False
+    is_unmetered_paid = (not usage) and final and not is_free and not is_local
     is_unpriced_paid = (
-        bool(usage)
-        and source == "unknown"
-        and not is_free
-        and not is_local
+        (bool(usage) and source == "unknown" and not is_free and not is_local)
+        or is_unmetered_paid
     )
     if is_unpriced_paid:
         _warn_unpriced_paid_model(provider_name, upstream_model, total)
@@ -1037,11 +1045,20 @@ def _record_usage(
         cache_read=cache_read, cache_creation=cache_creation,
         unpriced=is_unpriced_paid,
     )
-    if usage and (
+    if is_unmetered_paid or (usage and (
         is_unpriced_paid
         or (not is_local and (not is_free or (source == "provider" and cost > 0)))
-    ):
-        conservative = _billing.estimate_conservative_cost(usage) if is_unpriced_paid else 0.0
+    )):
+        unpriced_tokens = total
+        if is_unmetered_paid:
+            conservative, unpriced_tokens = _billing.estimate_unmetered_cost(
+                _unmetered_payload(request_payload),
+                _pricing_entry_for(provider_name, upstream_model),
+            )
+        elif is_unpriced_paid:
+            conservative = _billing.estimate_conservative_cost(usage)
+        else:
+            conservative = 0.0
         computed = cost if (source != "unknown" and cost > 0) else 0.0
         get_backend().record_monthly_spend(
             _billing.current_month_utc(),
@@ -1049,7 +1066,7 @@ def _record_usage(
             computed_cost=computed,
             conservative_cost=conservative,
             unpriced_requests=1 if is_unpriced_paid else 0,
-            unpriced_tokens=total if is_unpriced_paid else 0,
+            unpriced_tokens=unpriced_tokens if is_unpriced_paid else 0,
         )
         b_status = _check_provider_budget(
             provider_name, prov_cfg if isinstance(prov_cfg, dict) else None,
@@ -1077,20 +1094,47 @@ def _record_usage(
                 _persist_cost_observed(f"{provider_name}/{upstream_model}")
 
 
+def _unmetered_payload(request_payload: dict | None) -> dict | None:
+    """The request body to size an unmetered call from: given, else the live request."""
+    if isinstance(request_payload, dict):
+        return request_payload
+    try:
+        from flask import has_request_context
+        if has_request_context():
+            body = request.get_json(force=True, silent=True)
+            return body if isinstance(body, dict) else None
+    except Exception:  # noqa: BLE001 -- sizing is best effort; the minimum still applies
+        return None
+    return None
+
+
+def _pricing_entry_for(provider_name: str, upstream_model: str):
+    """The model's PricingEntry when known (used to floor unmetered estimates)."""
+    try:
+        from .providers import lookup_pricing
+        return lookup_pricing(provider_name, upstream_model, load_detailed_pricing_map())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _record_stream_usage(
     provider_name: str,
     upstream_model: str,
     tail: bytes,
     config: dict | None,
     account_id: str | None = None,
+    request_payload: dict | None = None,
 ) -> None:
-    """Parse the tail of a streamed response and record its tokens/cost (no request count)."""
+    """Parse the tail of a streamed response and record its tokens/cost (no request count).
+
+    A stream that ended without a usage chunk still closes its accounting, so a
+    paid one is charged a conservative estimate (see ``_record_usage``).
+    """
     usage = parse_stream_usage(tail)
-    if usage:
-        _record_usage(
-            provider_name, upstream_model, usage=usage, config=config,
-            count_request=False, account_id=account_id,
-        )
+    _record_usage(
+        provider_name, upstream_model, usage=usage or None, config=config,
+        count_request=False, account_id=account_id, request_payload=request_payload,
+    )
 
 
 _SNAPSHOT_ATTR = "_llmproxy_state_snapshot"
@@ -5533,6 +5577,7 @@ def _translated_stream_response(
     config: dict | None,
     prefix: bytes = b"",
     account_id: str | None = None,
+    request_payload: dict | None = None,
 ) -> Response:
     """Pipe a *non-identity* upstream SSE stream through the dialect adapters.
 
@@ -5591,9 +5636,13 @@ def _translated_stream_response(
             ):
                 yield frame
         finally:
-            if config is not None and upstream_model and captured:
-                _record_usage(provider_name, upstream_model, usage=captured,
-                              config=config, account_id=account_id)
+            if config is not None and upstream_model:
+                # No captured usage still closes the accounting: a paid stream
+                # that never sent a usage chunk is charged conservatively.
+                _record_usage(provider_name, upstream_model, usage=captured or None,
+                              config=config, account_id=account_id,
+                              count_request=bool(captured),
+                              request_payload=request_payload)
 
     return Response(generate(), content_type="text/event-stream")
 
@@ -5756,6 +5805,7 @@ def _proxy_streaming(
     *,
     outbound=None,
     inbound=None,
+    usage_model: str | None = None,
 ) -> Response:
     """
     Forward a streaming request to the upstream and relay the SSE stream back to
@@ -5777,9 +5827,12 @@ def _proxy_streaming(
         stream=True, forwarded_headers=_forwarded_client_headers(),
     )
     upstream_model = payload.get("model", "")
+    # The key usage and spend are recorded under: the model, or (for a
+    # passthrough routed by ?provider= with no model) a label for the endpoint.
+    record_model = upstream_model or usage_model or ""
 
-    if config is not None and upstream_model:
-        _record_usage(provider_name, upstream_model, usage=None, config=config)
+    if config is not None and record_model:
+        _record_usage(provider_name, record_model, usage=None, config=config, final=False)
 
     logger.info("  upstream POST %s  model=%s  [streaming]", url, payload.get("model", "?"))
 
@@ -5799,7 +5852,8 @@ def _proxy_streaming(
             upstream_resp.close()
             return Response(content, status=upstream_resp.status_code, content_type=ct)
         return _translated_stream_response(
-            upstream_resp, outbound, inbound, provider_name, upstream_model, config
+            upstream_resp, outbound, inbound, provider_name, upstream_model, config,
+            request_payload=payload,
         )
 
     # Identity fast path: raw passthrough. The upstream is opened *eagerly*, as
@@ -5864,8 +5918,9 @@ def _proxy_streaming(
             for frame in _stream_error_frames(f"Upstream error: {msg}", upstream_model):
                 yield frame
         finally:
-            if config is not None and upstream_model:
-                _record_stream_usage(provider_name, upstream_model, bytes(tail), config)
+            if config is not None and record_model:
+                _record_stream_usage(provider_name, record_model, bytes(tail), config,
+                                     request_payload=payload)
 
     return Response(generate(), content_type="text/event-stream")
 
@@ -7343,6 +7398,7 @@ def _call_with_account_failover(
     timeout: int,
     *,
     forwarded_headers: dict | None = None,
+    config: dict | None = None,
 ) -> tuple["Response | None", str | None]:
     """Call one model, rotating across the provider's accounts on quota errors.
 
@@ -7355,6 +7411,14 @@ def _call_with_account_failover(
     cycling engine's account rotation, used by the panel, judge, and synthesizer.
     """
     upstream_model = payload.get("model")
+    # Every fusion upstream call (panel, reserve backfill, retries, judge,
+    # synthesizer) passes through here, so this is where a provider that has
+    # reached its monthly budget is refused before any money is spent.
+    budget_err = _enforce_provider_budget(
+        provider_name, provider_cfg, upstream_model, config if config is not None else load_config(),
+    )
+    if budget_err is not None:
+        return budget_err, None
     accounts = provider_accounts(provider_cfg)
     fresh = [a for a in accounts if not _is_candidate_saturated(provider_name, upstream_model, a.id)]
     cooling = [a for a in accounts if _is_candidate_saturated(provider_name, upstream_model, a.id)]
@@ -10755,7 +10819,19 @@ def _fusion_pool(model_full: str, config: dict, fcfg: dict, payload: dict, free:
                 pool, _ = _apply_capability_gate(pool, needed, cap_map, "fusion")
         else:  # "bypass": drop the disproven, then order capable-first
             pool, _ = _apply_capability_gate(pool, needed, cap_map, "fusion")
-    return pool
+    return [c for c in pool if not _over_budget(c[0], c[1], c[2], config)]
+
+
+def _over_budget(provider_name: str, provider_cfg: dict | None, upstream_model: str | None,
+                 config: dict) -> bool:
+    """True when a paid call to this candidate would be refused by its monthly budget."""
+    if not _is_paid_call(provider_name, provider_cfg, upstream_model, config):
+        return False
+    status = _check_provider_budget(provider_name, provider_cfg)
+    if status is not None and status["exceeded"]:
+        _maybe_log_budget_alert(status)
+        return True
+    return False
 
 
 def _rank_aux_models(
@@ -10878,7 +10954,7 @@ def _proxy_fusion(
         try:
             resp, acct = _call_with_account_failover(
                 endpoint, pn, pc, {**stripped, "model": uid}, candidate_timeout,
-                forwarded_headers=forwarded_headers,
+                forwarded_headers=forwarded_headers, config=config,
             )
             return cand, resp, acct
         except Exception as e:  # noqa: BLE001
@@ -10910,7 +10986,8 @@ def _proxy_fusion(
                     body = resp.get_data()
                     text = _fusion.extract_message_text(body)
                     if text.strip():
-                        _record_usage(pn, uid, usage=extract_usage(body), config=config, account_id=acct)
+                        _record_usage(pn, uid, usage=extract_usage(body), config=config, account_id=acct,
+                                      request_payload={**stripped, "model": uid})
                         entries.append({"label": key, "content": text})
                         used.append(key)
                         success.append((cand, body))
@@ -10971,14 +11048,15 @@ def _proxy_fusion(
         try:
             jresp, jacct = _call_with_account_failover(
                 endpoint, jpn, jpc, {"model": juid, "messages": jmsgs}, candidate_timeout,
-                forwarded_headers=forwarded_headers,
+                forwarded_headers=forwarded_headers, config=config,
             )
         except Exception as e:  # noqa: BLE001
             print(f"[server:_proxy_fusion:judge] {jpn}/{juid}: {e}")
             traceback.print_exc()
             continue
         if jresp is not None and jresp.status_code < 400 and not _response_unusable(jresp.get_data()):
-            _record_usage(jpn, juid, usage=extract_usage(jresp.get_data()), config=config, account_id=jacct)
+            _record_usage(jpn, juid, usage=extract_usage(jresp.get_data()), config=config, account_id=jacct,
+                          request_payload={"model": juid, "messages": jmsgs})
             analysis = _fusion.parse_analysis(_fusion.extract_message_text(jresp.get_data()))
             judge_id = f"{jpn}/{juid}"
             judge_tuple = cand
@@ -10995,6 +11073,13 @@ def _proxy_fusion(
     ) or [panel_success[0][0]]
     smsgs = _fusion.build_synthesizer_messages(original_messages, panel_entries, analysis)
 
+    # A synthesizer over its monthly budget is never tried (the non-streaming
+    # loop below is also gated per call in _call_with_account_failover).
+    synth_ranked = [c for c in synth_ranked if not _over_budget(c[0], c[1], c[2], config)]
+    synth_blocked = not synth_ranked
+    if synth_blocked:
+        synth_ranked = [panel_success[0][0]]
+
     # Provenance names the synth model actually used; default to the first ranked
     # (updated below when a later candidate wins after rotation).
     spn, spc, suid = synth_ranked[0]
@@ -11010,7 +11095,7 @@ def _proxy_fusion(
     # Streaming: stream only the synthesis stage; provenance rides the header.
     # Can't rotate mid-stream, so bind the freshest account of the first synth
     # model and degrade to a panel answer if it fails to start.
-    if is_streaming:
+    if is_streaming and not synth_blocked:
         stream_cfg, _sacct = _bind_freshest_account(spn, spc, suid)
         header_report = json.dumps(_report(False, with_analysis=False), ensure_ascii=True)
         stream_timeout = server_cfg.get("stream_timeout", 300)
@@ -11050,7 +11135,7 @@ def _proxy_fusion(
         try:
             r, a = _call_with_account_failover(
                 endpoint, cpn, cpc, {**stripped, "model": cuid, "messages": smsgs}, timeout,
-                forwarded_headers=forwarded_headers,
+                forwarded_headers=forwarded_headers, config=config,
             )
         except Exception as e:  # noqa: BLE001
             print(f"[server:_proxy_fusion:synth] {cpn}/{cuid}: {e}")
@@ -11071,7 +11156,8 @@ def _proxy_fusion(
         _note_selected_model(fallback_pn, fallback_um)
         out = _fusion.inject_report(panel_success[0][1], _report(True, with_analysis=True))
     else:
-        _record_usage(spn, suid, usage=extract_usage(sresp.get_data()), config=config, account_id=sacct)
+        _record_usage(spn, suid, usage=extract_usage(sresp.get_data()), config=config, account_id=sacct,
+                      request_payload={**stripped, "model": suid, "messages": smsgs})
         _note_selected_model(spn, suid)
         out = _fusion.inject_report(sresp.get_data(), _report(False, with_analysis=True))
 
@@ -11297,11 +11383,14 @@ def _proxy_endpoint(
         # scoped to the account that actually served it so per-account free-tier
         # quota is metered independently.
         def on_success(pn: str, um: str, body=None, account_id=None) -> None:
+            # body is None on the streaming path (called at commit, before any
+            # usage exists); the stream's own teardown closes its accounting.
             _record_usage(
                 pn, um,
                 usage=extract_usage(body) if body is not None else None,
                 config=config,
                 account_id=account_id,
+                final=body is not None,
             )
             # Pin this conversation to whatever actually served it, so the next
             # turn keeps the same model (and therefore the same prompt cache and
@@ -12230,12 +12319,24 @@ def passthrough(subpath: str) -> Response:
         if budget_err is not None:
             return budget_err
 
+        # Usage and spend are recorded like any other route, so a budget cannot
+        # be bypassed through a passthrough endpoint. With no model in the body
+        # the spend is keyed by the endpoint instead.
+        usage_model = upstream_model if model_full else f"passthrough:{subpath}"
         is_streaming = payload.get("stream", False)
         if is_streaming:
             return _proxy_streaming(subpath, provider_name, provider_cfg, upstream_payload,
-                                    server_cfg.get("stream_timeout", 300))
-        else:
-            return _proxy_request(subpath, provider_name, provider_cfg, upstream_payload, timeout)
+                                    server_cfg.get("stream_timeout", 300), config=config,
+                                    usage_model=usage_model)
+        resp = _proxy_request(subpath, provider_name, provider_cfg, upstream_payload, timeout)
+        if getattr(resp, "status_code", 500) < 400:
+            try:
+                body_usage = extract_usage(resp.get_data())
+            except Exception:  # noqa: BLE001 -- a binary body simply has no usage
+                body_usage = None
+            _record_usage(provider_name, usage_model, usage=body_usage, config=config,
+                          request_payload=upstream_payload)
+        return resp
 
     else:  # GET / DELETE
         provider_name = request.args.get("provider", "")
