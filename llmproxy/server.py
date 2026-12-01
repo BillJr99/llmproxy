@@ -5781,6 +5781,13 @@ class _DeltaMeter:
                     self.measured = True
 
     def feed_bytes(self, data: bytes) -> None:
+        """Meter relayed bytes. Never raises: metering must not break the relay."""
+        try:
+            self._feed_bytes(data)
+        except Exception:  # noqa: BLE001 -- an odd event is skipped, the stream goes on
+            self._buf = b""
+
+    def _feed_bytes(self, data: bytes) -> None:
         self._buf += data
         if len(self._buf) > 4 * 1024 * 1024:  # a runaway line: keep counting by bytes
             self.chars += len(self._buf) // 2
@@ -5796,7 +5803,8 @@ class _DeltaMeter:
             if not payload:
                 continue
             if payload == b"[DONE]":
-                self.measured = True  # the stream finished: what we counted is all there is
+                if self.deltas:
+                    self.measured = True  # finished after output we counted
                 continue
             try:
                 obj = json.loads(payload)
@@ -5806,8 +5814,9 @@ class _DeltaMeter:
                 self.feed_chunk(obj)
             elif isinstance(obj, dict):
                 # Responses / Anthropic native events: size their text deltas
-                if obj.get("type") in self._DONE_EVENTS:
-                    self.measured = True
+                etype = obj.get("type")
+                if isinstance(etype, str) and etype in self._DONE_EVENTS:
+                    self._completion(obj)
                 d = obj.get("delta")
                 if isinstance(d, str) and d:
                     self.deltas += 1
@@ -5819,6 +5828,30 @@ class _DeltaMeter:
                         self.deltas += 1
                         self.chars += len(t)
                         self.measured = True
+
+    def _completion(self, obj: dict) -> None:
+        """A completion event: measured if output was counted, or its body has some.
+
+        A usage-less ``response.completed`` can carry the whole output nested
+        in it; when no deltas were counted it is sized from that (never added
+        to deltas already counted). A completion with no countable output is
+        not a reliable measurement, so the full-cap fallback stays.
+        """
+        if self.deltas:
+            self.measured = True
+            return
+        body = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+        tokens = _billing.estimate_output_tokens_from_body(body)
+        if tokens:
+            self.chars += tokens * 3
+            self.deltas += 1
+            self.measured = True
+
+    def feed_chunk_safe(self, chunk) -> None:
+        try:
+            self.feed_chunk(chunk)
+        except Exception:  # noqa: BLE001 -- metering must not break the relay
+            pass
 
     @property
     def tokens(self) -> int | None:
@@ -5925,7 +5958,7 @@ def _translated_stream_response(
                         if isinstance(c, dict) and c.get("usage"):
                             captured.update(c["usage"])
                         if isinstance(c, dict):
-                            meter.feed_chunk(c)
+                            meter.feed_chunk_safe(c)
                         yield c
 
                 yield from inbound.render_stream(teed(outbound.parse_stream(raw())))
