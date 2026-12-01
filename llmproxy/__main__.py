@@ -164,6 +164,8 @@ def _prepare_shared_state(workers: int, server_cfg: dict) -> int:
     """
     from . import state
 
+    _prepare_billing_ledger()
+
     if workers <= 1:
         state.configure(None)
         return workers
@@ -188,6 +190,38 @@ def _prepare_shared_state(workers: int, server_cfg: dict) -> int:
         workers, db_path, reason, workers, workers, _describe_process_identity(),
     )
     return 1
+
+
+def _prepare_billing_ledger() -> str | None:
+    """Point month-to-date spend at ``billing.db`` in the state directory.
+
+    Unlike the routing store this runs for every worker count, one included,
+    and is never truncated: a monthly budget that forgets what was spent on
+    every restart would let each redeploy spend the whole budget again.
+    Returns the path in use, or None when the file could not be opened; then
+    budgeted paid providers fail closed rather than restarting from $0.
+    """
+    from . import state
+
+    db_path = pathlib.Path(get_state_dir()) / "billing.db"
+    reason = state.probe_billing_store(db_path)
+    if reason is None:
+        state.configure_billing(db_path)
+        return str(db_path)
+    state.configure_billing(None)
+    state.mark_billing_unavailable(reason)
+    logging.getLogger("llmproxy").error(
+        "The billing ledger at %s could not be opened: %s. Paid calls to every "
+        "provider with a monthly_budget_usd are REFUSED (HTTP 503) until it can "
+        "be, because its month-to-date spend cannot be read; free, local and "
+        "unbudgeted providers keep working. If the directory is not writable, make "
+        "it writable by %s (or set LLMPROXY_STATE_DIR somewhere that is). If the "
+        "file itself is damaged (e.g. 'file is not a database'), move it aside and "
+        "restart: a fresh ledger starts the month at $0, and reconciliation "
+        "restores OpenAI/Anthropic spend from their billing reports.",
+        db_path, reason, _describe_process_identity(),
+    )
+    return None
 
 
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
@@ -713,6 +747,7 @@ def main() -> None:
         # updater if enabled) before serving, so virtual models are populated at
         # startup rather than on the first /v1/models request.
         from .server import _run_startup_tasks_once
+        _prepare_billing_ledger()
         _run_startup_tasks_once()
         app.run(host=host, port=port, threaded=True, debug=False)
 

@@ -87,5 +87,42 @@ def test_build_pricing_map_keeps_paid_chat_models(fixtures_dir: Path):
     }
     # Zero-priced models are NOT in the pricing snapshot (covered by believed_free).
     assert "groq/llama-3.1-8b-instant" not in pricing
-    # Unmapped provider (openai) is dropped.
-    assert not any(k.startswith("openai/") for k in pricing)
+    # First-party OpenAI and Anthropic paid models ARE emitted in pricing snapshot.
+    assert pricing["openai/sample_text_completion_openai"] == {
+        "input_cost_per_token": 0.000015,
+        "output_cost_per_token": 0.00006,
+    }
+    # Truly unmapped providers remain excluded.
+    assert not any("foo-model" in k for k in pricing)
+
+
+def test_build_pricing_map_includes_anthropic_and_cache_rates():
+    data = {
+        "claude-sonnet-4-5-20250929": {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "input_cost_per_token": 3e-6,
+            "output_cost_per_token": 1.5e-5,
+            "cache_read_input_token_cost": 3e-7,
+            "cache_creation_input_token_cost": 3.75e-6,
+        },
+        "openai/gpt-5": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": 1.25e-6,
+            "output_cost_per_token": 1e-5,
+            "cache_read_input_token_cost": 1.25e-7,
+        },
+    }
+    pricing = build_pricing_map(data)
+    assert pricing["anthropic/claude-sonnet-4-5-20250929"] == {
+        "input_cost_per_token": 3e-6,
+        "output_cost_per_token": 1.5e-5,
+        "cache_read_input_token_cost": 3e-7,
+        "cache_creation_input_token_cost": 3.75e-6,
+    }
+    assert pricing["openai/gpt-5"] == {
+        "input_cost_per_token": 1.25e-6,
+        "output_cost_per_token": 1e-5,
+        "cache_read_input_token_cost": 1.25e-7,
+    }

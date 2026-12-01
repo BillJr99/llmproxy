@@ -1,0 +1,30 @@
+{
+  "object": "page",
+  "has_more": true,
+  "next_page": "page_oai_2",
+  "data": [
+    {
+      "object": "bucket",
+      "start_time": 1761955200,
+      "end_time": 1762041600,
+      "results": [
+        {
+          "object": "organization.costs.result",
+          "amount": {
+            "value": 12.34,
+            "currency": "usd"
+          },
+          "line_item": "gpt-6.2-sol"
+        },
+        {
+          "object": "organization.costs.result",
+          "amount": {
+            "value": 0.66,
+            "currency": "usd"
+          },
+          "line_item": "gpt-6-luna"
+        }
+      ]
+    }
+  ]
+}
