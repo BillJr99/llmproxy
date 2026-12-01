@@ -31,6 +31,8 @@ complement, but not authoritative.
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Iterable
 
 import requests
@@ -75,6 +77,18 @@ PROVIDER_ALIASES: dict[str, str] = {
     "nvidia": "nvidia",
     "ollama": "ollama-cloud",
     "moonshot": "moonshot",
+}
+
+# Paid pricing snapshot also covers first-party providers whose direct accounts
+# do not offer a zero-cost tier, so usage accounting can price openai/ and
+# anthropic/ calls from the bundled catalog.
+PRICING_PROVIDER_ALIASES: dict[str, str] = {
+    **PROVIDER_ALIASES,
+    "openai": "openai",
+    "text-completion-openai": "openai",
+    "responses": "openai",
+    "anthropic": "anthropic",
+    "anthropic_chat": "anthropic",
 }
 
 
@@ -141,20 +155,39 @@ def _to_float(v) -> float:
 # a provider-reported usage.cost when present and falling back to this map.
 
 
-def build_pricing_map(data: dict) -> dict[str, dict]:
-    """Build ``provider/model`` → {input_cost_per_token, output_cost_per_token}.
+def _finite_nonneg_float(v) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        val = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
 
-    Keys are lowercased and mapped to llmproxy provider keys via PROVIDER_ALIASES.
-    Only chat-style models with at least one non-zero price are included (zero
-    cost is already captured by believed_free, and omitting it keeps the
-    snapshot compact).
+
+_TIER_KEY_RE = re.compile(
+    r"^(?:input_cost_per_token|output_cost_per_token|cache_read_input_token_cost"
+    r"|cache_creation_input_token_cost(?:_above_1hr)?)_above_\d+k_tokens$"
+)
+
+
+def build_pricing_map(data: dict) -> dict[str, dict]:
+    """Build ``provider/model`` -> per-token pricing dict (including cache rates).
+
+    Keys are lowercased and mapped to llmproxy provider keys via
+    PRICING_PROVIDER_ALIASES (which includes first-party ``openai`` and
+    ``anthropic`` in addition to free-tier providers). Only chat-style models
+    with at least one non-zero price are included (zero cost is already
+    captured by believed_free, and omitting it keeps the snapshot compact).
     """
     out: dict[str, dict] = {}
     for key, meta in data.items():
         if not isinstance(meta, dict):
             continue
         litellm_provider = meta.get("litellm_provider")
-        provider_key = PROVIDER_ALIASES.get(litellm_provider or "")
+        provider_key = PRICING_PROVIDER_ALIASES.get(litellm_provider or "")
         if not provider_key:
             continue
         mode = meta.get("mode")
@@ -171,12 +204,29 @@ def build_pricing_map(data: dict) -> dict[str, dict]:
         if in_val == 0.0 and out_val == 0.0:
             continue
         bare = key
-        if "/" in key and key.split("/", 1)[0] == litellm_provider:
+        if "/" in key and key.split("/", 1)[0] in (litellm_provider, provider_key):
             bare = key.split("/", 1)[1]
-        out[f"{provider_key}/{bare}".lower()] = {
+        entry: dict[str, float] = {
             "input_cost_per_token": in_val,
             "output_cost_per_token": out_val,
         }
+        cache_read = _finite_nonneg_float(meta.get("cache_read_input_token_cost"))
+        if cache_read is not None:
+            entry["cache_read_input_token_cost"] = cache_read
+        cache_write = _finite_nonneg_float(meta.get("cache_creation_input_token_cost"))
+        if cache_write is not None:
+            entry["cache_creation_input_token_cost"] = cache_write
+        # Higher tiers, kept so usage.compute_cost never prices them at the
+        # cheaper base rate: 1-hour cache writes and long-context rates
+        # (``<rate>_above_<N>k_tokens``, litellm's own naming).
+        for extra_key, extra_val in meta.items():
+            if extra_key == "cache_creation_input_token_cost_above_1hr" or _TIER_KEY_RE.match(
+                str(extra_key)
+            ):
+                rate = _finite_nonneg_float(extra_val)
+                if rate is not None:
+                    entry[extra_key] = rate
+        out[f"{provider_key}/{bare}".lower()] = entry
     return out
 
 

@@ -76,6 +76,8 @@ def _fresh_state():
     that passes locally and fails in CI on a different shard.
     """
     from llmproxy import state
+    state.configure_billing(None)
     state.set_backend(None)
     yield
+    state.configure_billing(None)
     state.set_backend(None)

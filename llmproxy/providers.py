@@ -15,9 +15,11 @@ scraper at scripts/update_free_models.py keeps the free-tier fields current.
 """
 
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -89,6 +91,56 @@ FREE_LIMIT_KEYS = ("requests_per_minute", "requests_per_day",
                    "tokens_per_minute", "tokens_per_day")
 # Per-token USD prices recorded in the top-level providers.json "pricing" block.
 PRICING_KEYS = ("input_cost_per_token", "output_cost_per_token")
+OPTIONAL_PRICING_KEYS = (
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+    # 1-hour prompt-cache writes (Anthropic bills them at 2x input; litellm's name).
+    "cache_creation_input_token_cost_above_1hr",
+)
+
+# Long-context tiers use litellm's naming, ``<rate key>_above_<N>k_tokens``: a
+# request whose prompt (cached and uncached input together) is over N thousand
+# tokens pays that tier's rates for the whole request. Examples:
+# ``input_cost_per_token_above_272k_tokens`` (OpenAI gpt-6.x) and
+# ``input_cost_per_token_above_100k_tokens`` (Claude Haiku 5.5).
+_TIER_RATE_KEYS = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+)
+_TIER_KEY_RE = re.compile(
+    r"^(?P<rate>" + "|".join(sorted(_TIER_RATE_KEYS, key=len, reverse=True))
+    + r")_above_(?P<n>\d+)k_tokens$"
+)
+
+
+class PricingTier(NamedTuple):
+    """Rates that apply when a request's prompt is over ``threshold`` tokens.
+
+    A rate left as None falls back to the tier's own input rate (never to the
+    cheaper base rate), so a partly-specified tier over-estimates rather than
+    under-counts.
+    """
+
+    threshold: int
+    input: float | None = None
+    output: float | None = None
+    cache_read: float | None = None
+    cache_write: float | None = None
+    cache_write_1h: float | None = None
+
+
+class PricingEntry(NamedTuple):
+    """Per-token USD pricing record supporting prompt cache read/write rates."""
+
+    input: float
+    output: float
+    cache_read: float | None = None
+    cache_write: float | None = None
+    cache_write_1h: float | None = None
+    tiers: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -153,28 +205,189 @@ def get_provider_free_info(data: dict | None = None) -> dict[str, dict]:
     }
 
 
-def get_pricing_map(data: dict | None = None) -> dict[str, tuple[float, float]]:
-    """Return the top-level ``pricing`` block as model_key → (input, output) per token.
+def _parse_pricing_entry(val: object) -> PricingEntry | None:
+    if not isinstance(val, dict):
+        return None
+    try:
+        in_raw = val.get("input_cost_per_token", 0)
+        out_raw = val.get("output_cost_per_token", 0)
+        if isinstance(in_raw, bool) or isinstance(out_raw, bool):
+            return None
+        in_cost = float(in_raw or 0)
+        out_cost = float(out_raw or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(in_cost) and math.isfinite(out_cost)) or in_cost < 0 or out_cost < 0:
+        return None
 
-    The pricing block is written by the scraper (scripts/sources/litellm_cost_map.py)
-    and keyed by ``provider/model`` (lowercased). Missing/malformed entries are
-    skipped so a hand-edited providers.json can never raise here.
+    def _opt(key: str) -> float | None:
+        raw = val.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            f = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(f) or f < 0:
+            return None
+        return f
+
+    tier_rates: dict[int, dict[str, float]] = {}
+    for key in val:
+        m = _TIER_KEY_RE.match(str(key))
+        if not m:
+            continue
+        rate = _opt(key)
+        if rate is None:
+            continue
+        tier_rates.setdefault(int(m.group("n")) * 1000, {})[m.group("rate")] = rate
+    tiers = tuple(
+        PricingTier(
+            threshold=threshold,
+            input=rates.get("input_cost_per_token"),
+            output=rates.get("output_cost_per_token"),
+            cache_read=rates.get("cache_read_input_token_cost"),
+            cache_write=rates.get("cache_creation_input_token_cost"),
+            cache_write_1h=rates.get("cache_creation_input_token_cost_above_1hr"),
+        )
+        for threshold, rates in sorted(tier_rates.items())
+    )
+
+    return PricingEntry(
+        input=in_cost,
+        output=out_cost,
+        cache_read=_opt("cache_read_input_token_cost"),
+        cache_write=_opt("cache_creation_input_token_cost"),
+        cache_write_1h=_opt("cache_creation_input_token_cost_above_1hr"),
+        tiers=tiers,
+    )
+
+
+def get_detailed_pricing_map(data: dict | None = None) -> dict[str, PricingEntry]:
+    """Return ``provider/model`` (lowercased) -> PricingEntry (input, output, cache rates).
+
+    Combines top-level ``pricing`` (catalog baseline) with ``pricing_overrides``
+    (hand-maintained newer models and authoritative overrides). Entries in
+    ``pricing_overrides`` always take precedence over ``pricing``.
     """
     d = data if data is not None else _cached_data()
-    raw = d.get("pricing")
-    if not isinstance(raw, dict):
-        return {}
-    out: dict[str, tuple[float, float]] = {}
-    for key, val in raw.items():
-        if not isinstance(key, str) or not isinstance(val, dict):
+    out: dict[str, PricingEntry] = {}
+    for block_name in ("pricing", "pricing_overrides"):
+        raw = d.get(block_name)
+        if not isinstance(raw, dict):
             continue
-        try:
-            in_cost = float(val.get("input_cost_per_token", 0) or 0)
-            out_cost = float(val.get("output_cost_per_token", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        out[key.lower()] = (in_cost, out_cost)
+        for key, val in raw.items():
+            if not isinstance(key, str):
+                continue
+            entry = _parse_pricing_entry(val)
+            if entry is None:
+                continue
+            out[key.lower()] = entry
     return out
+
+
+def get_pricing_map(data: dict | None = None) -> dict[str, tuple[float, float]]:
+    """Return merged ``pricing`` + ``pricing_overrides`` as model_key -> (input, output).
+
+    Preserves the legacy 2-tuple signature for loadbalanced ranking and older
+    callers; overrides in ``pricing_overrides`` win over ``pricing``.
+    """
+    return {k: (v.input, v.output) for k, v in get_detailed_pricing_map(data).items()}
+
+
+_PRICING_DATE_SUFFIX_RE = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|[-@]\d{8})$")
+_DIGIT_DOT_RE = re.compile(r"(\d)\.(\d)")
+_DIGIT_DASH_RE = re.compile(r"(\d)-(\d)")
+
+
+def _model_alias_candidates(model: str) -> list[str]:
+    """Generate normalized alias forms for provider pricing lookup.
+
+    Handles ``-latest`` tags, YYYYMMDD / YYYY-MM-DD date pins, and dot vs dash
+    version separators (e.g. ``claude-sonnet-4-5`` <-> ``claude-sonnet-4.5``).
+    """
+    base = model.strip().lower()
+    if not base:
+        return []
+    seeds: list[str] = [base]
+    for _ in range(2):
+        cur = seeds[-1]
+        if cur.endswith("-latest"):
+            stripped = cur[:-len("-latest")]
+            if stripped and stripped not in seeds:
+                seeds.append(stripped)
+            cur = stripped
+        no_date = _PRICING_DATE_SUFFIX_RE.sub("", cur)
+        if no_date and no_date not in seeds:
+            seeds.append(no_date)
+    out: list[str] = []
+    seen: set[str] = set()
+    for s in seeds:
+        for variant in (
+            s,
+            _DIGIT_DOT_RE.sub(r"\1-\2", s),
+            _DIGIT_DASH_RE.sub(r"\1.\2", s),
+        ):
+            if variant and variant not in seen:
+                seen.add(variant)
+                out.append(variant)
+    return out
+
+
+def _coerce_pricing_value(val: object) -> PricingEntry | None:
+    if isinstance(val, PricingEntry):
+        return val
+    if isinstance(val, tuple) and len(val) >= 2:
+        try:
+            in_c = float(val[0])
+            out_c = float(val[1])
+        except (TypeError, ValueError):
+            return None
+        if len(val) >= 4:
+            return PricingEntry(in_c, out_c, val[2], val[3])
+        return PricingEntry(in_c, out_c)
+    if isinstance(val, dict):
+        return _parse_pricing_entry(val)
+    return None
+
+
+# Providers whose ``<provider>/<model>`` pricing keys are first-party list prices.
+FIRST_PARTY_PRICING_PROVIDERS = frozenset({"openai", "anthropic"})
+
+
+def lookup_pricing(provider: str, model: str, pricing: dict | None) -> PricingEntry | None:
+    """Resolve pricing for *(provider, model)* with alias fallback.
+
+    Searches provider-scoped keys (``provider/alias``) first, then bare
+    model-only keys (``alias``), normalizing ``-latest``, dated suffixes, and
+    dot/dash version separators. Returns None when no entry matches.
+
+    The bare-key fallback never lands on another provider's first-party key: a
+    reseller route whose model id is ``openai/gpt-6.2-sol`` must not be priced as
+    if it were OpenAI's own API (the reseller's price and markup are unknown, so
+    it is reported as unpriced and charged conservatively instead).
+    """
+    if not pricing or not model:
+        return None
+    prov = (provider or "").strip().lower()
+    aliases = _model_alias_candidates(model)
+    if prov:
+        for alias in aliases:
+            val = pricing.get(f"{prov}/{alias}")
+            if val is not None:
+                entry = _coerce_pricing_value(val)
+                if entry is not None:
+                    return entry
+    for alias in aliases:
+        head, sep, _rest = alias.partition("/")
+        if sep and head in FIRST_PARTY_PRICING_PROVIDERS and head != prov:
+            continue
+        val = pricing.get(alias)
+        if val is not None:
+            entry = _coerce_pricing_value(val)
+            if entry is not None:
+                return entry
+    return None
 
 
 # ---------------------------------------------------------------------------

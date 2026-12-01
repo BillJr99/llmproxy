@@ -20,6 +20,7 @@ llmproxy/
 │   ├── config.py
 │   ├── server.py
 │   ├── usage.py             ← token/cost accounting + health windows (GET /v1/usage)
+│   ├── billing.py           ← monthly budgets, HTTP 402 enforcement, billing reconciliation (GET /v1/budget, /v1/billing)
 │   ├── caching.py           ← prompt caching: settings, per-provider request shaping, cache counters
 │   ├── signals.py           ← tool-result signals that size agentic requests by progress
 │   ├── setup_wizard.py
@@ -1375,7 +1376,11 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
 
       "models_url": "https://.../catalog/models",
       "models_id_field": "name",
-      "models_keep_task": "Text Generation"
+      "models_keep_task": "Text Generation",
+
+      "monthly_budget_usd": 100,
+      "budget_warn_fraction": 0.75,
+      "admin_api_key": "${OPENAI_ADMIN_KEY}"
     }
   },
   "believed_free": [
@@ -3482,9 +3487,20 @@ curl http://localhost:8080/v1/usage | jq
   `stream_options.include_usage`; disable with `server.stream_include_usage:
   false` if an upstream rejects it).
 - **Cost** is *hybrid*: the provider's own `usage.cost` is used when present
-  (e.g. OpenRouter, Vercel AI Gateway); otherwise it is computed from a
-  per-token `pricing` snapshot bundled into `llmproxy/providers.json` by the
-  scraper (`cost_sources` tells you which was used for how many requests).
+  (e.g. OpenRouter, Vercel AI Gateway); otherwise it is computed from the
+  per-token `pricing` map (plus pinned `pricing_overrides`) in
+  `llmproxy/providers.json`. LiteLLM pricing entries are emitted under
+  provider-scoped keys (`openai/...`, `anthropic/...`) with normalized matching
+  for dated suffixes, dot/dash variants, and `-latest` aliases, and distinct
+  rates for `cache_read_input_token_cost`, `cache_creation_input_token_cost`,
+  and reasoning tokens. `cost_sources` shows how many requests came from
+  `provider`, `computed`, or `unknown`.
+- **Unpriced paid traffic alerting.** When a non-free, non-local model bills
+  without a known rate (`cost_sources.unknown`), `/v1/usage` reports
+  `unpriced_requests`, `unpriced_tokens`, `cost_complete: false`, and a
+  `by_provider` breakdown while keeping numeric `cost` as a float. `/health`
+  also adds `"paid traffic with unknown cost"` under `warnings`, and a
+  single warning is logged per unpriced paid model.
 - **`flagged_paid_free_models`** lists any model in `believed_free` that served
   a request reporting a **non-zero** cost. Use this to spot a model that has
   quietly left its free tier.
@@ -3514,6 +3530,139 @@ the same auth policy as the [admin API](#security--localhost-only-by-default)
 > in-memory and per worker process. Under a multi-worker gunicorn deployment each
 > worker reports only the requests it served, and the totals reset on restart.
 > Run a single worker if you need one consolidated view.
+
+### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
+
+Any provider entry under `providers.<name>` accepts optional monthly budget
+controls (configured interactively in `setup_wizard.py`, `scripts/add_provider.sh`,
+or the admin UI/API; omitted fields leave defaults unlimited):
+
+- **`monthly_budget_usd`** (optional number >= 0; absent or `null` means unlimited):
+  month-to-date spend (UTC months) is kept in `billing.db` in the state
+  directory (`LLMPROXY_STATE_DIR`, else beside `config.json`) for every worker
+  count, one included, so it survives restarts and redeploys; it is never
+  cleared by a restart or by `POST /v1/usage/reset`. If that file cannot be
+  opened, budgets fail closed: paid calls to every provider that has a
+  `monthly_budget_usd` get HTTP `503` (`budget_ledger_unavailable`) and
+  `GET /v1/budget` shows `status: "unavailable"` with the reason, while free,
+  local and unbudgeted providers keep working. A spend write that fails (for
+  example a busy database) is appended to an fsync'd journal beside it,
+  `billing.db.pending`, which every worker counts in its budget checks and
+  which is replayed into the database exactly once (each entry has an id) as
+  soon as writes succeed again, and on startup. A journal record that cannot
+  be applied (torn by a crash, or with a malformed field or amount) is moved
+  to `billing.db.pending.rejected`, logged, and keeps budgeted providers
+  refused (`/v1/budget` shows `status: "unavailable"` with the file name)
+  until an operator has checked it, recorded its spend if it was real, and
+  removed the file. Only if the journal cannot be written either is the amount
+  held in memory; that worker then records the held entries (with ids) in a
+  marker, `billing.db.unsaved.<pid>-<start>-<random>`, and budgeted calls are
+  refused in every worker until it is saved, and reopen as soon as it is. A
+  worker that crashes never blocks: on every budget check and at startup,
+  another worker finds markers whose process is gone (or whose pid now belongs
+  to a different process), applies their entries once by id, logs it and
+  removes the marker. A dead worker's marker that cannot be read is charged a
+  conservative $5 per provider named in it and removed. If the shared
+  directory cannot take a marker at all, only the affected worker refuses. A budget check waits at most about a second for a
+  busy database before refusing. Nothing latches until a
+  restart. Each further paid attempt in one request (a fusion account
+  rotation, a retry with a larger token budget) re-checks the budget first. When a provider reaches its limit, paid calls to it return HTTP `402`
+  (`budget_exceeded`), virtual cycling and fusion (panel, judge and
+  synthesizer) skip it and use candidates still within budget, and free or
+  local routes keep working.
+- **`budget_warn_fraction`** (optional float in `(0, 1)`, default `0.75`; only
+  meaningful with a budget, and the wizards and admin API ask for or accept it
+  only after one is set): logs once per month and provider when spend crosses
+  the fraction and sets `status: "warning"` in `GET /v1/budget`.
+- **`admin_api_key`**: an organization admin key for the provider's billing API.
+  Recommended form: a reference, `"${OPENAI_ADMIN_KEY}"` or
+  `"${ANTHROPIC_ADMIN_KEY}"`, with that variable set in llmproxy's environment
+  (a literal key also works). It is masked like `api_key` everywhere: the admin
+  API returns it only masked (first and last few characters), and no other
+  endpoint returns it at all. Reconciliation runs only for a provider whose
+  `base_url` is on `https://api.openai.com` or `https://api.anthropic.com` (or
+  that has no `base_url` and is named `openai` or `anthropic`). The key is sent
+  only to those two pinned hosts, never to a provider's own `base_url`, and
+  redirects are not followed, so a provider routed through a gateway, relay or
+  reseller (or an Anthropic-compatible third party) never receives it. A
+  lease-guarded poller (every 15 minutes) reads OpenAI
+  `GET /v1/organization/costs` and Anthropic `GET /v1/organizations/cost_report`
+  (cents converted to USD). `GET /v1/billing` shows llmproxy's computed spend
+  next to the provider-reported figure; budgets use the report as described below.
+
+How spend is counted:
+
+- **Priced calls** use the provider's `usage.cost` when present, else the
+  per-token rates in `providers.json` (`pricing_overrides` first, each with its
+  official source URL and date). Long-context tiers (for example gpt-6.x over
+  272K input tokens, Claude Haiku 5.5 over 100K) and 1-hour prompt-cache writes
+  are priced at their own rates; a tier rate the table lacks is charged at a
+  higher rate, never the cheaper base one (a missing 1-hour write rate at 2x
+  input). Fast mode, data residency and regional premiums are not visible in a
+  response and are not modelled; reconciliation corrects them for OpenAI and
+  Anthropic.
+- **Unpriced paid calls** (usage arrived but no rate is known) count at a
+  conservative $15 / $75 per million input / output tokens.
+- **Paid calls with no usage at all** (a stream the client interrupted before
+  the final usage chunk, an upstream that ignores `stream_options`, a
+  token-billed `/v1/<subpath>` passthrough) count as unpriced too, charged an
+  estimate. Input is the request text at four characters a token, with each
+  inline image or base64 payload counted as 1,600 tokens. Output is what was
+  actually relayed: the text and tool-call arguments of the streamed deltas
+  (or of a response body that came back without usage) at three characters a
+  token and at least one token per delta, plus 25% and 256 tokens for unseen
+  tokens such as hidden reasoning, capped by `max_tokens`. When nothing could
+  be measured (a stream closed before any of its body was read, a body of an
+  unknown shape) it is the request's `max_tokens` in full, else 4,096. A priced
+  model is charged its own list rates (its long-context tier when the input is
+  that large) times 1.25, so the estimate is at most 1.25x the list price of a
+  call of that size; only a model with no known price uses the conservative
+  $15 / $75 per million.
+  Usage with no input/output split (only a total, or all zeros) is never priced
+  as $0. Passthrough endpoints that are free or not billed per token
+  (moderations, files, uploads, batches, vector stores, images, audio) are
+  counted as requests and charged only if their response reports usage.
+- **Settled provider bills replace estimates, day by day.** Local spend is
+  kept in UTC day buckets, the unit both cost reports use, and each poll
+  stores the report's per-day buckets with the time the poll started, read
+  and written as one snapshot (a slower, older poll never replaces a newer
+  one). Only a day the report lists explicitly is covered; a day it omits
+  keeps llmproxy's own spend, estimates included. A covered day that has had
+  24 hours after its end to settle counts the larger of the provider's figure
+  and llmproxy's spend priced from real usage: the settled bill replaces the
+  day's estimates, up or down (an interrupted-stream estimate of $4.80 on a
+  day billed $0.31 becomes $0.31), and priced spend is never lowered. A
+  covered day that has not settled counts the larger of the provider's figure
+  and all of llmproxy's spend, estimates included, so a report still catching
+  up never lowers the balance. The report is organization-wide and cannot be
+  split by caller, so a covered day is treated as overlapping llmproxy's own
+  spend (the larger figure counts, never the sum). So the budget is a cap on
+  llmproxy's own spend with the organization report as a floor, not a hard
+  organization-wide cap: on a day with $12 routed through llmproxy and $15 of
+  other organization spend already reported, it counts $15, not $27. The
+  provider console's own limits are the organization-wide cap.
+- **Every completed paid response counts**, including ones routing throws
+  away: an empty fusion panel answer, an unusable judge or synthesizer reply,
+  a cycling candidate that ignored a forced capability, and a budget-starved
+  reply retried with a larger token budget.
+- **Reseller routes** are never priced from a first-party `openai/...` or
+  `anthropic/...` entry; without their own price they count as unpriced.
+
+Limits worth knowing:
+
+- **Budgets are checked before a request starts.** Spend is added when a
+  response finishes, so requests already in flight when the limit is reached,
+  parallel requests that all passed the check together, and a long stream that
+  started under the limit can carry spend past it. Treat the budget as a cap on
+  starting new paid work, and leave headroom below a hard credit limit.
+- **Provider-reported cost is organization-wide.** OpenAI's and Anthropic's
+  cost reports cover every key and every machine in the organization, not only
+  traffic through this llmproxy, so spend elsewhere counts toward this
+  instance's budget and can trigger refusals here.
+- **Access.** `GET /v1/budget` and `GET /v1/billing` (and `/budget`,
+  `/billing`) have the same access as `GET /v1/usage`: anyone who can reach the
+  port can read spend, limits and the provider-reported organization cost (never
+  a key). Restrict network access to the proxy if that matters.
 
 <a name="cost-flags"></a>
 ### Verifying free models are actually free
