@@ -47,13 +47,30 @@ def estimate_conservative_cost(usage: dict | None) -> float:
     return round(max(est, CONSERVATIVE_MIN_PER_CALL_USD), 8)
 
 
-# A paid response that carried no usage block at all (a stream without a usage
-# chunk, a client that disconnected first, a passthrough endpoint) still cost
-# money. Without token counts the best we can do is size the request and assume
-# the model wrote a full default reply, priced at the conservative rates above
-# (or the model's own rates, whichever is higher).
+# A paid response that carried no usage block at all (a stream the client
+# interrupted before the final usage chunk, an upstream that ignores
+# stream_options, a passthrough endpoint) still cost money. The estimate below
+# is meant to be conservative but proportionate, because it stays in the
+# month's spend until a provider billing report replaces it:
+#
+# * input: the request's text at four characters a token, with each inline
+#   image or other base64 payload counted as ``UNMETERED_MEDIA_TOKENS`` rather
+#   than by its encoded size;
+# * output: what was actually streamed (one token per delta chunk) plus
+#   ``UNMETERED_STREAM_MARGIN`` for unseen tokens, when known; otherwise the
+#   request's output cap, bounded by ``UNMETERED_DEFAULT_COMPLETION_TOKENS``;
+# * rates: the model's own list rates times ``UNMETERED_PRICE_FACTOR`` when the
+#   model is priced; the conservative $15 / $75 per million only when it is not.
+#
+# So for a priced model the estimate is at most 1.25x the list price of a call
+# with that input and that output, and never assumes the whole max_tokens.
 UNMETERED_DEFAULT_COMPLETION_TOKENS: int = 4096
-_CHARS_PER_TOKEN_ESTIMATE: int = 3  # fewer chars per token than usual: over-estimates
+UNMETERED_MEDIA_TOKENS: int = 1600
+UNMETERED_PRICE_FACTOR: float = 1.25
+UNMETERED_STREAM_MARGIN: float = 0.25
+UNMETERED_STREAM_MIN_EXTRA: int = 256
+_CHARS_PER_TOKEN_ESTIMATE: int = 4
+_BASE64_RUN_MIN = 2048
 
 
 def _requested_output_cap(payload: dict) -> int | None:
@@ -64,46 +81,98 @@ def _requested_output_cap(payload: dict) -> int | None:
     return None
 
 
+def _looks_like_media(text: str) -> bool:
+    if text.startswith("data:") and ";base64," in text[:200]:
+        return True
+    if len(text) < _BASE64_RUN_MIN:
+        return False
+    sample = text[:4096]
+    return " " not in sample and all(c.isalnum() or c in "+/=\n" for c in sample)
+
+
+def _strip_media(obj, media: list) -> object:
+    """Copy *obj* with inline media replaced by a marker, counting each one."""
+    if isinstance(obj, dict):
+        return {k: _strip_media(v, media) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_strip_media(v, media) for v in obj]
+    if isinstance(obj, str) and _looks_like_media(obj):
+        media.append(1)
+        return ""
+    return obj
+
+
+def estimate_request_input_tokens(payload: dict | None) -> int:
+    """Input tokens a request is likely to be billed for, media counted per item."""
+    import json as _json
+
+    if not isinstance(payload, dict) or not payload:
+        return 0
+    media: list = []
+    stripped = _strip_media(
+        {k: v for k, v in payload.items()
+         if k not in ("max_tokens", "max_completion_tokens", "max_output_tokens", "stream",
+                      "stream_options", "temperature", "top_p")},
+        media,
+    )
+    try:
+        size = len(_json.dumps(stripped, separators=(",", ":"), default=str))
+    except (TypeError, ValueError):
+        size = 0
+    return size // _CHARS_PER_TOKEN_ESTIMATE + 1 + len(media) * UNMETERED_MEDIA_TOKENS
+
+
 def estimate_unmetered_cost(
     payload: dict | None,
     pricing_entry=None,
+    *,
+    streamed_output_tokens: int | None = None,
 ) -> tuple[float, int]:
     """Estimate ``(usd, estimated_tokens)`` for a paid call that reported no usage.
 
-    Prompt tokens are the serialized request size at three characters a token;
-    completion tokens are the request's own output cap, else
-    ``UNMETERED_DEFAULT_COMPLETION_TOKENS``. Each side is priced at the higher of
-    the conservative rate and the model's known rate (*pricing_entry*, a
-    ``PricingEntry`` or None), never below ``CONSERVATIVE_MIN_PER_CALL_USD``.
+    See the comment above for the bound. *streamed_output_tokens* is the number
+    of output deltas llmproxy relayed before the stream ended (None when it is
+    not known, e.g. a non-streaming body without usage).
     """
-    import json as _json
-
-    prompt_tokens = 0
-    completion_tokens = UNMETERED_DEFAULT_COMPLETION_TOKENS
-    if isinstance(payload, dict) and payload:
-        try:
-            size = len(_json.dumps(payload, separators=(",", ":"), default=str))
-        except (TypeError, ValueError):
-            size = 0
-        prompt_tokens = size // _CHARS_PER_TOKEN_ESTIMATE + 1
-        cap = _requested_output_cap(payload)
+    prompt_tokens = estimate_request_input_tokens(payload)
+    cap = _requested_output_cap(payload) if isinstance(payload, dict) else None
+    if streamed_output_tokens is not None and streamed_output_tokens >= 0:
+        completion_tokens = int(
+            streamed_output_tokens * (1 + UNMETERED_STREAM_MARGIN) + UNMETERED_STREAM_MIN_EXTRA
+        )
         if cap is not None:
-            completion_tokens = cap
-    in_rate = CONSERVATIVE_INPUT_PER_TOKEN
-    out_rate = CONSERVATIVE_OUTPUT_PER_TOKEN
+            completion_tokens = min(completion_tokens, cap)
+    else:
+        completion_tokens = min(cap or UNMETERED_DEFAULT_COMPLETION_TOKENS,
+                                UNMETERED_DEFAULT_COMPLETION_TOKENS)
+    in_rate = out_rate = None
     if pricing_entry is not None:
         with contextlib.suppress(AttributeError, TypeError, ValueError):
-            in_rate = max(in_rate, float(pricing_entry.input or 0.0))
-            out_rate = max(out_rate, float(pricing_entry.output or 0.0))
-    est = prompt_tokens * in_rate + completion_tokens * out_rate
-    return round(max(est, CONSERVATIVE_MIN_PER_CALL_USD), 8), prompt_tokens + completion_tokens
+            in_rate = float(pricing_entry.input or 0.0) * UNMETERED_PRICE_FACTOR
+            out_rate = float(pricing_entry.output or 0.0) * UNMETERED_PRICE_FACTOR
+    if in_rate is None or out_rate is None or (in_rate == 0 and out_rate == 0):
+        est = (prompt_tokens * CONSERVATIVE_INPUT_PER_TOKEN
+               + completion_tokens * CONSERVATIVE_OUTPUT_PER_TOKEN)
+        est = max(est, CONSERVATIVE_MIN_PER_CALL_USD)
+    else:
+        est = prompt_tokens * in_rate + completion_tokens * out_rate
+    return round(est, 8), prompt_tokens + completion_tokens
 
 
 def effective_provider_spend(
     month_row: dict | None,
     reconcile_row: dict | None,
 ) -> dict:
-    """Combine local computed + conservative unpriced spend with provider-reported spend."""
+    """Month-to-date spend for budgets, from local accounting and the provider's report.
+
+    Without a provider report, spend is llmproxy's own: computed cost plus the
+    conservative estimates for unpriced and usage-less calls. With one, the
+    report replaces every local figure up to the moment it was fetched (it is
+    the provider's actual bill, so an over-estimate made earlier is corrected),
+    and only what llmproxy recorded after that sync is added on top. Spend
+    computed from real usage is a floor, so a report that lags behind is never
+    allowed to lower the balance below what llmproxy has priced itself.
+    """
     mr = month_row or {}
     rr = reconcile_row or {}
     computed = float(mr.get("computed_cost") or 0.0)
@@ -111,16 +180,20 @@ def effective_provider_spend(
     local_usd = round(computed + conservative, 10)
     raw_rep = rr.get("reported_cost")
     reported_usd = round(float(raw_rep), 10) if raw_rep is not None else None
-    effective_usd = (
-        round(max(local_usd, reported_usd), 10)
-        if reported_usd is not None
-        else local_usd
-    )
+    since_sync = None
+    if reported_usd is None:
+        effective_usd = local_usd
+    else:
+        at_sync = rr.get("local_at_sync")
+        at_sync = local_usd if at_sync is None else float(at_sync)
+        since_sync = round(max(0.0, local_usd - at_sync), 10)
+        effective_usd = round(max(reported_usd + since_sync, computed), 10)
     return {
         "computed_usd": round(computed, 6),
         "conservative_unpriced_usd": round(conservative, 6),
         "local_usd": round(local_usd, 6),
         "reported_usd": round(reported_usd, 6) if reported_usd is not None else None,
+        "local_since_sync_usd": round(since_sync, 6) if since_sync is not None else None,
         "effective_usd": round(effective_usd, 6),
         "unpriced_requests": int(mr.get("unpriced_requests") or 0),
         "unpriced_tokens": int(mr.get("unpriced_tokens") or 0),
@@ -490,6 +563,13 @@ def reconcile_provider_billing(
         return None
 
     m = month or current_month_utc()
+    # Local spend as of this poll: the report replaces everything up to here.
+    local_at_sync = None
+    if state is not None:
+        with contextlib.suppress(Exception):
+            row = state.monthly_spend_rows(m).get(provider_name) or {}
+            local_at_sync = float(row.get("computed_cost") or 0.0) + float(
+                row.get("conservative_cost") or 0.0)
     source = (
         "openai:/v1/organization/costs"
         if kind == "openai"
@@ -512,6 +592,7 @@ def reconcile_provider_billing(
                 currency=res["currency"],
                 error=None,
                 source=res["source"],
+                local_at_sync=local_at_sync,
             )
         return res
     except Exception as exc:  # noqa: BLE001 - reconcile must never raise out of pollers
@@ -579,6 +660,7 @@ def build_billing_report(
             "conservative_unpriced_usd": combined["conservative_unpriced_usd"],
             "reported_usd": reported,
             "effective_usd": combined["effective_usd"],
+            "local_since_sync_usd": combined["local_since_sync_usd"],
             "delta_usd": delta,
             "unpriced_requests": combined["unpriced_requests"],
             "unpriced_tokens": combined["unpriced_tokens"],

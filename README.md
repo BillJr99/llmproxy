@@ -3542,10 +3542,13 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   directory (`LLMPROXY_STATE_DIR`, else beside `config.json`) for every worker
   count, one included, so it survives restarts and redeploys; it is never
   cleared by a restart or by `POST /v1/usage/reset`. If that file cannot be
-  opened or written, budgets fail closed: paid calls to every provider that has
-  a `monthly_budget_usd` get HTTP `503` (`budget_ledger_unavailable`) and
+  opened, budgets fail closed: paid calls to every provider that has a
+  `monthly_budget_usd` get HTTP `503` (`budget_ledger_unavailable`) and
   `GET /v1/budget` shows `status: "unavailable"` with the reason, while free,
-  local and unbudgeted providers keep working. When a provider reaches its limit, paid calls to it return HTTP `402`
+  local and unbudgeted providers keep working. A write that fails (for example
+  a busy database) is held in memory and retried on the next write and on
+  every budget check; budgeted calls are refused only while that retry still
+  fails, and reopen as soon as it succeeds. Nothing latches until a restart. When a provider reaches its limit, paid calls to it return HTTP `402`
   (`budget_exceeded`), virtual cycling and fusion (panel, judge and
   synthesizer) skip it and use candidates still within budget, and free or
   local routes keep working.
@@ -3556,8 +3559,9 @@ or the admin UI/API; omitted fields leave defaults unlimited):
 - **`admin_api_key`**: an organization admin key for the provider's billing API.
   Recommended form: a reference, `"${OPENAI_ADMIN_KEY}"` or
   `"${ANTHROPIC_ADMIN_KEY}"`, with that variable set in llmproxy's environment
-  (a literal key also works). It is redacted like `api_key` everywhere and never
-  returned by an endpoint. Reconciliation runs only for a provider whose
+  (a literal key also works). It is masked like `api_key` everywhere: the admin
+  API returns it only masked (first and last few characters), and no other
+  endpoint returns it at all. Reconciliation runs only for a provider whose
   `base_url` is on `https://api.openai.com` or `https://api.anthropic.com` (or
   that has no `base_url` and is named `openai` or `anthropic`). The key is sent
   only to those two pinned hosts, never to a provider's own `base_url`, and
@@ -3566,7 +3570,7 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   lease-guarded poller (every 15 minutes) reads OpenAI
   `GET /v1/organization/costs` and Anthropic `GET /v1/organizations/cost_report`
   (cents converted to USD). `GET /v1/billing` shows llmproxy's computed spend
-  next to the provider-reported figure, and budgets use whichever is higher.
+  next to the provider-reported figure; budgets use the report as described below.
 
 How spend is counted:
 
@@ -3581,15 +3585,25 @@ How spend is counted:
   Anthropic.
 - **Unpriced paid calls** (usage arrived but no rate is known) count at a
   conservative $15 / $75 per million input / output tokens.
-- **Paid calls with no usage at all** (a stream without a usage chunk, a client
-  that disconnected first, a `/v1/<subpath>` passthrough response) count as
-  unpriced too, charged an estimate from the request size plus its output cap
-  at the conservative rates or the model's own, whichever is higher. With no
-  output cap in the request the estimate assumes 4,096 output tokens: an
-  estimate, not an upper bound, so set `max_tokens` (or
-  `max_completion_tokens`) when that matters. The same applies to usage with
-  no input/output split (only a total, or all zeros), which is never priced
-  as $0.
+- **Paid calls with no usage at all** (a stream the client interrupted before
+  the final usage chunk, an upstream that ignores `stream_options`, a
+  token-billed `/v1/<subpath>` passthrough) count as unpriced too, charged an
+  estimate. Input is the request text at four characters a token, with each
+  inline image or base64 payload counted as 1,600 tokens. Output is what was
+  actually streamed (one token per delta, plus 25% and 256 tokens for unseen
+  tokens), capped by `max_tokens`; with nothing streamed it is `max_tokens`
+  bounded at 4,096. A priced model is charged its own list rates times 1.25,
+  so the estimate is at most 1.25x the list price of a call of that size; only
+  a model with no known price uses the conservative $15 / $75 per million.
+  Usage with no input/output split (only a total, or all zeros) is never priced
+  as $0. Passthrough endpoints that are free or not billed per token
+  (moderations, files, uploads, batches, vector stores, images, audio) are
+  counted as requests and charged only if their response reports usage.
+- **Provider reports replace estimates.** When reconciliation is on, the
+  provider's month-to-date figure replaces llmproxy's own (estimates included)
+  up to the moment it was fetched; only spend recorded after that sync is added
+  on top, and spend llmproxy priced from real usage is a floor. So an
+  over-estimate made for an interrupted stream is corrected at the next poll.
 - **Every completed paid response counts**, including ones routing throws
   away: an empty fusion panel answer, an unusable judge or synthesizer reply,
   a cycling candidate that ignored a forced capability, and a budget-starved

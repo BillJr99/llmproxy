@@ -32,6 +32,7 @@ fact is visible from outside.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import threading
 import time
@@ -175,6 +176,7 @@ class SharedState(Protocol):
         self, month: str, provider: str, reported_cost: float | None, *,
         currency: str = "usd", synced_at: float | None = None,
         error: str | None = None, source: str = "",
+        local_at_sync: float | None = None,
     ) -> None: ...
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]: ...
 
@@ -279,6 +281,11 @@ class InMemoryState:
         # whatever the worker count, so budgets survive a restart. None keeps
         # the rows in this process only (tests, or an unwritable state dir).
         self._billing_ledger: BillingLedger | None = None
+        # Spend the ledger could not take yet (a busy or failing write). It is
+        # added to every read, retried on every write and on every budget
+        # check, and cleared as soon as one flush succeeds.
+        self._pending_spend: dict[tuple[str, str], dict] = {}
+        self._ledger_write_error: str | None = None
 
         # key -> monotonic expiry
         self._saturation: dict[str, float] = {}
@@ -450,11 +457,16 @@ class InMemoryState:
         unpriced_tokens: int = 0,
     ) -> None:
         if self._billing_ledger is not None:
-            self._billing_ledger.record_monthly_spend(
-                month, provider, computed_cost=computed_cost,
-                conservative_cost=conservative_cost,
-                unpriced_requests=unpriced_requests, unpriced_tokens=unpriced_tokens,
-            )
+            with self._billing_lock:
+                p = self._pending_spend.setdefault((month, provider), {
+                    "computed_cost": 0.0, "conservative_cost": 0.0,
+                    "unpriced_requests": 0, "unpriced_tokens": 0,
+                })
+                p["computed_cost"] += max(0.0, float(computed_cost))
+                p["conservative_cost"] += max(0.0, float(conservative_cost))
+                p["unpriced_requests"] += max(0, int(unpriced_requests))
+                p["unpriced_tokens"] += max(0, int(unpriced_tokens))
+            self.flush_pending_spend()
             return
         now = time.time()
         with self._billing_lock:
@@ -471,9 +483,46 @@ class InMemoryState:
             row["unpriced_tokens"] += max(0, int(unpriced_tokens))
             row["updated_at"] = now
 
+    def flush_pending_spend(self) -> str | None:
+        """Write held spend to the ledger; return the error if it still fails.
+
+        Never raises. Each (month, provider) amount leaves the pending map only
+        once its own write committed, so nothing is lost or counted twice.
+        """
+        ledger = self._billing_ledger
+        if ledger is None:
+            return None
+        with self._billing_lock:
+            for key in list(self._pending_spend):
+                amt = self._pending_spend[key]
+                try:
+                    ledger.record_monthly_spend(key[0], key[1], **amt)
+                except Exception as exc:  # noqa: BLE001 -- held and retried, never lost
+                    self._ledger_write_error = f"{type(exc).__name__}: {exc}"
+                    return self._ledger_write_error
+                del self._pending_spend[key]
+            self._ledger_write_error = None
+        return None
+
+    @property
+    def ledger_write_error(self) -> str | None:
+        return self._ledger_write_error
+
     def monthly_spend_rows(self, month: str) -> dict[str, dict]:
         if self._billing_ledger is not None:
-            return self._billing_ledger.monthly_spend_rows(month)
+            rows = self._billing_ledger.monthly_spend_rows(month)
+            with self._billing_lock:
+                for (m, prov), amt in self._pending_spend.items():
+                    if m != month:
+                        continue
+                    row = rows.setdefault(prov, {
+                        "computed_cost": 0.0, "conservative_cost": 0.0,
+                        "unpriced_requests": 0, "unpriced_tokens": 0,
+                        "updated_at": time.time(),
+                    })
+                    for k, v in amt.items():
+                        row[k] = (row.get(k) or 0) + v
+            return rows
         with self._billing_lock:
             return {
                 prov: dict(row)
@@ -491,11 +540,13 @@ class InMemoryState:
         synced_at: float | None = None,
         error: str | None = None,
         source: str = "",
+        local_at_sync: float | None = None,
     ) -> None:
         if self._billing_ledger is not None:
             self._billing_ledger.upsert_billing_reconcile(
                 month, provider, reported_cost, currency=currency,
                 synced_at=synced_at, error=error, source=source,
+                local_at_sync=local_at_sync,
             )
             return
         now = time.time() if synced_at is None else float(synced_at)
@@ -512,6 +563,10 @@ class InMemoryState:
                 "last_synced_at": now,
                 "last_error": error,
                 "source": source or existing.get("source", ""),
+                "local_at_sync": (
+                    float(local_at_sync) if reported_cost is not None and local_at_sync is not None
+                    else existing.get("local_at_sync")
+                ),
             }
 
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
@@ -845,7 +900,12 @@ def get_backend() -> SharedState:
                        else InMemoryState())
             if _BILLING_DB_PATH:
                 try:
-                    backend.attach_billing_ledger(BillingLedger(_BILLING_DB_PATH))
+                    try:
+                        ledger = BillingLedger(_BILLING_DB_PATH)
+                    except Exception:  # noqa: BLE001 -- one retry for a transient lock
+                        time.sleep(0.2)
+                        ledger = BillingLedger(_BILLING_DB_PATH)
+                    backend.attach_billing_ledger(ledger)
                 except Exception as exc:  # noqa: BLE001 -- fail closed, never reset spend
                     import logging
                     mark_billing_unavailable(f"{type(exc).__name__}: {exc}")
@@ -1036,6 +1096,7 @@ CREATE TABLE IF NOT EXISTS billing_reconcile (
   last_synced_at REAL,
   last_error     TEXT,
   source         TEXT NOT NULL DEFAULT '',
+  local_at_sync  REAL,
   PRIMARY KEY (month, provider)
 ) WITHOUT ROWID;
 """
@@ -1791,17 +1852,28 @@ class SqliteState(InMemoryState):
             self._own_ledger = own
         return own
 
+    # With the durable ledger attached (the normal case) the inherited methods
+    # apply, including the pending-write retry; these tables are the fallback.
+
     def record_monthly_spend(self, month: str, provider: str, **kw) -> None:
+        if self._billing_ledger is not None:
+            return super().record_monthly_spend(month, provider, **kw)
         self._ledger().record_monthly_spend(month, provider, **kw)
 
     def monthly_spend_rows(self, month: str) -> dict[str, dict]:
+        if self._billing_ledger is not None:
+            return super().monthly_spend_rows(month)
         return self._ledger().monthly_spend_rows(month)
 
     def upsert_billing_reconcile(self, month: str, provider: str,
                                  reported_cost: float | None, **kw) -> None:
+        if self._billing_ledger is not None:
+            return super().upsert_billing_reconcile(month, provider, reported_cost, **kw)
         self._ledger().upsert_billing_reconcile(month, provider, reported_cost, **kw)
 
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
+        if self._billing_ledger is not None:
+            return super().billing_reconcile_rows(month)
         return self._ledger().billing_reconcile_rows(month)
 
     # — diagnostics ———————————————————————————————————————————————————————
@@ -1921,6 +1993,7 @@ _BILLING_DDL = [
   last_synced_at REAL,
   last_error     TEXT,
   source         TEXT NOT NULL DEFAULT '',
+  local_at_sync  REAL,
   PRIMARY KEY (month, provider)
 ) WITHOUT ROWID""",
 ]
@@ -1942,15 +2015,10 @@ class BillingLedger:
 
         self.path = pathlib.Path(path)
         self._local = threading.local()
-        conn = self._conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            for stmt in _BILLING_DDL:
-                conn.execute(stmt)
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+        # Autocommit DDL: CREATE TABLE IF NOT EXISTS needs no explicit
+        # transaction, and taking the write lock here made every worker that
+        # starts during traffic queue behind live spend writes.
+        _ensure_billing_schema(self._conn())
 
     def _conn(self):
         import sqlite3
@@ -1959,14 +2027,15 @@ class BillingLedger:
         if conn is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(
-                str(self.path), timeout=5.0, isolation_level=None,
+                str(self.path), timeout=BILLING_BUSY_TIMEOUT_S, isolation_level=None,
                 check_same_thread=False,
             )
             conn.execute("PRAGMA journal_mode=WAL")
-            # FULL, not NORMAL: unlike routing telemetry, spend is not
-            # regenerable, and the write rate (one row per paid response) is low.
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            # NORMAL with WAL is durable across a process crash (only host power
+            # loss can drop the last commits) and keeps each write short, so
+            # concurrent writers do not queue into the busy timeout.
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(f"PRAGMA busy_timeout={int(BILLING_BUSY_TIMEOUT_S * 1000)}")
             conn.row_factory = sqlite3.Row
             self._local.conn = conn
         return conn
@@ -2047,26 +2116,32 @@ class BillingLedger:
         synced_at: float | None = None,
         error: str | None = None,
         source: str = "",
+        local_at_sync: float | None = None,
     ) -> None:
         now = time.time() if synced_at is None else float(synced_at)
         rep = round(float(reported_cost), 10) if reported_cost is not None else None
+        at_sync = (round(float(local_at_sync), 10)
+                   if rep is not None and local_at_sync is not None else None)
         self._write(
             "INSERT INTO billing_reconcile("
-            "  month, provider, reported_cost, currency, last_synced_at, last_error, source"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "  month, provider, reported_cost, currency, last_synced_at, last_error, source,"
+            "  local_at_sync"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(month, provider) DO UPDATE SET "
             "  reported_cost = COALESCE(excluded.reported_cost, billing_reconcile.reported_cost), "
             "  currency = excluded.currency, "
             "  last_synced_at = excluded.last_synced_at, "
             "  last_error = excluded.last_error, "
-            "  source = CASE WHEN excluded.source != '' THEN excluded.source ELSE billing_reconcile.source END",
-            (month, provider, rep, currency, now, error, source),
+            "  source = CASE WHEN excluded.source != '' THEN excluded.source ELSE billing_reconcile.source END, "
+            "  local_at_sync = CASE WHEN excluded.reported_cost IS NOT NULL "
+            "    THEN excluded.local_at_sync ELSE billing_reconcile.local_at_sync END",
+            (month, provider, rep, currency, now, error, source, at_sync),
         )
 
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
         rows = self._conn().execute(
-            "SELECT provider, reported_cost, currency, last_synced_at, last_error, source "
-            "FROM billing_reconcile WHERE month = ?",
+            "SELECT provider, reported_cost, currency, last_synced_at, last_error, source, "
+            "local_at_sync FROM billing_reconcile WHERE month = ?",
             (month,),
         ).fetchall()
         return {
@@ -2076,6 +2151,7 @@ class BillingLedger:
                 "last_synced_at": r["last_synced_at"],
                 "last_error": r["last_error"],
                 "source": r["source"],
+                "local_at_sync": r["local_at_sync"],
             }
             for r in rows
         }
@@ -2086,12 +2162,27 @@ class _BoundBillingLedger(BillingLedger):
 
     def __init__(self, store: SqliteState) -> None:  # noqa: D107
         self._store = store
+        _ensure_billing_schema(store._conn())
 
     def _conn(self):
         return self._store._conn()
 
     def close(self) -> None:  # the store owns the connection
         return None
+
+
+BILLING_BUSY_TIMEOUT_S = 30.0
+
+
+def _ensure_billing_schema(conn) -> None:
+    """Create the ledger tables, and add columns newer than an existing file."""
+    for stmt in _BILLING_DDL:
+        conn.execute(stmt)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(billing_reconcile)").fetchall()}
+    if "local_at_sync" not in cols:
+        import sqlite3
+        with contextlib.suppress(sqlite3.OperationalError):  # a racing worker added it
+            conn.execute("ALTER TABLE billing_reconcile ADD COLUMN local_at_sync REAL")
 
 
 _BILLING_DB_PATH: str | None = None

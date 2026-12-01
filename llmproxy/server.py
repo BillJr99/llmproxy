@@ -973,6 +973,15 @@ def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dic
     from . import state as _state
     reason = _state.billing_unavailable_reason()
     if reason is None:
+        backend = get_backend()
+        # Spend a busy ledger could not take yet is retried here. While that
+        # write still fails the balance is not durable, so the budget refuses;
+        # the first flush that succeeds reopens it (nothing latches).
+        flush = getattr(backend, "flush_pending_spend", None)
+        pending_error = flush() if callable(flush) else None
+        if pending_error is not None:
+            reason = f"spend not yet saved: {pending_error}"
+    if reason is None:
         try:
             return _billing.evaluate_provider_budget(provider_name, provider_cfg, get_backend())
         except Exception as exc:  # noqa: BLE001 -- an unreadable balance must refuse, not pass
@@ -1035,6 +1044,7 @@ def _record_usage(
     account_id: str | None = None,
     final: bool = True,
     request_payload: dict | None = None,
+    streamed_output_tokens: int | None = None,
 ) -> None:
     """Record a served request and/or its token + cost usage.
 
@@ -1108,6 +1118,7 @@ def _record_usage(
             conservative, unpriced_tokens = _billing.estimate_unmetered_cost(
                 _unmetered_payload(request_payload),
                 _pricing_entry_for(provider_name, upstream_model),
+                streamed_output_tokens=streamed_output_tokens,
             )
         elif is_unpriced_paid:
             conservative = _billing.estimate_conservative_cost(usage)
@@ -1123,12 +1134,12 @@ def _record_usage(
                 unpriced_requests=1 if is_unpriced_paid else 0,
                 unpriced_tokens=unpriced_tokens if is_unpriced_paid else 0,
             )
-        except Exception as exc:  # noqa: BLE001 -- lost spend must close budgets, not crash
-            from . import state as _state
-            _state.mark_billing_unavailable(f"{type(exc).__name__}: {exc}")
+        except Exception as exc:  # noqa: BLE001 -- a recording failure must not fail the reply
+            # The ledger-backed store holds a failed write and retries it (see
+            # InMemoryState.flush_pending_spend), so reaching here means a
+            # backend without that retry; log it rather than fail the reply.
             logger.error(
-                "[budget] could not record $%.6f of spend for '%s' (%s: %s); budgeted "
-                "paid calls are refused until llmproxy restarts with a working ledger",
+                "[budget] could not record $%.6f of spend for '%s' (%s: %s)",
                 computed + conservative, provider_name, type(exc).__name__, exc,
             )
         b_status = _check_provider_budget(
@@ -1218,6 +1229,8 @@ def _record_stream_usage(
     config: dict | None,
     account_id: str | None = None,
     request_payload: dict | None = None,
+    streamed_output_tokens: int | None = None,
+    final: bool = True,
 ) -> None:
     """Parse the tail of a streamed response and record its tokens/cost (no request count).
 
@@ -1228,6 +1241,7 @@ def _record_stream_usage(
     _record_usage(
         provider_name, upstream_model, usage=usage or None, config=config,
         count_request=False, account_id=account_id, request_payload=request_payload,
+        streamed_output_tokens=streamed_output_tokens, final=final,
     )
 
 
@@ -5673,6 +5687,7 @@ def _translated_stream_response(
     account_id: str | None = None,
     request_payload: dict | None = None,
     usage_model: str | None = None,
+    charge_missing_usage: bool = True,
 ) -> Response:
     """Pipe a *non-identity* upstream SSE stream through the dialect adapters.
 
@@ -5688,6 +5703,7 @@ def _translated_stream_response(
     @stream_with_context
     def generate(r=upstream_resp):
         captured: dict = {}
+        deltas = [0]  # output chunks relayed, sizing a usage-less stream's estimate
         try:
             with r:
                 def raw():
@@ -5711,6 +5727,8 @@ def _translated_stream_response(
                             norm.normalize(c)
                         if isinstance(c, dict) and c.get("usage"):
                             captured.update(c["usage"])
+                        if isinstance(c, dict) and c.get("choices"):
+                            deltas[0] += 1
                         yield c
 
                 yield from inbound.render_stream(teed(outbound.parse_stream(raw())))
@@ -5740,7 +5758,9 @@ def _translated_stream_response(
                 _record_usage(provider_name, record_model, usage=captured or None,
                               config=config, account_id=account_id,
                               count_request=bool(captured),
-                              request_payload=request_payload)
+                              request_payload=request_payload,
+                              streamed_output_tokens=deltas[0],
+                              final=charge_missing_usage)
 
     return Response(generate(), content_type="text/event-stream")
 
@@ -5904,6 +5924,7 @@ def _proxy_streaming(
     outbound=None,
     inbound=None,
     usage_model: str | None = None,
+    charge_missing_usage: bool = True,
 ) -> Response:
     """
     Forward a streaming request to the upstream and relay the SSE stream back to
@@ -5952,6 +5973,7 @@ def _proxy_streaming(
         return _translated_stream_response(
             upstream_resp, outbound, inbound, provider_name, upstream_model, config,
             request_payload=payload, usage_model=record_model,
+            charge_missing_usage=charge_missing_usage,
         )
 
     # Identity fast path: raw passthrough. The upstream is opened *eagerly*, as
@@ -5981,6 +6003,7 @@ def _proxy_streaming(
     @stream_with_context
     def generate(r=upstream_resp):
         tail = bytearray()
+        events = 0  # SSE data events relayed: about one output token each
         try:
             with r:
                 first = True
@@ -5988,6 +6011,7 @@ def _proxy_streaming(
                     r.iter_content(chunk_size=None), endpoint, upstream_model, config,
                 ):
                     if chunk:
+                        events += chunk.count(b"data:")
                         if first:
                             logger.info(
                                 "  upstream %d  first chunk: %s",
@@ -6018,7 +6042,8 @@ def _proxy_streaming(
         finally:
             if config is not None and record_model:
                 _record_stream_usage(provider_name, record_model, bytes(tail), config,
-                                     request_payload=payload)
+                                     request_payload=payload, streamed_output_tokens=events,
+                                     final=charge_missing_usage)
 
     return Response(generate(), content_type="text/event-stream")
 
@@ -8418,6 +8443,7 @@ def _proxy_cycling_streaming(
                      pfx=captured_prefix, rst=captured_rest, acct=account_id,
                      lead=captured_lead):
             tail = bytearray()
+            events = 0  # SSE data events relayed: about one output token each
             try:
                 if lead:
                     yield lead
@@ -8427,6 +8453,7 @@ def _proxy_cycling_streaming(
                         itertools.chain(pfx, rst), endpoint, um, config,
                     ):
                         if chunk:
+                            events += chunk.count(b"data:")
                             if first:
                                 logger.info("  upstream %d  first chunk: %s", r.status_code, chunk[:200])
                                 first = False
@@ -8447,7 +8474,8 @@ def _proxy_cycling_streaming(
                 for frame in _stream_error_frames(f"Upstream error: {msg}", um):
                     yield frame
             finally:
-                _record_stream_usage(pn, um, bytes(tail), config, account_id=acct)
+                _record_stream_usage(pn, um, bytes(tail), config, account_id=acct,
+                                     streamed_output_tokens=events)
 
         return _stamp_route_headers(
             Response(generate(), content_type="text/event-stream"),
@@ -10883,6 +10911,36 @@ def _strip_tool_keys(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if k not in ("tools", "tool_choice", "response_format")}
 
 
+def _completion_as_sse(body, inbound_adapter) -> Iterator[bytes]:
+    """Render a finished chat.completion body as a short SSE stream.
+
+    One content chunk, one finish chunk, then the terminator, through the
+    client's inbound adapter, for a streaming client that is answered from an
+    already-complete response.
+    """
+    try:
+        obj = json.loads(body) if isinstance(body, (bytes, bytearray, str)) else dict(body)
+    except (TypeError, ValueError):
+        obj = {}
+    choice = (obj.get("choices") or [{}])[0] if isinstance(obj, dict) else {}
+    msg = choice.get("message") or {}
+    base = {
+        "id": obj.get("id") or "chatcmpl-fusion",
+        "object": "chat.completion.chunk",
+        "created": obj.get("created") or int(time.time()),
+        "model": obj.get("model") or "",
+    }
+    chunks: list[dict | None] = [
+        {**base, "choices": [{"index": 0, "delta": {"role": "assistant",
+                                                    "content": msg.get("content") or ""},
+                              "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {},
+                              "finish_reason": choice.get("finish_reason") or "stop"}]},
+        None,
+    ]
+    return inbound_adapter.render_stream(iter(chunks))
+
+
 def _fusion_pool(model_full: str, config: dict, fcfg: dict, payload: dict, free: bool) -> list[tuple[str, dict, str]]:
     """Build the ordered candidate pool a fusion panel is selected from.
 
@@ -11209,10 +11267,30 @@ def _proxy_fusion(
             fell_back=fell_back, free=free,
         )
 
+    if synth_blocked:
+        # Every synthesizer is over its monthly budget: answer with the first
+        # panel response (already paid for) instead of making another paid
+        # call, as JSON or, for a streaming client, as SSE.
+        logger.warning("  [fusion] every synthesizer is over budget; returning the panel answer")
+        synth_id = None
+        fallback_pn, _fallback_cfg, fallback_um = panel_success[0][0]
+        _note_selected_model(fallback_pn, fallback_um)
+        body = _fusion.inject_report(panel_success[0][1], _report(True, with_analysis=True))
+        header_report = json.dumps(_report(True, with_analysis=False), ensure_ascii=True)
+        if is_streaming:
+            resp = Response(_completion_as_sse(body, inbound_adapter),
+                            status=200, content_type="text/event-stream")
+        else:
+            out = body if inbound_adapter.is_identity else inbound_adapter.render_response(body)
+            resp = Response(out, status=200, content_type="application/json")
+        with contextlib.suppress(Exception):
+            resp.headers["X-LLMProxy-Fusion"] = header_report
+        return resp
+
     # Streaming: stream only the synthesis stage; provenance rides the header.
     # Can't rotate mid-stream, so bind the freshest account of the first synth
     # model and degrade to a panel answer if it fails to start.
-    if is_streaming and not synth_blocked:
+    if is_streaming:
         stream_cfg, _sacct = _bind_freshest_account(spn, spc, suid)
         header_report = json.dumps(_report(False, with_analysis=False), ensure_ascii=True)
         stream_timeout = server_cfg.get("stream_timeout", 300)
@@ -12086,6 +12164,10 @@ def budget_status() -> Response:
     """Report per-provider monthly budget status, spend, and warn/exceeded state."""
     from . import state as _state
     reason = _state.billing_unavailable_reason()
+    flush = getattr(get_backend(), "flush_pending_spend", None)
+    pending_error = flush() if callable(flush) else None
+    if reason is None and pending_error is not None:
+        reason = f"spend not yet saved: {pending_error}"
     config = load_config()
     report = _billing.build_budget_report(config, get_backend())
     if reason is not None:
@@ -12403,6 +12485,25 @@ def usage_reset() -> Response:
 # Catch-all pass-through for other /v1/* endpoints
 # ---------------------------------------------------------------------------
 
+_PASSTHROUGH_TOKEN_ENDPOINTS = frozenset({
+    "chat/completions", "completions", "responses", "messages",
+})
+
+
+def _passthrough_bills_tokens(subpath: str) -> bool:
+    """True for passthrough endpoints billed per generated token.
+
+    Only these get the usage-less estimate. Everything else (moderations, which
+    are free; files, uploads, batches, which are billed later through the batch
+    itself; vector stores, assistants, threads; and per-item endpoints such as
+    images and audio, whose price is not per token) is counted as a request
+    and charged only if its response reports usage.
+    """
+    path = (subpath or "").strip("/").lower()
+    path = path.removeprefix("v1/")
+    return path in _PASSTHROUGH_TOKEN_ENDPOINTS
+
+
 @app.route("/v1/<path:subpath>", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 def passthrough(subpath: str) -> Response:
     """
@@ -12451,13 +12552,18 @@ def passthrough(subpath: str) -> Response:
 
         # Usage and spend are recorded like any other route, so a budget cannot
         # be bypassed through a passthrough endpoint. With no model in the body
-        # the spend is keyed by the endpoint instead.
+        # the spend is keyed by the endpoint instead. A response that reports
+        # usage is priced whatever the endpoint; a usage-less one is charged
+        # the estimate only on token-billed generation endpoints, never on
+        # free or setup calls (moderations, files, batches, vector stores...).
         usage_model = upstream_model if model_full else f"passthrough:{subpath}"
+        bills_tokens = _passthrough_bills_tokens(subpath)
         is_streaming = payload.get("stream", False)
         if is_streaming:
             return _proxy_streaming(subpath, provider_name, provider_cfg, upstream_payload,
                                     server_cfg.get("stream_timeout", 300), config=config,
-                                    usage_model=usage_model)
+                                    usage_model=usage_model,
+                                    charge_missing_usage=bills_tokens)
         resp = _proxy_request(subpath, provider_name, provider_cfg, upstream_payload, timeout)
         if getattr(resp, "status_code", 500) < 400:
             try:
@@ -12465,7 +12571,7 @@ def passthrough(subpath: str) -> Response:
             except Exception:  # noqa: BLE001 -- a binary body simply has no usage
                 body_usage = None
             _record_usage(provider_name, usage_model, usage=body_usage, config=config,
-                          request_payload=upstream_payload)
+                          request_payload=upstream_payload, final=bills_tokens)
         return resp
 
     else:  # GET / DELETE
