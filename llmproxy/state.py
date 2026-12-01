@@ -846,11 +846,12 @@ def get_backend() -> SharedState:
             if _BILLING_DB_PATH:
                 try:
                     backend.attach_billing_ledger(BillingLedger(_BILLING_DB_PATH))
-                except Exception as exc:  # noqa: BLE001 -- spend still counts in memory
+                except Exception as exc:  # noqa: BLE001 -- fail closed, never reset spend
                     import logging
+                    mark_billing_unavailable(f"{type(exc).__name__}: {exc}")
                     logging.getLogger("llmproxy").error(
-                        "billing ledger %s could not be opened (%s: %s); monthly "
-                        "spend is kept in memory and will NOT survive a restart",
+                        "billing ledger %s could not be opened (%s: %s); paid calls "
+                        "to providers with a monthly budget are refused until it can be",
                         _BILLING_DB_PATH, type(exc).__name__, exc,
                     )
             _BACKEND = backend
@@ -2094,17 +2095,36 @@ class _BoundBillingLedger(BillingLedger):
 
 
 _BILLING_DB_PATH: str | None = None
+# Why the durable ledger cannot be used, or None. While set, budgeted paid
+# providers are refused (fail closed) instead of starting again from $0.
+_BILLING_UNAVAILABLE: str | None = None
 
 
 def configure_billing(db_path) -> None:
     """Choose where month-to-date spend persists. Called before forking.
 
     Set for every worker count, one included. None keeps spend in process
-    memory, which only tests (and a deployment whose state directory cannot be
-    written, logged loudly by the caller) should ever do.
+    memory, which only tests should ever do; a deployment whose ledger cannot
+    be opened calls ``mark_billing_unavailable`` instead. Clears any earlier
+    unavailable mark.
     """
-    global _BILLING_DB_PATH
+    global _BILLING_DB_PATH, _BILLING_UNAVAILABLE
     _BILLING_DB_PATH = str(db_path) if db_path else None
+    _BILLING_UNAVAILABLE = None
+
+
+def mark_billing_unavailable(reason: str) -> None:
+    """Record that month-to-date spend cannot be read or written durably.
+
+    Budgeted paid routing then fails closed: a budget whose balance cannot be
+    read must not reopen at $0 (see ``server._check_provider_budget``).
+    """
+    global _BILLING_UNAVAILABLE
+    _BILLING_UNAVAILABLE = str(reason) or "billing ledger unavailable"
+
+
+def billing_unavailable_reason() -> str | None:
+    return _BILLING_UNAVAILABLE
 
 
 def billing_db_path() -> str | None:

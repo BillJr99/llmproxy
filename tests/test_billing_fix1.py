@@ -128,7 +128,7 @@ def test_switching_worker_count_keeps_spend(tmp_path, monkeypatch):
         pytest.approx(3.0)
 
 
-def test_unopenable_billing_ledger_falls_back_loudly(monkeypatch, caplog):
+def test_unopenable_billing_ledger_fails_closed_loudly(monkeypatch, caplog):
     import logging
 
     from llmproxy import __main__ as m
@@ -137,7 +137,8 @@ def test_unopenable_billing_ledger_falls_back_loudly(monkeypatch, caplog):
     with caplog.at_level(logging.ERROR, logger="llmproxy"):
         assert m._prepare_billing_ledger() is None
     assert state.billing_db_path() is None
-    assert "billing.db" in caplog.text and "resets on restart" in caplog.text
+    assert state.billing_unavailable_reason()
+    assert "billing.db" in caplog.text and "REFUSED" in caplog.text
 
 
 # ── finding: the admin key goes only to the pinned first-party hosts ──────────
@@ -588,3 +589,289 @@ def test_readme_documents_the_limits():
     assert "Provider-reported cost is organization-wide." in text
     assert "have the same access as `GET /v1/usage`" in text
     assert "billing.db" in text
+
+
+# ═══ fix round 2 (codex re-review of a6b0a303) ═══════════════════════════════
+
+# ── finding 1: every completed paid 2xx is charged, even when discarded ──────
+
+def _chat_body(content: str, usage: dict | None = None) -> bytes:
+    body = {"id": "x", "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                         "finish_reason": "stop"}]}
+    if usage is not None:
+        body["usage"] = usage
+    return json.dumps(body).encode()
+
+
+def _fusion_server(monkeypatch, tmp_path, n=5):
+    cfg = {
+        "providers": {f"p{i}": {"base_url": f"http://p{i}.invalid/v1", "api_key": "k",
+                                "monthly_budget_usd": 100} for i in range(n)},
+        "fusion": {"enabled": True, "panel_size": 4, "diversity": "provider"},
+        "sync_believed_free_on_startup": False,
+        "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR",
+                   "request_timeout": 5, "stream_timeout": 5},
+    }
+    srv = _setup_app(monkeypatch, tmp_path, cfg)
+    conf = srv.load_config()
+    pool = [(f"p{i}", conf["providers"][f"p{i}"], f"m{i}") for i in range(n)]
+    monkeypatch.setattr(srv, "_fusion_pool", lambda *a, **k: list(pool))
+    return srv
+
+
+def _run_fusion(srv):
+    payload = {"model": "llmproxy__fusion", "messages": [{"role": "user", "content": "Q?"}]}
+    with srv.app.test_request_context():
+        return srv._proxy_fusion("chat/completions", "llmproxy__fusion", payload,
+                                 srv.load_config(), srv.get_inbound("openai"), False)
+
+
+def _requests_by_provider() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for key, snap in state.get_backend().usage_rows():
+        out[key.split("/", 1)[0]] = out.get(key.split("/", 1)[0], 0) + snap["requests"]
+    return out
+
+
+def test_fusion_charges_empty_panel_answers(monkeypatch, tmp_path):
+    from flask import Response
+
+    srv = _fusion_server(monkeypatch, tmp_path)
+    usage_blk = {"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000}
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        sys_msg = (payload.get("messages") or [{}])[0].get("content", "")
+        if pn == "p0" and "judge" not in sys_msg and "synthesizer" not in sys_msg:
+            return Response(_chat_body("", usage_blk), 200, content_type="application/json")
+        return Response(_chat_body(f"answer {pn}", usage_blk), 200,
+                        content_type="application/json")
+
+    monkeypatch.setattr(srv, "_proxy_request", fake)
+    resp = _run_fusion(srv)
+    assert resp.status_code == 200
+    rep = json.loads(resp.get_data())["llmproxy_fusion"]
+    assert {"model": "p0/m0", "reason": "empty response"} in rep["failed_models"]
+    rows = state.get_backend().monthly_spend_rows(billing.current_month_utc())
+    assert rows["p0"]["unpriced_requests"] >= 1          # the discarded answer was charged
+    assert rows["p0"]["conservative_cost"] > 0
+
+
+def test_fusion_charges_unusable_judge_and_synth_replies(monkeypatch, tmp_path):
+    from flask import Response
+
+    srv = _fusion_server(monkeypatch, tmp_path)
+    calls: list[str] = []
+    usage_blk = {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(pn)
+        sys_msg = (payload.get("messages") or [{}])[0].get("content", "")
+        if "impartial judge" in sys_msg or "synthesizer" in sys_msg:
+            return Response(_chat_body("", usage_blk), 200, content_type="application/json")
+        return Response(_chat_body(f"answer {pn}", usage_blk), 200,
+                        content_type="application/json")
+
+    monkeypatch.setattr(srv, "_proxy_request", fake)
+    resp = _run_fusion(srv)
+    assert resp.status_code == 200
+    assert json.loads(resp.get_data())["llmproxy_fusion"]["fell_back"] is True
+    # every upstream call that returned 2xx (panel, every judge, every synth) is counted
+    assert sum(_requests_by_provider().values()) == len(calls)
+    assert len(calls) > 4
+
+
+def test_charge_discarded_skips_error_only_bodies_and_charges_the_rest(monkeypatch, tmp_path):
+    from llmproxy import server
+
+    st = state.InMemoryState()
+    state.set_backend(st)
+    cfg = _budgeted_cfg()
+    server._charge_discarded_response("openai", "gpt-6.2-sol",
+                                      b'{"error": {"message": "quota"}}', cfg)
+    assert st.monthly_spend_rows(billing.current_month_utc()) == {}
+    server._charge_discarded_response("openai", "gpt-6.2-sol", _chat_body(""), cfg,
+                                      request_payload={"messages": []})
+    row = st.monthly_spend_rows(billing.current_month_utc())["openai"]
+    assert row["unpriced_requests"] == 1 and row["conservative_cost"] > 0
+
+
+def test_budget_starved_reply_is_charged_before_the_retry(monkeypatch, tmp_path):
+    from flask import Response
+
+    cfg = {"providers": {"paidco": {"base_url": "http://paid.invalid/v1", "api_key": "k",
+                                    "monthly_budget_usd": 100}},
+           "sync_believed_free_on_startup": False,
+           "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"}}
+    srv = _setup_app(monkeypatch, tmp_path, cfg)
+    starved = Response(_chat_body("", {"prompt_tokens": 50, "completion_tokens": 500,
+                                       "total_tokens": 550}), 200,
+                       content_type="application/json")
+    good = Response(_chat_body("ok", {"prompt_tokens": 50, "completion_tokens": 5,
+                                      "total_tokens": 55}), 200,
+                    content_type="application/json")
+    monkeypatch.setattr(srv, "_budget_escalation_enabled", lambda: True)
+    monkeypatch.setattr(srv, "_budget_bump_max_retries", lambda: 1)
+    monkeypatch.setattr(srv, "_is_budget_truncated_empty", lambda body: b'"ok"' not in body)
+    monkeypatch.setattr(srv, "_bumped_budget", lambda payload, pn: {**payload, "max_tokens": 9})
+    monkeypatch.setattr(srv, "_proxy_request", lambda *a, **k: good)
+    with srv.app.test_request_context():
+        out = srv._escalate_budget_if_starved(
+            "chat/completions", "paidco", cfg["providers"]["paidco"],
+            {"model": "big", "messages": [], "max_tokens": 3}, starved, 10, "t")
+    assert out is good
+    row = state.get_backend().monthly_spend_rows(billing.current_month_utc())["paidco"]
+    assert row["unpriced_requests"] == 1        # the starved 550-token reply
+
+
+# ── finding 2: translated streams keyed by the passthrough label are charged ──
+
+def test_translated_stream_records_spend_under_the_accounting_label(monkeypatch, tmp_path):
+    cfg = {"providers": {"antco": {"base_url": "http://ant.invalid/v1", "api_key": "k",
+                                   "protocol": "anthropic", "monthly_budget_usd": 100}},
+           "sync_believed_free_on_startup": False,
+           "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"}}
+    srv = _setup_app(monkeypatch, tmp_path, cfg)
+    upstream = _FakeStream([
+        b'event: message_start\ndata: {"type":"message_start","message":{"id":"m","model":"x",'
+        b'"role":"assistant","content":[]}}\n\n',
+        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ])
+    with srv.app.test_request_context(json={"messages": [{"role": "user", "content": "hi"}]}):
+        resp = srv._translated_stream_response(
+            upstream, srv.get_outbound("anthropic"), srv.get_inbound("openai"),
+            "antco", "", srv.load_config(), usage_model="passthrough:messages",
+        )
+        b"".join(resp.response)
+    rows = dict(state.get_backend().usage_rows())
+    assert rows["antco/passthrough:messages"]["unpriced_requests"] == 1
+    spend = state.get_backend().monthly_spend_rows(billing.current_month_utc())["antco"]
+    assert spend["conservative_cost"] > 0
+
+
+def test_proxy_streaming_passes_the_label_to_the_translated_branch():
+    src = (ROOT / "llmproxy" / "server.py").read_text()
+    assert "request_payload=payload, usage_model=record_model," in src
+
+
+# ── finding 3: incomplete usage is never priced at $0 ─────────────────────────
+
+def test_total_only_usage_is_unpriced_not_zero():
+    u = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 10_000}
+    assert usage.compute_cost("openai", "gpt-6.2-sol", u, _pricing()) == (0.0, "unknown")
+    assert usage.extract_usage({"usage": {"total_tokens": 10_000}})["total_tokens"] == 10_000
+
+
+def test_total_only_usage_on_a_paid_call_adds_conservative_spend():
+    from llmproxy import server
+
+    st = state.InMemoryState()
+    state.set_backend(st)
+    server._record_usage("openai", "gpt-6.2-sol", config=_budgeted_cfg(),
+                         usage=usage.extract_usage({"usage": {"total_tokens": 10_000}}))
+    row = st.monthly_spend_rows(billing.current_month_utc())["openai"]
+    assert row["unpriced_requests"] == 1
+    assert row["conservative_cost"] >= 10_000 * billing.CONSERVATIVE_OUTPUT_PER_TOKEN
+
+
+def test_zero_count_usage_is_treated_as_missing():
+    from llmproxy import server
+
+    st = state.InMemoryState()
+    state.set_backend(st)
+    server._record_usage("openai", "gpt-6.2-sol", config=_budgeted_cfg(),
+                         usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                         request_payload={"messages": [], "max_tokens": 100})
+    row = st.monthly_spend_rows(billing.current_month_utc())["openai"]
+    assert row["unpriced_requests"] == 1 and row["conservative_cost"] > 0
+
+
+def test_provider_cost_kept_without_token_counters():
+    u = usage.extract_usage({"usage": {"cost": 0.42}})
+    assert u is not None and u["cost"] == pytest.approx(0.42)
+    assert usage.compute_cost("openai", "gpt-6.2-sol", u, _pricing()) == (pytest.approx(0.42),
+                                                                         "provider")
+
+
+def test_missing_output_count_inferred_from_total():
+    u = {"prompt_tokens": 1000, "completion_tokens": 0, "total_tokens": 3000}
+    cost, src = usage.compute_cost("openai", "gpt-6.2-sol", u, _pricing())
+    assert src == "computed"
+    assert math.isclose(cost, 1000 * 2e-6 + 2000 * 10e-6, rel_tol=1e-9)
+    u2 = {"prompt_tokens": 0, "completion_tokens": 500, "total_tokens": 2500}
+    cost2, _ = usage.compute_cost("openai", "gpt-6.2-sol", u2, _pricing())
+    assert math.isclose(cost2, 2000 * 2e-6 + 500 * 10e-6, rel_tol=1e-9)
+
+
+# ── finding 4: an unreadable ledger fails closed for budgeted paid providers ──
+
+def _two_provider_cfg():
+    return {
+        "providers": {
+            "budgeted": {"base_url": "http://b.invalid/v1", "api_key": "k",
+                         "model_filter": ["m"], "monthly_budget_usd": 100},
+            "open": {"base_url": "http://o.invalid/v1", "api_key": "k", "model_filter": ["m"]},
+        },
+        "sync_believed_free_on_startup": False,
+        "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"},
+    }
+
+
+def _seed_two(srv):
+    with srv._model_route_cache_lock:
+        srv._model_route_cache.update({"budgeted/m": ("budgeted", "m"), "open/m": ("open", "m")})
+
+
+def test_ledger_open_failure_refuses_budgeted_paid_calls(monkeypatch, tmp_path):
+    srv = _setup_app(monkeypatch, tmp_path, _two_provider_cfg())
+    state.configure_billing(None)
+    state.mark_billing_unavailable("OperationalError: unable to open database file")
+    monkeypatch.setattr(state, "_BACKEND", None)
+    _seed_two(srv)
+    monkeypatch.setattr(srv.requests, "post", lambda *a, **k: _FakeResponse({
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}))
+    client = srv.app.test_client()
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    r1 = client.post("/v1/chat/completions", json={**body, "model": "budgeted/m"})
+    assert r1.status_code == 503
+    assert r1.get_json()["error"]["code"] == "budget_ledger_unavailable"
+    r2 = client.post("/v1/chat/completions", json={**body, "model": "open/m"})
+    assert r2.status_code == 200
+    rep = client.get("/v1/budget").get_json()
+    assert rep["ledger_error"].startswith("OperationalError")
+    assert rep["providers"]["budgeted"]["status"] == "unavailable"
+
+
+def test_ledger_attach_failure_after_probe_fails_closed(monkeypatch, tmp_path):
+    state.configure_billing("/proc/llmproxy-does-not-exist/billing.db")
+    state.set_backend(None)
+    state.get_backend()
+    assert state.billing_unavailable_reason()
+
+
+def test_ledger_read_error_refuses_instead_of_passing(monkeypatch, tmp_path):
+    srv = _setup_app(monkeypatch, tmp_path, _two_provider_cfg())
+
+    def boom(month):
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(state.get_backend(), "monthly_spend_rows", boom)
+    status = srv._check_provider_budget("budgeted", srv.load_config()["providers"]["budgeted"])
+    assert status["exceeded"] is True and status["status"] == "unavailable"
+    assert srv._check_provider_budget("open", srv.load_config()["providers"]["open"]) is None
+
+
+def test_ledger_write_error_marks_budgets_unavailable(monkeypatch, tmp_path):
+    from llmproxy import server
+
+    st = state.InMemoryState()
+    state.set_backend(st)
+
+    def boom(*a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(st, "record_monthly_spend", boom)
+    server._record_usage("openai", "gpt-6.2-sol", config=_budgeted_cfg(),
+                         usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20})
+    assert "database is locked" in state.billing_unavailable_reason()

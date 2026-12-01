@@ -324,15 +324,16 @@ def extract_usage(body) -> dict | None:
     completion = _coerce_int(usage.get("completion_tokens"))
     reasoning = _extract_reasoning_tokens(usage)
     total = _coerce_int(usage.get("total_tokens")) or (prompt + completion)
-    if not (prompt or completion or total or reasoning):
-        # An empty/zero usage block carries no information.
+    cost = _coerce_cost(usage)
+    if not (prompt or completion or total or reasoning) and cost is None:
+        # An empty/zero usage block carries no information. A provider-reported
+        # cost does, even with no token counters, so it is kept on its own.
         return None
     out = {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "total_tokens": total,
     }
-    cost = _coerce_cost(usage)
     if cost is not None:
         out["cost"] = cost
     from .caching import cache_counters
@@ -518,6 +519,18 @@ def compute_cost(
                 cr, cw = cache_counters(usage)
                 cache_read = max(0, cr)
                 cache_write = max(0, cw)
+            reasoning_seen = _extract_reasoning_tokens(usage)
+            if prompt == 0 and completion == 0 and reasoning_seen == 0:
+                # No split at all (zero counters, or only a total): pricing it
+                # as input, or as nothing, would under-count. Report it as
+                # unknown so the caller charges the conservative estimate.
+                return 0.0, "unknown"
+            if completion == 0 and reasoning_seen == 0 and total > prompt:
+                # Output count missing but the total says there was output.
+                completion = total - prompt
+            elif prompt == 0 and total > completion + reasoning_seen:
+                # Input count missing but the total says there was input.
+                prompt = total - completion - reasoning_seen
             uncached_in = max(0, prompt - cache_read - cache_write)
             write_1h = min(cache_write, max(0, _cache_write_1h_tokens(usage)))
             write_5m = cache_write - write_1h
