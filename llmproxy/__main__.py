@@ -214,8 +214,11 @@ def _prepare_billing_ledger() -> str | None:
         "The billing ledger at %s could not be opened: %s. Paid calls to every "
         "provider with a monthly_budget_usd are REFUSED (HTTP 503) until it can "
         "be, because its month-to-date spend cannot be read; free, local and "
-        "unbudgeted providers keep working. Make that directory writable by %s "
-        "(or set LLMPROXY_STATE_DIR somewhere that is).",
+        "unbudgeted providers keep working. If the directory is not writable, make "
+        "it writable by %s (or set LLMPROXY_STATE_DIR somewhere that is). If the "
+        "file itself is damaged (e.g. 'file is not a database'), move it aside and "
+        "restart: a fresh ledger starts the month at $0, and reconciliation "
+        "restores OpenAI/Anthropic spend from their billing reports.",
         db_path, reason, _describe_process_identity(),
     )
     return None

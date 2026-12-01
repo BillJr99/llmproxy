@@ -243,8 +243,9 @@ def test_paid_call_without_usage_is_charged_conservatively():
                          request_payload=payload)
     row = st.monthly_spend_rows(billing.current_month_utc())["openai"]
     assert row["unpriced_requests"] == 1
-    # >= 1000 prompt tokens at $15/M plus 1000 output tokens at $75/M
-    assert row["conservative_cost"] >= 1000 * 1.5e-5 + 1000 * 7.5e-5
+    # a priced model: its own rates x1.25, ~750 input tokens + the 1000-token cap
+    assert row["conservative_cost"] >= 750 * 2e-6 * 1.25 + 1000 * 10e-6 * 1.25
+    assert row["conservative_cost"] < 0.02
     snap = dict(st.usage_rows())
     assert snap["openai/gpt-6.2-sol"]["unpriced_requests"] == 1
 
@@ -285,16 +286,16 @@ def test_stream_tail_without_usage_is_charged():
     assert row["unpriced_requests"] == 1 and row["conservative_cost"] > 0
 
 
-def test_unmetered_estimate_uses_the_higher_of_model_and_conservative_rates():
+def test_unmetered_estimate_uses_the_model_rates_when_priced():
     cheap = PricingEntry(input=1e-7, output=5e-7)
     pricey = PricingEntry(input=1e-4, output=1e-3)
-    payload = {"messages": [{"role": "user", "content": "y" * 300}], "max_tokens": 100}
+    payload = {"messages": [{"role": "user", "content": "y" * 400}], "max_tokens": 100}
     c_cheap, toks = billing.estimate_unmetered_cost(payload, cheap)
     c_none, _ = billing.estimate_unmetered_cost(payload, None)
     c_pricey, _ = billing.estimate_unmetered_cost(payload, pricey)
-    assert c_cheap == c_none
-    assert c_pricey > c_none
-    assert toks >= 100 + 100
+    assert c_cheap < c_none < c_pricey       # model rates, conservative only when unpriced
+    prompt = toks - 100
+    assert math.isclose(c_cheap, (prompt * 1e-7 + 100 * 5e-7) * 1.25, abs_tol=1e-8)
     # no payload at all: default output allowance, never below the minimum
     c_empty, toks_empty = billing.estimate_unmetered_cost(None, None)
     assert toks_empty == billing.UNMETERED_DEFAULT_COMPLETION_TOKENS
@@ -304,7 +305,7 @@ def test_unmetered_estimate_uses_the_higher_of_model_and_conservative_rates():
 def test_streamed_request_without_usage_chunk_trips_the_budget(monkeypatch, tmp_path):
     cfg = {
         "providers": {"paidco": {"base_url": "http://paid.invalid/v1", "api_key": "k",
-                                 "model_filter": ["big"], "monthly_budget_usd": 0.05}},
+                                 "model_filter": ["big"], "monthly_budget_usd": 0.01}},
         "sync_believed_free_on_startup": False,
         "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR",
                    "stream_include_usage": False},
@@ -322,15 +323,57 @@ def test_streamed_request_without_usage_chunk_trips_the_budget(monkeypatch, tmp_
     r1.get_data()  # drain the stream so its teardown runs
     row = state.get_backend().monthly_spend_rows(billing.current_month_utc())["paidco"]
     assert row["unpriced_requests"] == 1
-    assert row["conservative_cost"] >= 0.05     # 4096 default output tokens at $75/M
+    # unpriced model: 2 relayed events -> 2*1.25+256 output tokens at $75/M, plus input
+    assert 0.01 <= row["conservative_cost"] < 0.03
     r2 = client.post("/v1/chat/completions", json=body)
     assert r2.status_code == 402
 
 
-def test_passthrough_records_spend_and_is_budgeted(monkeypatch, tmp_path):
+def test_passthrough_without_usage_charges_only_token_endpoints():
+    from llmproxy import server
+
+    for path in ("chat/completions", "completions", "responses", "messages",
+                 "v1/chat/completions", "/responses/"):
+        assert server._passthrough_bills_tokens(path), path
+    for path in ("moderations", "files", "uploads", "batches", "vector_stores",
+                 "assistants", "images/generations", "audio/speech", "embeddings",
+                 "fine_tuning/jobs"):
+        assert not server._passthrough_bills_tokens(path), path
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/moderations", {"model": "paidco/omni-moderation-latest", "input": "hello"}),
+    ("/v1/images/generations", {"model": "paidco/img", "prompt": "a cat"}),
+    ("/v1/batches", {"model": "paidco/img", "input_file_id": "f", "endpoint": "x"}),
+])
+def test_passthrough_free_or_per_item_endpoints_add_no_spend(monkeypatch, tmp_path, path, body):
     cfg = {
         "providers": {"paidco": {"base_url": "http://paid.invalid/v1", "api_key": "k",
-                                 "model_filter": ["img"], "monthly_budget_usd": 0.10}},
+                                 "model_filter": ["img", "omni-moderation-latest"],
+                                 "monthly_budget_usd": 1.0}},
+        "sync_believed_free_on_startup": False,
+        "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"},
+    }
+    srv = _setup_app(monkeypatch, tmp_path, cfg)
+    monkeypatch.setattr(srv.requests, "post", lambda *a, **k: _FakeResponse(
+        {"id": "x", "results": [{"flagged": False}]}))
+    with srv._model_route_cache_lock:
+        srv._model_route_cache["paidco/img"] = ("paidco", "img")
+        srv._model_route_cache["paidco/omni-moderation-latest"] = (
+            "paidco", "omni-moderation-latest")
+    client = srv.app.test_client()
+    for _ in range(5):
+        assert client.post(path, json=body).status_code == 200
+    rows = state.get_backend().monthly_spend_rows(billing.current_month_utc())
+    assert rows.get("paidco", {}).get("conservative_cost", 0) == 0
+    usage_rows = dict(state.get_backend().usage_rows())
+    assert sum(r["requests"] for r in usage_rows.values()) == 5   # still counted
+
+
+def test_passthrough_with_usage_is_priced_and_budgeted(monkeypatch, tmp_path):
+    cfg = {
+        "providers": {"paidco": {"base_url": "http://paid.invalid/v1", "api_key": "k",
+                                 "model_filter": ["img"], "monthly_budget_usd": 0.05}},
         "sync_believed_free_on_startup": False,
         "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR"},
     }
@@ -339,7 +382,9 @@ def test_passthrough_records_spend_and_is_budgeted(monkeypatch, tmp_path):
 
     def fake_post(url, headers=None, json=None, timeout=None, **kw):
         calls.append(url)
-        return _FakeResponse({"data": [{"url": "https://img.example/1.png"}]})
+        return _FakeResponse({"data": [{"url": "https://img.example/1.png"}],
+                              "usage": {"prompt_tokens": 1000, "completion_tokens": 1000,
+                                        "total_tokens": 2000}})
 
     monkeypatch.setattr(srv.requests, "post", fake_post)
     with srv._model_route_cache_lock:
@@ -348,7 +393,7 @@ def test_passthrough_records_spend_and_is_budgeted(monkeypatch, tmp_path):
     r1 = client.post("/v1/images/generations", json={"model": "paidco/img", "prompt": "a cat"})
     assert r1.status_code == 200, r1.get_data()
     row = state.get_backend().monthly_spend_rows(billing.current_month_utc())["paidco"]
-    assert row["unpriced_requests"] == 1 and row["conservative_cost"] > 0.10
+    assert row["unpriced_requests"] == 1 and row["conservative_cost"] > 0.05
     r2 = client.post("/v1/images/generations", json={"model": "paidco/img", "prompt": "a dog"})
     assert r2.status_code == 402
     assert len(calls) == 1
@@ -862,16 +907,242 @@ def test_ledger_read_error_refuses_instead_of_passing(monkeypatch, tmp_path):
     assert srv._check_provider_budget("open", srv.load_config()["providers"]["open"]) is None
 
 
-def test_ledger_write_error_marks_budgets_unavailable(monkeypatch, tmp_path):
+def test_one_transient_write_error_does_not_latch(monkeypatch, tmp_path):
+    """The reviewer's probe, inverted: a busy write is held, retried, and budgets reopen."""
+    import sqlite3
+
     from llmproxy import server
 
     st = state.InMemoryState()
+    st.attach_billing_ledger(state.BillingLedger(tmp_path / "billing.db"))
     state.set_backend(st)
+    state.configure_billing(tmp_path / "billing.db")
+    cfg = _budgeted_cfg(monthly_budget_usd=100)
+    pcfg = cfg["providers"]["openai"]
+    good = {"prompt_tokens": 100_000, "completion_tokens": 0, "total_tokens": 100_000}
+    fail = {"on": True}
+    real = state.BillingLedger.record_monthly_spend
 
-    def boom(*a, **k):
-        raise RuntimeError("database is locked")
+    def flaky(self, *a, **k):
+        if fail["on"]:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, *a, **k)
 
-    monkeypatch.setattr(st, "record_monthly_spend", boom)
-    server._record_usage("openai", "gpt-6.2-sol", config=_budgeted_cfg(),
-                         usage={"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20})
-    assert "database is locked" in state.billing_unavailable_reason()
+    monkeypatch.setattr(state.BillingLedger, "record_monthly_spend", flaky)
+    server._record_usage("openai", "gpt-6.2-sol", usage=good, config=cfg)   # $0.20, held
+    month = billing.current_month_utc()
+    assert st.monthly_spend_rows(month)["openai"]["computed_cost"] == pytest.approx(0.2)
+    # while the ledger still refuses writes, budgeted calls are refused
+    status = server._check_provider_budget("openai", pcfg)
+    assert status["status"] == "unavailable" and "database is locked" in status["ledger_error"]
+    fail["on"] = False
+    # the next budget check flushes the held $0.20 and reopens the budget
+    status = server._check_provider_budget("openai", pcfg)
+    assert status["status"] == "ok"
+    assert server._enforce_provider_budget("openai", pcfg, "gpt-6.2-sol", cfg) is None
+    assert st.billing_ledger.monthly_spend_rows(month)["openai"]["computed_cost"] == \
+        pytest.approx(0.2)
+    assert state.billing_unavailable_reason() is None
+    server._record_usage("openai", "gpt-6.2-sol", usage=good, config=cfg)
+    assert st.billing_ledger.monthly_spend_rows(month)["openai"]["computed_cost"] == \
+        pytest.approx(0.4)                                     # nothing lost, nothing doubled
+
+
+def _contention_writer(path, threads, writes):
+    import threading as _t
+
+    led = state.BillingLedger(path)
+    errors = []
+
+    def run():
+        for _ in range(writes):
+            try:
+                led.record_monthly_spend("2026-11", "openai", computed_cost=0.01,
+                                         unpriced_requests=1)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+    ts = [_t.Thread(target=run) for _ in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    if errors:
+        raise SystemExit(f"{len(errors)} write errors, first {errors[0]}")
+
+
+def test_ledger_survives_four_processes_by_eight_threads(tmp_path):
+    """The reviewer measured 'database is locked' at 4 x 8 writers with a 5 s timeout."""
+    import multiprocessing as mp
+
+    path = str(tmp_path / "billing.db")
+    state.BillingLedger(path).close()
+    ctx = mp.get_context("fork")
+    procs = [ctx.Process(target=_contention_writer, args=(path, 8, 25)) for _ in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(120)
+        assert p.exitcode == 0
+    row = state.BillingLedger(path).monthly_spend_rows("2026-11")["openai"]
+    assert row["unpriced_requests"] == 4 * 8 * 25
+    assert row["computed_cost"] == pytest.approx(4 * 8 * 25 * 0.01)
+
+
+def test_ledger_setup_takes_no_write_lock(tmp_path):
+    """Building a backend while another connection holds the write lock must not block."""
+    import sqlite3
+    import time as _time
+
+    path = tmp_path / "billing.db"
+    state.BillingLedger(path).close()
+    holder = sqlite3.connect(str(path), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        t0 = _time.monotonic()
+        state.BillingLedger(path).close()
+        assert _time.monotonic() - t0 < 2.0
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
+# ── re-review finding 1: proportionate estimate, corrected by the provider ────
+
+def test_unmetered_estimate_is_proportionate_for_priced_models():
+    """The reviewer's magnitudes probe: agent request with max_tokens 64000."""
+    opus = lookup_pricing("anthropic", "claude-opus-5-5", _pricing())
+    luna = lookup_pricing("openai", "gpt-6-luna", _pricing())
+    agent = {"messages": [{"role": "user", "content": "x" * 600_000}], "max_tokens": 64000}
+    image = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 1_400_000}}]}],
+        "max_tokens": 4096}
+    real_agent_opus = 200_000 * 4e-6 + 64000 * 20e-6        # $2.08 worst case at list price
+    real_agent_luna = 200_000 * 0.1e-6 + 64000 * 0.5e-6     # $0.052
+    c_opus, _ = billing.estimate_unmetered_cost(agent, opus)
+    c_luna, _ = billing.estimate_unmetered_cost(agent, luna)
+    c_img, toks_img = billing.estimate_unmetered_cost(image, luna)
+    assert 0 < c_opus <= real_agent_opus
+    assert 0 < c_luna <= real_agent_luna
+    assert c_img < 0.01 and toks_img < 4096 + 2 * billing.UNMETERED_MEDIA_TOKENS
+    # an interrupted stream is sized by what was streamed, not by max_tokens
+    c_stream, toks_stream = billing.estimate_unmetered_cost(agent, opus,
+                                                            streamed_output_tokens=200)
+    assert toks_stream - billing.estimate_request_input_tokens(agent) == int(200 * 1.25 + 256)
+    assert c_stream < c_opus
+
+
+def test_reported_spend_replaces_local_estimates_up_to_the_sync():
+    """The reviewer's probe, inverted: local $50 (mostly estimates) vs reported $5."""
+    s = billing.effective_provider_spend(
+        {"computed_cost": 1.0, "conservative_cost": 49.0},
+        {"reported_cost": 5.0, "local_at_sync": 50.0})
+    assert s["effective_usd"] == pytest.approx(5.0)
+    # spend recorded after the sync is added on top
+    s2 = billing.effective_provider_spend(
+        {"computed_cost": 3.0, "conservative_cost": 49.5},
+        {"reported_cost": 5.0, "local_at_sync": 50.0})
+    assert s2["effective_usd"] == pytest.approx(7.5)
+    assert s2["local_since_sync_usd"] == pytest.approx(2.5)
+    # priced spend is a floor when the report lags
+    s3 = billing.effective_provider_spend(
+        {"computed_cost": 9.0, "conservative_cost": 0.0},
+        {"reported_cost": 5.0, "local_at_sync": 9.0})
+    assert s3["effective_usd"] == pytest.approx(9.0)
+
+
+def test_reconcile_records_local_spend_at_sync(tmp_path):
+    st = state.InMemoryState()
+    st.attach_billing_ledger(state.BillingLedger(tmp_path / "billing.db"))
+    st.record_monthly_spend("2026-11", "openai", computed_cost=1.0, conservative_cost=49.0)
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return _R(payload={"data": [{"results": [{"amount": {"value": 5.0}}]}],
+                           "has_more": False})
+
+    billing.reconcile_provider_billing(
+        "openai", {"base_url": "https://api.openai.com/v1", "admin_api_key": "k"}, st,
+        month="2026-11", http_get=fake_get)
+    row = st.billing_reconcile_rows("2026-11")["openai"]
+    assert row["local_at_sync"] == pytest.approx(50.0)
+    status = billing.evaluate_provider_budget("openai", {"monthly_budget_usd": 10}, st,
+                                              month="2026-11")
+    assert status["spend_usd"] == pytest.approx(5.0) and not status["exceeded"]
+    # a failed poll keeps both the last report and its sync point
+    billing.reconcile_provider_billing(
+        "openai", {"base_url": "https://api.openai.com/v1", "admin_api_key": "k"}, st,
+        month="2026-11", http_get=lambda *a, **k: _R(status=500))
+    row = st.billing_reconcile_rows("2026-11")["openai"]
+    assert row["reported_cost"] == pytest.approx(5.0)
+    assert row["local_at_sync"] == pytest.approx(50.0)
+
+
+def test_old_ledger_file_gains_the_sync_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "billing.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute("""CREATE TABLE billing_reconcile (month TEXT NOT NULL, provider TEXT NOT NULL,
+        reported_cost REAL, currency TEXT NOT NULL DEFAULT 'usd', last_synced_at REAL,
+        last_error TEXT, source TEXT NOT NULL DEFAULT '', PRIMARY KEY (month, provider))""")
+    conn.commit()
+    conn.close()
+    led = state.BillingLedger(path)
+    led.upsert_billing_reconcile("2026-11", "openai", 3.0, local_at_sync=1.0)
+    assert led.billing_reconcile_rows("2026-11")["openai"]["local_at_sync"] == 1.0
+
+
+# ── low items ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_fusion_with_every_synth_over_budget_returns_the_panel_answer(monkeypatch, tmp_path,
+                                                                     streaming):
+    from flask import Response
+
+    srv = _fusion_server(monkeypatch, tmp_path)
+    calls: list[str] = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        sys_msg = (payload.get("messages") or [{}])[0].get("content", "")
+        calls.append("synth" if "synthesizer" in sys_msg else pn)
+        return Response(_chat_body(f"answer {pn}", {"prompt_tokens": 1, "completion_tokens": 1,
+                                                    "total_tokens": 2}),
+                        200, content_type="application/json")
+
+    monkeypatch.setattr(srv, "_proxy_request", fake)
+    # _fusion_pool is stubbed, so _over_budget is only consulted for synthesizers
+    monkeypatch.setattr(srv, "_over_budget", lambda *a: True)
+    payload = {"model": "llmproxy__fusion", "messages": [{"role": "user", "content": "Q?"}]}
+    with srv.app.test_request_context():
+        resp = srv._proxy_fusion("chat/completions", "llmproxy__fusion", payload,
+                                 srv.load_config(), srv.get_inbound("openai"), streaming)
+        data = b"".join(resp.response)
+    assert resp.status_code == 200
+    assert "synth" not in calls                       # no extra paid synthesizer call
+    if streaming:
+        assert resp.content_type.startswith("text/event-stream")
+        assert b"answer p" in data and data.rstrip().endswith(b"data: [DONE]")
+    else:
+        body = json.loads(data)
+        assert body["choices"][0]["message"]["content"].startswith("answer p")
+        assert body["llmproxy_fusion"]["fell_back"] is True
+
+
+def test_corrupt_ledger_log_says_how_to_recover(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from llmproxy import __main__ as m
+
+    (tmp_path / "billing.db").write_bytes(b"this is not a sqlite database" * 200)
+    monkeypatch.setattr(m, "get_state_dir", lambda: tmp_path)
+    with caplog.at_level(logging.ERROR, logger="llmproxy"):
+        assert m._prepare_billing_ledger() is None
+    assert "move it aside" in caplog.text
+    assert state.billing_unavailable_reason()
+
+
+def test_readme_says_the_admin_key_is_returned_only_masked():
+    text = (ROOT / "README.md").read_text()
+    assert "the admin\n  API returns it only masked" in text
+    assert "never returned by an endpoint" not in text
