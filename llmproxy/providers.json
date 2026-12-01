@@ -39975,56 +39975,84 @@
       "cache_read_input_token_cost": 1e-08,
       "cache_creation_input_token_cost": 1.25e-07,
       "output_cost_per_token": 5e-07,
+      "cache_creation_input_token_cost_above_1hr": 2e-07,
+      "input_cost_per_token_above_100k_tokens": 5e-07,
+      "cache_read_input_token_cost_above_100k_tokens": 5e-08,
+      "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
+      "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1e-06,
+      "output_cost_per_token_above_100k_tokens": 2.5e-06,
       "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-      "source_date": "2026-11-30"
+      "source_date": "2026-11-30",
+      "source_note": "Prompts over 100,000 tokens (all input, cache reads and writes included) pay the higher rates for the whole request; both sets are listed in the model pricing table."
     },
     "anthropic/claude-opus-5": {
       "input_cost_per_token": 5e-06,
       "cache_read_input_token_cost": 5e-07,
       "cache_creation_input_token_cost": 6.25e-06,
       "output_cost_per_token": 2.5e-05,
+      "cache_creation_input_token_cost_above_1hr": 1e-05,
       "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-      "source_date": "2026-11-30"
+      "source_date": "2026-11-30",
+      "source_note": "Model pricing table: base input, 5m cache writes, 1h cache writes, cache hits, output. Full 1M context at standard pricing."
     },
     "anthropic/claude-opus-5-5": {
       "input_cost_per_token": 4e-06,
       "cache_read_input_token_cost": 2e-07,
       "cache_creation_input_token_cost": 5e-06,
       "output_cost_per_token": 2e-05,
+      "cache_creation_input_token_cost_above_1hr": 8e-06,
       "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-      "source_date": "2026-11-30"
+      "source_date": "2026-11-30",
+      "source_note": "Model pricing table: base input, 5m cache writes, 1h cache writes, cache hits, output. Full 1M context at standard pricing."
     },
     "anthropic/claude-sonnet-5-5": {
       "input_cost_per_token": 2e-06,
       "cache_read_input_token_cost": 1e-07,
       "cache_creation_input_token_cost": 2.5e-06,
       "output_cost_per_token": 1e-05,
+      "cache_creation_input_token_cost_above_1hr": 4e-06,
       "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
-      "source_date": "2026-11-30"
+      "source_date": "2026-11-30",
+      "source_note": "Model pricing table: base input, 5m cache writes, 1h cache writes, cache hits, output. Full 1M context at standard pricing."
     },
     "openai/gpt-6-astra": {
       "input_cost_per_token": 1e-05,
       "cache_read_input_token_cost": 1e-06,
       "cache_creation_input_token_cost": 1.25e-05,
       "output_cost_per_token": 5e-05,
-      "source_url": "https://openai.com/api/pricing/",
-      "source_date": "2026-11-30"
+      "input_cost_per_token_above_272k_tokens": 2e-05,
+      "cache_read_input_token_cost_above_272k_tokens": 2e-06,
+      "cache_creation_input_token_cost_above_272k_tokens": 2.5e-05,
+      "output_cost_per_token_above_272k_tokens": 7.5e-05,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+      "source_date": "2026-11-30",
+      "source_note": "Standard short-context rates from the model page. Prompts over 272K input tokens are billed at 2x input and cache rates and 1.5x output for the full request (stated on the page; the long-context figures here are derived from that rule)."
     },
     "openai/gpt-6-luna": {
-      "input_cost_per_token": 5e-08,
-      "cache_read_input_token_cost": 5e-09,
-      "cache_creation_input_token_cost": 5e-08,
-      "output_cost_per_token": 2.5e-07,
-      "source_url": "https://openai.com/api/pricing/",
-      "source_date": "2026-11-30"
+      "input_cost_per_token": 1e-07,
+      "cache_read_input_token_cost": 1e-08,
+      "cache_creation_input_token_cost": 1.25e-07,
+      "output_cost_per_token": 5e-07,
+      "input_cost_per_token_above_272k_tokens": 2e-07,
+      "cache_read_input_token_cost_above_272k_tokens": 2e-08,
+      "cache_creation_input_token_cost_above_272k_tokens": 2.5e-07,
+      "output_cost_per_token_above_272k_tokens": 7.5e-07,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+      "source_date": "2026-11-30",
+      "source_note": "Standard short-context rates from the model page. Prompts over 272K input tokens are billed at 2x input and cache rates and 1.5x output for the full request (stated on the page; the long-context figures here are derived from that rule)."
     },
     "openai/gpt-6.2-sol": {
       "input_cost_per_token": 2e-06,
       "cache_read_input_token_cost": 1e-07,
       "cache_creation_input_token_cost": 2.5e-06,
       "output_cost_per_token": 1e-05,
-      "source_url": "https://openai.com/api/pricing/",
-      "source_date": "2026-11-30"
+      "input_cost_per_token_above_272k_tokens": 4e-06,
+      "cache_read_input_token_cost_above_272k_tokens": 2e-07,
+      "cache_creation_input_token_cost_above_272k_tokens": 5e-06,
+      "output_cost_per_token_above_272k_tokens": 1.5e-05,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "source_date": "2026-11-30",
+      "source_note": "Standard short-context rates from the model page. Prompts over 272K input tokens are billed at 2x input and cache rates and 1.5x output for the full request (stated on the page; the long-context figures here are derived from that rule)."
     }
   }
 }

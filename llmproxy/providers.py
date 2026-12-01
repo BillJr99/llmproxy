@@ -94,7 +94,42 @@ PRICING_KEYS = ("input_cost_per_token", "output_cost_per_token")
 OPTIONAL_PRICING_KEYS = (
     "cache_read_input_token_cost",
     "cache_creation_input_token_cost",
+    # 1-hour prompt-cache writes (Anthropic bills them at 2x input; litellm's name).
+    "cache_creation_input_token_cost_above_1hr",
 )
+
+# Long-context tiers use litellm's naming, ``<rate key>_above_<N>k_tokens``: a
+# request whose prompt (cached and uncached input together) is over N thousand
+# tokens pays that tier's rates for the whole request. Examples:
+# ``input_cost_per_token_above_272k_tokens`` (OpenAI gpt-6.x) and
+# ``input_cost_per_token_above_100k_tokens`` (Claude Haiku 5.5).
+_TIER_RATE_KEYS = (
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+    "cache_creation_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+)
+_TIER_KEY_RE = re.compile(
+    r"^(?P<rate>" + "|".join(sorted(_TIER_RATE_KEYS, key=len, reverse=True))
+    + r")_above_(?P<n>\d+)k_tokens$"
+)
+
+
+class PricingTier(NamedTuple):
+    """Rates that apply when a request's prompt is over ``threshold`` tokens.
+
+    A rate left as None falls back to the tier's own input rate (never to the
+    cheaper base rate), so a partly-specified tier over-estimates rather than
+    under-counts.
+    """
+
+    threshold: int
+    input: float | None = None
+    output: float | None = None
+    cache_read: float | None = None
+    cache_write: float | None = None
+    cache_write_1h: float | None = None
 
 
 class PricingEntry(NamedTuple):
@@ -104,6 +139,8 @@ class PricingEntry(NamedTuple):
     output: float
     cache_read: float | None = None
     cache_write: float | None = None
+    cache_write_1h: float | None = None
+    tiers: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -195,11 +232,34 @@ def _parse_pricing_entry(val: object) -> PricingEntry | None:
             return None
         return f
 
+    tier_rates: dict[int, dict[str, float]] = {}
+    for key in val:
+        m = _TIER_KEY_RE.match(str(key))
+        if not m:
+            continue
+        rate = _opt(key)
+        if rate is None:
+            continue
+        tier_rates.setdefault(int(m.group("n")) * 1000, {})[m.group("rate")] = rate
+    tiers = tuple(
+        PricingTier(
+            threshold=threshold,
+            input=rates.get("input_cost_per_token"),
+            output=rates.get("output_cost_per_token"),
+            cache_read=rates.get("cache_read_input_token_cost"),
+            cache_write=rates.get("cache_creation_input_token_cost"),
+            cache_write_1h=rates.get("cache_creation_input_token_cost_above_1hr"),
+        )
+        for threshold, rates in sorted(tier_rates.items())
+    )
+
     return PricingEntry(
         input=in_cost,
         output=out_cost,
         cache_read=_opt("cache_read_input_token_cost"),
         cache_write=_opt("cache_creation_input_token_cost"),
+        cache_write_1h=_opt("cache_creation_input_token_cost_above_1hr"),
+        tiers=tiers,
     )
 
 
@@ -291,12 +351,21 @@ def _coerce_pricing_value(val: object) -> PricingEntry | None:
     return None
 
 
+# Providers whose ``<provider>/<model>`` pricing keys are first-party list prices.
+FIRST_PARTY_PRICING_PROVIDERS = frozenset({"openai", "anthropic"})
+
+
 def lookup_pricing(provider: str, model: str, pricing: dict | None) -> PricingEntry | None:
     """Resolve pricing for *(provider, model)* with alias fallback.
 
     Searches provider-scoped keys (``provider/alias``) first, then bare
     model-only keys (``alias``), normalizing ``-latest``, dated suffixes, and
     dot/dash version separators. Returns None when no entry matches.
+
+    The bare-key fallback never lands on another provider's first-party key: a
+    reseller route whose model id is ``openai/gpt-6.2-sol`` must not be priced as
+    if it were OpenAI's own API (the reseller's price and markup are unknown, so
+    it is reported as unpriced and charged conservatively instead).
     """
     if not pricing or not model:
         return None
@@ -310,6 +379,9 @@ def lookup_pricing(provider: str, model: str, pricing: dict | None) -> PricingEn
                 if entry is not None:
                     return entry
     for alias in aliases:
+        head, sep, _rest = alias.partition("/")
+        if sep and head in FIRST_PARTY_PRICING_PROVIDERS and head != prov:
+            continue
         val = pricing.get(alias)
         if val is not None:
             entry = _coerce_pricing_value(val)
