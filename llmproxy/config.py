@@ -100,7 +100,12 @@ accessors), so secrets never need to be written literally into config.json.
 
 Optional per-provider billing fields: ``monthly_budget_usd`` (non-negative
 number; absent or null means unlimited) and ``budget_warn_fraction`` (number
-strictly between 0 and 1, default ``0.75``).
+strictly between 0 and 1, default ``0.75``, only meaningful with a budget).
+Month-to-date spend persists in ``billing.db`` in the state directory.
+``admin_api_key`` (recommended as ``"${OPENAI_ADMIN_KEY}"`` or
+``"${ANTHROPIC_ADMIN_KEY}"``) enables billing reconciliation for a provider
+whose base_url is on https://api.openai.com or https://api.anthropic.com; the
+key is only ever sent to those two hosts.
 """
 
 import copy

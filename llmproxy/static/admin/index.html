@@ -374,15 +374,32 @@ function renderTemplateExtra() {
   if (Array.isArray(t.protocol_choices) && t.protocol_choices.length > 1) box.innerHTML += `<label>Protocol</label><select id="tpl-protocol">${t.protocol_choices.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>`;
   if (t.key_hint) box.innerHTML += `<p class="muted">${esc(t.key_hint)}</p>`;
   if (t.key === "openai" || t.key === "anthropic") {
-    box.innerHTML += `<label>Admin API key for billing data (optional, leave blank to skip; key or <code>\${ENV_VAR}</code>)</label><input type="text" id="tpl-admin-key" placeholder="${t.key === "openai" ? "${OPENAI_ADMIN_KEY}" : "${ANTHROPIC_ADMIN_KEY}"}" />`;
+    const envRef = t.key === "openai" ? "${OPENAI_ADMIN_KEY}" : "${ANTHROPIC_ADMIN_KEY}";
+    box.innerHTML += `<label>Admin API key for billing data (optional, leave blank to skip). Recommended: <code>${envRef}</code>, with that variable set where llmproxy runs</label><input type="text" id="tpl-admin-key" placeholder="${envRef}" />`;
   }
   box.innerHTML += `<div class="row">
-    <div><label>Monthly budget in USD (optional, blank for no limit)</label><input type="number" step="any" min="0" id="tpl-budget" placeholder="e.g. 100" /></div>
-    <div><label>Warn fraction (optional, default 0.75)</label><input type="number" step="any" min="0" max="1" id="tpl-warn" placeholder="0.75" /></div>
+    <div><label>Monthly budget in USD (optional, blank for no limit)</label><input type="number" step="any" min="0" id="tpl-budget" placeholder="e.g. 100" data-budget-for="tpl-warn" /></div>
+    <div><label>Warn fraction (optional, default 0.75; set a budget first)</label><input type="number" step="any" min="0" max="1" id="tpl-warn" placeholder="0.75" disabled /></div>
   </div>`;
   box.innerHTML += `<label class="switch" style="margin-top:8px"><input type="checkbox" id="tpl-local" ${isLocalUrl(t.base_url||"")?"checked":""} /> Local provider <span class="muted">(all its models join llmproxy/local and *__local; on by default for localhost URLs)</span></label>`;
 }
 $("#tpl-select").addEventListener("change", renderTemplateExtra);
+// The warn fraction only applies once a budget is set, so its field stays
+// disabled (and its value is never sent) until the budget field has a value.
+function syncWarnField(budgetEl, warnEl) {
+  if (!budgetEl || !warnEl) return;
+  const hasBudget = budgetEl.value.trim() !== "";
+  warnEl.disabled = !hasBudget;
+  if (!hasBudget) warnEl.value = "";
+}
+document.addEventListener("input", (ev) => {
+  const el = ev.target;
+  if (el && el.id === "tpl-budget") syncWarnField(el, $("#tpl-warn"));
+  if (el && el.dataset && el.dataset.f === "monthly_budget_usd") {
+    const card = el.closest(".card") || el.parentElement.parentElement.parentElement;
+    syncWarnField(el, card ? card.querySelector('[data-f="budget_warn_fraction"]') : null);
+  }
+});
 $("#tpl-add").addEventListener("click", async () => {
   const t = currentTemplate(); if (!t) return;
   const body = { template_key: t.key, name: $("#tpl-name").value.trim(), api_key: $("#tpl-key").value.trim() };
@@ -432,15 +449,15 @@ function renderProviderCard(name, p, isNew) {
     <input type="text" data-f="base_url" value="${esc(p.base_url || "")}" />
     <label>API key <span class="muted">(blank = keep current; paste a key or <code>\${ENV_VAR}</code>)</span></label>
     <input type="text" data-f="api_key" placeholder="${esc(p.api_key_set ? (p.api_key || '•••• (unchanged)') : 'no key')}" />
-    ${(name === "openai" || name === "anthropic" || proto === "anthropic" || p.admin_api_key_set) ? `
-    <label>Admin API key for billing data <span class="muted">(optional, blank = keep current; key or <code>\${ENV_VAR}</code>)</span></label>
-    <input type="text" data-f="admin_api_key" placeholder="${esc(p.admin_api_key_set ? (p.admin_api_key || 'configured') : 'optional (Enter / blank to skip)')}" />
+    ${(name === "openai" || name === "anthropic" || p.admin_api_key_set) ? `
+    <label>Admin API key for billing data <span class="muted">(optional, blank = keep current; recommended <code>${name === "anthropic" ? "${ANTHROPIC_ADMIN_KEY}" : "${OPENAI_ADMIN_KEY}"}</code>; only ever sent to api.openai.com or api.anthropic.com)</span></label>
+    <input type="text" data-f="admin_api_key" placeholder="${esc(p.admin_api_key_set ? (p.admin_api_key || 'configured') : (name === "anthropic" ? "${ANTHROPIC_ADMIN_KEY}" : "${OPENAI_ADMIN_KEY}"))}" />
     ` : ""}
     <div class="row">
       <div><label>Monthly budget USD <span class="muted">(optional, blank = no limit)</span></label>
         <input type="number" step="any" min="0" data-f="monthly_budget_usd" value="${p.monthly_budget_usd != null ? esc(p.monthly_budget_usd) : ""}" placeholder="no limit" /></div>
       <div><label>Warn fraction <span class="muted">(0-1, default 0.75)</span></label>
-        <input type="number" step="any" min="0" max="1" data-f="budget_warn_fraction" value="${p.budget_warn_fraction != null ? esc(p.budget_warn_fraction) : ""}" placeholder="0.75" /></div>
+        <input type="number" step="any" min="0" max="1" data-f="budget_warn_fraction" value="${p.budget_warn_fraction != null ? esc(p.budget_warn_fraction) : ""}" placeholder="0.75" ${p.monthly_budget_usd != null ? "" : "disabled"} /></div>
     </div>
     <div class="row3">
       <div><label>models_url</label><input type="text" data-f="models_url" value="${esc(p.models_url||"")}" /></div>

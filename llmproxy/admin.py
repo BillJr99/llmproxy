@@ -518,6 +518,10 @@ def _apply_billing_fields(cfg: dict, payload: dict, existing: dict | None) -> st
             cfg["budget_warn_fraction"] = parsed
 
     if "monthly_budget_usd" not in cfg:
+        # A warn fraction only means something relative to a budget. Refuse
+        # one sent on its own rather than dropping it silently.
+        if payload.get("budget_warn_fraction") not in (None, ""):
+            return "budget_warn_fraction needs a monthly_budget_usd; set a budget first."
         cfg.pop("budget_warn_fraction", None)
     return None
 

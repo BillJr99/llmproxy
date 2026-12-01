@@ -196,6 +196,11 @@ def _divider(char: str = "─", width: int = 60) -> str:
 # Provider editing
 # ---------------------------------------------------------------------------
 
+def admin_key_env_reference(kind: str) -> str:
+    """The recommended ``${VAR}`` form for a provider's billing admin key."""
+    return "${ANTHROPIC_ADMIN_KEY}" if kind == "anthropic" else "${OPENAI_ADMIN_KEY}"
+
+
 def _prompt_admin_api_key(
     provider_name: str,
     existing: dict | None = None,
@@ -210,14 +215,20 @@ def _prompt_admin_api_key(
     if not supported:
         return None
     ex_key = (existing or {}).get("admin_api_key", "")
+    kind = provider_name.lower() if provider_name.lower() in BILLING_SUPPORTED_PROVIDERS else (
+        (template_key or "").lower()
+    )
+    env_ref = admin_key_env_reference(kind)
     print()
     print(_dim("  Admin API key is only used to reconcile monthly billing data (optional)."))
-    print(_dim("  A ${VAR} reference is stored as-is and resolved from the environment."))
+    print(_dim(f"  Recommended: enter the reference {env_ref} and set {env_ref[2:-1]} in"))
+    print(_dim("  llmproxy's environment; a ${VAR} reference is stored as-is, never the key."))
     if ex_key:
         masked = _mask_api_key(ex_key)
         print(f"  Admin API key [{_dim(masked)}] (Enter to keep, 'none' to clear, or paste new key):")
         try:
-            new_key = getpass.getpass("  Admin API key for billing data (optional, Enter to skip): ").strip()
+            new_key = getpass.getpass(
+                f"  Admin API key for billing data (optional, Enter to skip; e.g. {env_ref}): ").strip()
         except (EOFError, KeyboardInterrupt, OSError):
             print()
             new_key = ""
@@ -227,7 +238,9 @@ def _prompt_admin_api_key(
             return None
         return new_key
     try:
-        key = getpass.getpass("  Admin API key for billing data (optional, Enter to skip): ").strip()
+        key = getpass.getpass(
+            f"  Admin API key for billing data (optional, Enter to skip; e.g. {env_ref}): "
+        ).strip()
     except (EOFError, KeyboardInterrupt, OSError):
         print()
         key = ""

@@ -876,7 +876,9 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
         "(number >= 0; absent or null means unlimited) and optional "
         "\"budget_warn_fraction\" (0 < fraction < 1, default 0.75) on any "
         "provider; set \"admin_api_key\" (e.g. \"${OPENAI_ADMIN_KEY}\" or "
-        "\"${ANTHROPIC_ADMIN_KEY}\") on openai/anthropic to enable billing reconciliation."
+        "\"${ANTHROPIC_ADMIN_KEY}\", the recommended form) on a provider whose base_url "
+        "is https://api.openai.com or https://api.anthropic.com to enable billing "
+        "reconciliation; the admin key is only ever sent to those two hosts."
     )
 
 
