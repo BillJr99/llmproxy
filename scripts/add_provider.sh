@@ -502,8 +502,13 @@ fi
 # ── Optional Admin API key (billing reconciliation for openai/anthropic) ────
 ADMIN_API_KEY=""
 case "${TPL_KEY,,}:${PROVIDER_KEY,,}" in
-  openai:*|anthropic:*|*:openai|*:anthropic)
-    read -r -s -p "Admin API key for billing data (optional, Enter to skip): " ADMIN_API_KEY; echo
+  openai:*|*:openai)
+    echo "  Recommended: store a reference, \${OPENAI_ADMIN_KEY}, and set that variable where llmproxy runs."
+    read -r -s -p "Admin API key for billing data (optional, Enter to skip; e.g. \${OPENAI_ADMIN_KEY}): " ADMIN_API_KEY; echo
+    ;;
+  anthropic:*|*:anthropic)
+    echo "  Recommended: store a reference, \${ANTHROPIC_ADMIN_KEY}, and set that variable where llmproxy runs."
+    read -r -s -p "Admin API key for billing data (optional, Enter to skip; e.g. \${ANTHROPIC_ADMIN_KEY}): " ADMIN_API_KEY; echo
     ;;
 esac
 

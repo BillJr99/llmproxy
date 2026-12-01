@@ -3538,22 +3538,70 @@ controls (configured interactively in `setup_wizard.py`, `scripts/add_provider.s
 or the admin UI/API; omitted fields leave defaults unlimited):
 
 - **`monthly_budget_usd`** (optional number >= 0; absent or `null` means unlimited):
-  tracks cumulative UTC monthly spend in `shared_state.db` (`monthly_spend` table)
-  so balances survive restarts and `POST /v1/usage/reset`. Unpriced paid traffic
-  counts conservatively toward the budget. When a provider reaches its limit, paid
-  calls to it return HTTP `402` (`budget_exceeded`), virtual cycling fails over
-  to non-exhausted candidates, and free or local routes continue working.
-- **`budget_warn_fraction`** (optional float in `(0, 1)`, default `0.75`): logs
-  once per month/provider when utilization crosses the warning fraction and sets
-  `status: "warning"` in `GET /v1/budget`.
-- **`admin_api_key`** (optional string or `${VAR}` ref on `openai` and `anthropic`):
-  redacted identically to `api_key` in admin views and never returned by public
-  endpoints. When set, a lease-guarded background poller queries OpenAI
-  `GET /v1/organization/costs` (USD) and Anthropic
-  `GET /v1/organizations/cost_report` (USD cents converted to USD) and persists
-  reconciled spend in `billing_reconcile`. `GET /v1/billing` compares local
-  computed spend vs provider-reported spend, and budget enforcement uses the
-  reported figure when higher.
+  month-to-date spend (UTC months) is kept in `billing.db` in the state
+  directory (`LLMPROXY_STATE_DIR`, else beside `config.json`) for every worker
+  count, one included, so it survives restarts and redeploys; it is never
+  cleared by a restart or by `POST /v1/usage/reset`. If that file cannot be
+  opened, llmproxy logs an error and keeps spend in memory, which a restart
+  loses. When a provider reaches its limit, paid calls to it return HTTP `402`
+  (`budget_exceeded`), virtual cycling and fusion (panel, judge and
+  synthesizer) skip it and use candidates still within budget, and free or
+  local routes keep working.
+- **`budget_warn_fraction`** (optional float in `(0, 1)`, default `0.75`; only
+  meaningful with a budget, and the wizards and admin API ask for or accept it
+  only after one is set): logs once per month and provider when spend crosses
+  the fraction and sets `status: "warning"` in `GET /v1/budget`.
+- **`admin_api_key`**: an organization admin key for the provider's billing API.
+  Recommended form: a reference, `"${OPENAI_ADMIN_KEY}"` or
+  `"${ANTHROPIC_ADMIN_KEY}"`, with that variable set in llmproxy's environment
+  (a literal key also works). It is redacted like `api_key` everywhere and never
+  returned by an endpoint. Reconciliation runs only for a provider whose
+  `base_url` is on `https://api.openai.com` or `https://api.anthropic.com` (or
+  that has no `base_url` and is named `openai` or `anthropic`). The key is sent
+  only to those two pinned hosts, never to a provider's own `base_url`, and
+  redirects are not followed, so a provider routed through a gateway, relay or
+  reseller (or an Anthropic-compatible third party) never receives it. A
+  lease-guarded poller (every 15 minutes) reads OpenAI
+  `GET /v1/organization/costs` and Anthropic `GET /v1/organizations/cost_report`
+  (cents converted to USD). `GET /v1/billing` shows llmproxy's computed spend
+  next to the provider-reported figure, and budgets use whichever is higher.
+
+How spend is counted:
+
+- **Priced calls** use the provider's `usage.cost` when present, else the
+  per-token rates in `providers.json` (`pricing_overrides` first, each with its
+  official source URL and date). Long-context tiers (for example gpt-6.x over
+  272K input tokens, Claude Haiku 5.5 over 100K) and 1-hour prompt-cache writes
+  are priced at their own rates; a tier rate the table lacks is charged at a
+  higher rate, never the cheaper base one (a missing 1-hour write rate at 2x
+  input). Fast mode, data residency and regional premiums are not visible in a
+  response and are not modelled; reconciliation corrects them for OpenAI and
+  Anthropic.
+- **Unpriced paid calls** (usage arrived but no rate is known) count at a
+  conservative $15 / $75 per million input / output tokens.
+- **Paid calls with no usage at all** (a stream without a usage chunk, a client
+  that disconnected first, a `/v1/<subpath>` passthrough response) count as
+  unpriced too, charged an estimate from the request size plus its output cap
+  (else 4,096 tokens) at the conservative rates or the model's own, whichever is
+  higher.
+- **Reseller routes** are never priced from a first-party `openai/...` or
+  `anthropic/...` entry; without their own price they count as unpriced.
+
+Limits worth knowing:
+
+- **Budgets are checked before a request starts.** Spend is added when a
+  response finishes, so requests already in flight when the limit is reached,
+  parallel requests that all passed the check together, and a long stream that
+  started under the limit can carry spend past it. Treat the budget as a cap on
+  starting new paid work, and leave headroom below a hard credit limit.
+- **Provider-reported cost is organization-wide.** OpenAI's and Anthropic's
+  cost reports cover every key and every machine in the organization, not only
+  traffic through this llmproxy, so spend elsewhere counts toward this
+  instance's budget and can trigger refusals here.
+- **Access.** `GET /v1/budget` and `GET /v1/billing` (and `/budget`,
+  `/billing`) have the same access as `GET /v1/usage`: anyone who can reach the
+  port can read spend, limits and the provider-reported organization cost (never
+  a key). Restrict network access to the proxy if that matters.
 
 <a name="cost-flags"></a>
 ### Verifying free models are actually free
