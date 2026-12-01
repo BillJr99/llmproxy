@@ -275,6 +275,10 @@ class InMemoryState:
         self._monthly_spend: dict[tuple[str, str], dict] = {}
         self._billing_reconcile: dict[tuple[str, str], dict] = {}
         self._billing_lock = threading.Lock()
+        # A durable ledger for month-to-date spend, attached by get_backend()
+        # whatever the worker count, so budgets survive a restart. None keeps
+        # the rows in this process only (tests, or an unwritable state dir).
+        self._billing_ledger: BillingLedger | None = None
 
         # key -> monotonic expiry
         self._saturation: dict[str, float] = {}
@@ -427,6 +431,14 @@ class InMemoryState:
 
     # -- monthly budget spend & billing reconciliation --
 
+    def attach_billing_ledger(self, ledger: BillingLedger | None) -> None:
+        """Route monthly spend and reconcile rows through a durable ledger."""
+        self._billing_ledger = ledger
+
+    @property
+    def billing_ledger(self) -> BillingLedger | None:
+        return self._billing_ledger
+
     def record_monthly_spend(
         self,
         month: str,
@@ -437,6 +449,13 @@ class InMemoryState:
         unpriced_requests: int = 0,
         unpriced_tokens: int = 0,
     ) -> None:
+        if self._billing_ledger is not None:
+            self._billing_ledger.record_monthly_spend(
+                month, provider, computed_cost=computed_cost,
+                conservative_cost=conservative_cost,
+                unpriced_requests=unpriced_requests, unpriced_tokens=unpriced_tokens,
+            )
+            return
         now = time.time()
         with self._billing_lock:
             row = self._monthly_spend.setdefault((month, provider), {
@@ -453,6 +472,8 @@ class InMemoryState:
             row["updated_at"] = now
 
     def monthly_spend_rows(self, month: str) -> dict[str, dict]:
+        if self._billing_ledger is not None:
+            return self._billing_ledger.monthly_spend_rows(month)
         with self._billing_lock:
             return {
                 prov: dict(row)
@@ -471,6 +492,12 @@ class InMemoryState:
         error: str | None = None,
         source: str = "",
     ) -> None:
+        if self._billing_ledger is not None:
+            self._billing_ledger.upsert_billing_reconcile(
+                month, provider, reported_cost, currency=currency,
+                synced_at=synced_at, error=error, source=source,
+            )
+            return
         now = time.time() if synced_at is None else float(synced_at)
         with self._billing_lock:
             existing = self._billing_reconcile.get((month, provider), {})
@@ -488,6 +515,8 @@ class InMemoryState:
             }
 
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
+        if self._billing_ledger is not None:
+            return self._billing_ledger.billing_reconcile_rows(month)
         with self._billing_lock:
             return {
                 prov: dict(row)
@@ -812,8 +841,19 @@ def get_backend() -> SharedState:
         return _BACKEND
     with _BACKEND_LOCK:
         if _BACKEND is None:
-            _BACKEND = (SqliteState(_SHARED_DB_PATH) if _SHARED_DB_PATH
-                        else InMemoryState())
+            backend = (SqliteState(_SHARED_DB_PATH) if _SHARED_DB_PATH
+                       else InMemoryState())
+            if _BILLING_DB_PATH:
+                try:
+                    backend.attach_billing_ledger(BillingLedger(_BILLING_DB_PATH))
+                except Exception as exc:  # noqa: BLE001 -- spend still counts in memory
+                    import logging
+                    logging.getLogger("llmproxy").error(
+                        "billing ledger %s could not be opened (%s: %s); monthly "
+                        "spend is kept in memory and will NOT survive a restart",
+                        _BILLING_DB_PATH, type(exc).__name__, exc,
+                    )
+            _BACKEND = backend
     return _BACKEND
 
 
@@ -1740,98 +1780,28 @@ class SqliteState(InMemoryState):
 
     # -- monthly budget spend & billing reconciliation --
 
-    def record_monthly_spend(
-        self,
-        month: str,
-        provider: str,
-        *,
-        computed_cost: float = 0.0,
-        conservative_cost: float = 0.0,
-        unpriced_requests: int = 0,
-        unpriced_tokens: int = 0,
-    ) -> None:
-        self._write([(
-            "INSERT INTO monthly_spend("
-            "  month, provider, computed_cost, conservative_cost,"
-            "  unpriced_requests, unpriced_tokens, updated_at"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(month, provider) DO UPDATE SET "
-            "  computed_cost = ROUND(computed_cost + excluded.computed_cost, 10), "
-            "  conservative_cost = ROUND(conservative_cost + excluded.conservative_cost, 10), "
-            "  unpriced_requests = unpriced_requests + excluded.unpriced_requests, "
-            "  unpriced_tokens = unpriced_tokens + excluded.unpriced_tokens, "
-            "  updated_at = excluded.updated_at",
-            (
-                month,
-                provider,
-                max(0.0, float(computed_cost)),
-                max(0.0, float(conservative_cost)),
-                max(0, int(unpriced_requests)),
-                max(0, int(unpriced_tokens)),
-                time.time(),
-            ),
-        )])
+    def _ledger(self) -> BillingLedger:
+        """The attached durable ledger, else one over this store's own tables."""
+        if self._billing_ledger is not None:
+            return self._billing_ledger
+        own = getattr(self, "_own_ledger", None)
+        if own is None:
+            own = _BoundBillingLedger(self)
+            self._own_ledger = own
+        return own
+
+    def record_monthly_spend(self, month: str, provider: str, **kw) -> None:
+        self._ledger().record_monthly_spend(month, provider, **kw)
 
     def monthly_spend_rows(self, month: str) -> dict[str, dict]:
-        rows = self._conn().execute(
-            "SELECT provider, computed_cost, conservative_cost, "
-            "unpriced_requests, unpriced_tokens, updated_at "
-            "FROM monthly_spend WHERE month = ?",
-            (month,),
-        ).fetchall()
-        return {
-            r["provider"]: {
-                "computed_cost": r["computed_cost"],
-                "conservative_cost": r["conservative_cost"],
-                "unpriced_requests": r["unpriced_requests"],
-                "unpriced_tokens": r["unpriced_tokens"],
-                "updated_at": r["updated_at"],
-            }
-            for r in rows
-        }
+        return self._ledger().monthly_spend_rows(month)
 
-    def upsert_billing_reconcile(
-        self,
-        month: str,
-        provider: str,
-        reported_cost: float | None,
-        *,
-        currency: str = "usd",
-        synced_at: float | None = None,
-        error: str | None = None,
-        source: str = "",
-    ) -> None:
-        now = time.time() if synced_at is None else float(synced_at)
-        rep = round(float(reported_cost), 10) if reported_cost is not None else None
-        self._write([(
-            "INSERT INTO billing_reconcile("
-            "  month, provider, reported_cost, currency, last_synced_at, last_error, source"
-            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(month, provider) DO UPDATE SET "
-            "  reported_cost = COALESCE(excluded.reported_cost, billing_reconcile.reported_cost), "
-            "  currency = excluded.currency, "
-            "  last_synced_at = excluded.last_synced_at, "
-            "  last_error = excluded.last_error, "
-            "  source = CASE WHEN excluded.source != '' THEN excluded.source ELSE billing_reconcile.source END",
-            (month, provider, rep, currency, now, error, source),
-        )])
+    def upsert_billing_reconcile(self, month: str, provider: str,
+                                 reported_cost: float | None, **kw) -> None:
+        self._ledger().upsert_billing_reconcile(month, provider, reported_cost, **kw)
 
     def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
-        rows = self._conn().execute(
-            "SELECT provider, reported_cost, currency, last_synced_at, last_error, source "
-            "FROM billing_reconcile WHERE month = ?",
-            (month,),
-        ).fetchall()
-        return {
-            r["provider"]: {
-                "reported_cost": r["reported_cost"],
-                "currency": r["currency"],
-                "last_synced_at": r["last_synced_at"],
-                "last_error": r["last_error"],
-                "source": r["source"],
-            }
-            for r in rows
-        }
+        return self._ledger().billing_reconcile_rows(month)
 
     # — diagnostics ———————————————————————————————————————————————————————
 
@@ -1919,3 +1889,233 @@ class SqliteState(InMemoryState):
 
     def reset_failures(self) -> None:
         self._write([("DELETE FROM failure", ())])
+
+
+# ---------------------------------------------------------------------------
+# Durable billing ledger (month-to-date spend and reconcile rows)
+# ---------------------------------------------------------------------------
+#
+# Everything else in this module is operational telemetry that is meant to
+# reset on boot. Month-to-date spend is not: a budget that forgets what was
+# spent every time the container restarts is no budget at all. So these two
+# tables live in their own small SQLite file, opened whatever the worker count
+# (one worker included), and never truncated.
+
+_BILLING_DDL = [
+    """CREATE TABLE IF NOT EXISTS monthly_spend (
+  month             TEXT NOT NULL,
+  provider          TEXT NOT NULL,
+  computed_cost     REAL NOT NULL DEFAULT 0.0,
+  conservative_cost REAL NOT NULL DEFAULT 0.0,
+  unpriced_requests INTEGER NOT NULL DEFAULT 0,
+  unpriced_tokens   INTEGER NOT NULL DEFAULT 0,
+  updated_at        REAL NOT NULL,
+  PRIMARY KEY (month, provider)
+) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS billing_reconcile (
+  month          TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  reported_cost  REAL,
+  currency       TEXT NOT NULL DEFAULT 'usd',
+  last_synced_at REAL,
+  last_error     TEXT,
+  source         TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (month, provider)
+) WITHOUT ROWID""",
+]
+
+
+class BillingLedger:
+    """Month-to-date spend and provider-reported cost, persisted in SQLite.
+
+    One connection per thread (gthread runs several threads per worker), WAL
+    so several workers can share the file, and ``BEGIN IMMEDIATE`` on every
+    write so two workers adding spend at once serialise instead of losing an
+    update.
+    """
+
+    kind = "billing-sqlite"
+
+    def __init__(self, path) -> None:
+        import pathlib
+
+        self.path = pathlib.Path(path)
+        self._local = threading.local()
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in _BILLING_DDL:
+                conn.execute(stmt)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _conn(self):
+        import sqlite3
+
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(
+                str(self.path), timeout=5.0, isolation_level=None,
+                check_same_thread=False,
+            )
+            conn.execute("PRAGMA journal_mode=WAL")
+            # FULL, not NORMAL: unlike routing telemetry, spend is not
+            # regenerable, and the write rate (one row per paid response) is low.
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+            self._local.conn = conn
+        return conn
+
+    def _write(self, sql: str, params: tuple) -> None:
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(sql, params)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    def record_monthly_spend(
+        self,
+        month: str,
+        provider: str,
+        *,
+        computed_cost: float = 0.0,
+        conservative_cost: float = 0.0,
+        unpriced_requests: int = 0,
+        unpriced_tokens: int = 0,
+    ) -> None:
+        self._write(
+            "INSERT INTO monthly_spend("
+            "  month, provider, computed_cost, conservative_cost,"
+            "  unpriced_requests, unpriced_tokens, updated_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(month, provider) DO UPDATE SET "
+            "  computed_cost = ROUND(computed_cost + excluded.computed_cost, 10), "
+            "  conservative_cost = ROUND(conservative_cost + excluded.conservative_cost, 10), "
+            "  unpriced_requests = unpriced_requests + excluded.unpriced_requests, "
+            "  unpriced_tokens = unpriced_tokens + excluded.unpriced_tokens, "
+            "  updated_at = excluded.updated_at",
+            (
+                month,
+                provider,
+                max(0.0, float(computed_cost)),
+                max(0.0, float(conservative_cost)),
+                max(0, int(unpriced_requests)),
+                max(0, int(unpriced_tokens)),
+                time.time(),
+            ),
+        )
+
+    def monthly_spend_rows(self, month: str) -> dict[str, dict]:
+        rows = self._conn().execute(
+            "SELECT provider, computed_cost, conservative_cost, "
+            "unpriced_requests, unpriced_tokens, updated_at "
+            "FROM monthly_spend WHERE month = ?",
+            (month,),
+        ).fetchall()
+        return {
+            r["provider"]: {
+                "computed_cost": r["computed_cost"],
+                "conservative_cost": r["conservative_cost"],
+                "unpriced_requests": r["unpriced_requests"],
+                "unpriced_tokens": r["unpriced_tokens"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        }
+
+    def upsert_billing_reconcile(
+        self,
+        month: str,
+        provider: str,
+        reported_cost: float | None,
+        *,
+        currency: str = "usd",
+        synced_at: float | None = None,
+        error: str | None = None,
+        source: str = "",
+    ) -> None:
+        now = time.time() if synced_at is None else float(synced_at)
+        rep = round(float(reported_cost), 10) if reported_cost is not None else None
+        self._write(
+            "INSERT INTO billing_reconcile("
+            "  month, provider, reported_cost, currency, last_synced_at, last_error, source"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(month, provider) DO UPDATE SET "
+            "  reported_cost = COALESCE(excluded.reported_cost, billing_reconcile.reported_cost), "
+            "  currency = excluded.currency, "
+            "  last_synced_at = excluded.last_synced_at, "
+            "  last_error = excluded.last_error, "
+            "  source = CASE WHEN excluded.source != '' THEN excluded.source ELSE billing_reconcile.source END",
+            (month, provider, rep, currency, now, error, source),
+        )
+
+    def billing_reconcile_rows(self, month: str) -> dict[str, dict]:
+        rows = self._conn().execute(
+            "SELECT provider, reported_cost, currency, last_synced_at, last_error, source "
+            "FROM billing_reconcile WHERE month = ?",
+            (month,),
+        ).fetchall()
+        return {
+            r["provider"]: {
+                "reported_cost": r["reported_cost"],
+                "currency": r["currency"],
+                "last_synced_at": r["last_synced_at"],
+                "last_error": r["last_error"],
+                "source": r["source"],
+            }
+            for r in rows
+        }
+
+
+class _BoundBillingLedger(BillingLedger):
+    """The same ledger SQL over a ``SqliteState``'s own connection and tables."""
+
+    def __init__(self, store: SqliteState) -> None:  # noqa: D107
+        self._store = store
+
+    def _conn(self):
+        return self._store._conn()
+
+    def close(self) -> None:  # the store owns the connection
+        return None
+
+
+_BILLING_DB_PATH: str | None = None
+
+
+def configure_billing(db_path) -> None:
+    """Choose where month-to-date spend persists. Called before forking.
+
+    Set for every worker count, one included. None keeps spend in process
+    memory, which only tests (and a deployment whose state directory cannot be
+    written, logged loudly by the caller) should ever do.
+    """
+    global _BILLING_DB_PATH
+    _BILLING_DB_PATH = str(db_path) if db_path else None
+
+
+def billing_db_path() -> str | None:
+    return _BILLING_DB_PATH
+
+
+def probe_billing_store(db_path) -> str | None:
+    """Open the billing ledger for real; return None on success, else the reason."""
+    try:
+        ledger = BillingLedger(db_path)
+    except Exception as exc:  # noqa: BLE001 -- every failure is reported, not raised
+        return f"{type(exc).__name__}: {exc}"
+    ledger.close()
+    return None
