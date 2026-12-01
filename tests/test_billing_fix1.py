@@ -1581,3 +1581,119 @@ def test_budget_reads_are_not_blocked_by_a_busy_flush(tmp_path, monkeypatch):
         holder.close()
         writer.join(10)
     assert st.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == pytest.approx(3.0)
+
+
+# ═══ fix round 5 (Claude re-review 4 of 85da87db) ════════════════════════════
+
+def _journal_one(tmp_path, monkeypatch, amount):
+    """A ledger with $1 in SQLite and *amount* journaled while SQLite was busy."""
+    monkeypatch.setattr(state, "BILLING_BUSY_TIMEOUT_S", 0.2)
+    path = tmp_path / "billing.db"
+    writer = state.BillingLedger(path)
+    writer.record_monthly_spend("2026-11", "openai", computed_cost=1.0, day="2026-11-05")
+    holder = _hold_write_lock(path)
+    try:
+        writer.record_monthly_spend("2026-11", "openai", computed_cost=amount, day="2026-11-06")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert (tmp_path / "billing.db.pending").stat().st_size > 0
+    return path, writer
+
+
+@pytest.mark.parametrize("when", ["after_journal_read", "inside_the_snapshot"])
+def test_read_racing_a_sibling_replay_counts_the_entry_once(tmp_path, monkeypatch, when):
+    """The reviewer's deterministic probe: true total $51 (the racing read gave $1)."""
+    path, sibling = _journal_one(tmp_path, monkeypatch, 50.0)
+    reader = state.BillingLedger.__new__(state.BillingLedger)
+    reader.path = path
+    reader._local = __import__("threading").local()
+    reader._journal = path.with_name(path.name + ".pending")
+    reader._journal_lock = path.with_name(path.name + ".pending.lock")
+
+    if when == "after_journal_read":
+        real = state.BillingLedger._journal_snapshot
+
+        def snap(self, month):
+            out = real(self, month)
+            assert sibling.replay_journal() is None      # the sibling replays right here
+            return out
+
+        monkeypatch.setattr(state.BillingLedger, "_journal_snapshot", snap)
+    else:
+        real_ids = state.BillingLedger._applied_ids
+
+        def ids(self, wanted):
+            if self is reader:
+                assert sibling.replay_journal() is None  # replay commits mid-snapshot
+            return real_ids(self, wanted)
+
+        monkeypatch.setattr(state.BillingLedger, "_applied_ids", ids)
+    month = reader.monthly_spend_rows("2026-11")["openai"]
+    assert month["computed_cost"] == pytest.approx(51.0)
+
+
+def test_daily_read_racing_a_sibling_replay_counts_the_entry_once(tmp_path, monkeypatch):
+    path, sibling = _journal_one(tmp_path, monkeypatch, 7.0)
+    reader = state.BillingLedger(path)                  # opening replays the first $7
+    # journal another $7 so the reader has an unreplayed entry to race on
+    holder = _hold_write_lock(path)
+    try:
+        sibling.record_monthly_spend("2026-11", "openai", computed_cost=7.0, day="2026-11-07")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    real = state.BillingLedger._journal_snapshot
+
+    def snap(self, month):
+        out = real(self, month)
+        if self is reader:
+            assert sibling.replay_journal() is None
+        return out
+
+    monkeypatch.setattr(state.BillingLedger, "_journal_snapshot", snap)
+    days = reader.daily_spend_rows("2026-11")["openai"]
+    assert days["2026-11-07"]["computed_cost"] == pytest.approx(7.0)
+    assert sum(d["computed_cost"] for d in days.values()) == pytest.approx(15.0)
+
+
+def test_torn_journal_tail_does_not_swallow_the_next_charge(tmp_path, monkeypatch):
+    """The reviewer's $13 case: a valid $4 entry, a torn tail, then a $9 charge."""
+    monkeypatch.setattr(state, "BILLING_BUSY_TIMEOUT_S", 0.2)
+    path = tmp_path / "billing.db"
+    led = state.BillingLedger(path)
+    journal = tmp_path / "billing.db.pending"
+    journal.write_text(json.dumps({"id": "a" * 32, "month": "2026-11", "day": "2026-11-05",
+                                   "provider": "openai", "computed_cost": 4.0}) + "\n"
+                       + '{"id": "torn", "mon')            # no trailing newline
+    holder = _hold_write_lock(path)
+    try:
+        led.record_monthly_spend("2026-11", "openai", computed_cost=9.0, day="2026-11-05")
+        assert led.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == \
+            pytest.approx(13.0)
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert led.replay_journal() is None
+    assert led.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == pytest.approx(13.0)
+    assert journal.stat().st_size == 0
+    rejected = tmp_path / "billing.db.pending.rejected"
+    assert '{"id": "torn", "mon' in rejected.read_text()     # kept for inspection
+
+
+def test_entry_without_month_does_not_block_the_journal(tmp_path):
+    led = state.BillingLedger(tmp_path / "billing.db")
+    journal = tmp_path / "billing.db.pending"
+    journal.write_text(json.dumps({"id": "p" * 32, "provider": "openai",
+                                   "computed_cost": 1.0}) + "\n"
+                       + json.dumps({"id": "g" * 32, "month": "2026-11", "day": "2026-11-05",
+                                     "provider": "openai", "computed_cost": 3.0}) + "\n")
+    assert led.replay_journal() is None
+    assert journal.stat().st_size == 0
+    assert led.monthly_spend_rows("2026-11")["openai"]["computed_cost"] == pytest.approx(3.0)
+
+
+def test_cycling_stream_finalizer_carries_the_request_payload():
+    src = (ROOT / "llmproxy" / "server.py").read_text()
+    assert "sent=upstream_payload" in src and "request_payload=sent" in src
+    assert "account_id=account_id,\n                    request_payload=upstream_payload," in src

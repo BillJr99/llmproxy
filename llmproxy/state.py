@@ -2207,24 +2207,38 @@ class BillingLedger:
 
         line = json.dumps({"id": uuid.uuid4().hex, "month": month, "day": day,
                            "provider": provider, **amounts}) + "\n"
-        with self._journal_locked(), open(self._journal, "a", encoding="utf-8") as fh:
-            fh.write(line)
+        with self._journal_locked(), open(self._journal, "a+b") as fh:
+            # A torn earlier append (ENOSPC, a crash mid-write) leaves no
+            # trailing newline; start this entry on its own line so it can
+            # never be glued onto the fragment and lost with it.
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    line = "\n" + line
+            fh.write(line.encode("utf-8"))
             fh.flush()
             os.fsync(fh.fileno())
 
-    def _journal_entries(self) -> list[dict]:
+    def _journal_entries(self, rejects: list | None = None) -> list[dict]:
+        """Parsed journal entries; lines that are not usable go to *rejects*."""
         import json
 
         if self._journal is None or not self._journal.exists():
             return []
         out = []
-        for raw in self._journal.read_text(encoding="utf-8").splitlines():
+        for raw in self._journal.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not raw.strip():
+                continue
             try:
                 entry = json.loads(raw)
             except ValueError:
-                continue  # a line torn by a crash mid-append
-            if isinstance(entry, dict) and entry.get("id"):
+                entry = None  # a line torn by a crash or a full disk mid-append
+            if (isinstance(entry, dict) and entry.get("id") and entry.get("month")
+                    and entry.get("provider")):
                 out.append(entry)
+            elif rejects is not None:
+                rejects.append(raw)
         return out
 
     def _applied_ids(self, ids: list[str]) -> set[str]:
@@ -2249,7 +2263,8 @@ class BillingLedger:
             if not self._journal.exists() or self._journal.stat().st_size == 0:
                 return None
             with self._journal_locked():
-                for entry in self._journal_entries():
+                rejects: list[str] = []
+                for entry in self._journal_entries(rejects):
                     conn = self._conn()
                     conn.execute("BEGIN IMMEDIATE")
                     try:
@@ -2265,13 +2280,19 @@ class BillingLedger:
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
+                if rejects:
+                    # Torn or malformed lines cannot be applied; keep them for
+                    # inspection rather than silently dropping them.
+                    with open(self._journal.with_name(self._journal.name + ".rejected"),
+                              "a", encoding="utf-8") as bad:
+                        bad.write("\n".join(rejects) + "\n")
                 with open(self._journal, "w", encoding="utf-8"):
                     pass
         except Exception as exc:  # noqa: BLE001 -- entries stay journaled and counted
             return f"{type(exc).__name__}: {exc}"
         return None
 
-    def _unreplayed(self, month: str) -> list[dict]:
+    def _journal_snapshot(self, month: str) -> list[dict]:
         if self._journal is None:
             return []
         try:
@@ -2280,11 +2301,28 @@ class BillingLedger:
         except OSError:
             pass
         with self._journal_locked():
-            entries = [e for e in self._journal_entries() if e.get("month") == month]
-        if not entries:
-            return []
-        applied = self._applied_ids([e["id"] for e in entries])
-        return [e for e in entries if e["id"] not in applied]
+            return [e for e in self._journal_entries() if e.get("month") == month]
+
+    def _read_with_journal(self, month: str, query):
+        """Run *query(conn)* and find unreplayed journal entries, consistently.
+
+        The journal is read first; then the totals and the applied ids are
+        read in one SQLite read transaction (one snapshot). An entry a sibling
+        replays before that snapshot is in the totals and in the applied set;
+        one replayed after it is in neither and is added from the journal. So
+        every journaled amount is counted exactly once, never missed.
+        """
+        entries = self._journal_snapshot(month)
+        conn = self._conn()
+        conn.execute("BEGIN")
+        try:
+            result = query(conn)
+            applied = self._applied_ids([e["id"] for e in entries]) if entries else set()
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        return result, [e for e in entries if e["id"] not in applied]
 
     def record_monthly_spend(
         self,
@@ -2324,12 +2362,12 @@ class BillingLedger:
             self._journal_append(month, provider, amounts, day)
 
     def monthly_spend_rows(self, month: str) -> dict[str, dict]:
-        rows = self._conn().execute(
+        rows, unreplayed = self._read_with_journal(month, lambda conn: conn.execute(
             "SELECT provider, computed_cost, conservative_cost, "
             "unpriced_requests, unpriced_tokens, updated_at "
             "FROM monthly_spend WHERE month = ?",
             (month,),
-        ).fetchall()
+        ).fetchall())
         out = {
             r["provider"]: {
                 "computed_cost": r["computed_cost"],
@@ -2340,7 +2378,7 @@ class BillingLedger:
             }
             for r in rows
         }
-        for e in self._unreplayed(month):
+        for e in unreplayed:
             row = out.setdefault(e["provider"], {
                 "computed_cost": 0.0, "conservative_cost": 0.0,
                 "unpriced_requests": 0, "unpriced_tokens": 0, "updated_at": time.time(),
@@ -2351,14 +2389,14 @@ class BillingLedger:
         return out
 
     def daily_spend_rows(self, month: str) -> dict[str, dict]:
-        rows = self._conn().execute(
+        rows, unreplayed = self._read_with_journal(month, lambda conn: conn.execute(
             "SELECT day, provider, computed_cost, conservative_cost, unpriced_requests, "
             "unpriced_tokens FROM daily_spend WHERE day LIKE ?", (f"{month}-%",),
-        ).fetchall()
+        ).fetchall())
         out: dict[str, dict] = {}
         for r in rows:
             out.setdefault(r["provider"], {})[r["day"]] = {k: r[k] for k in _AMOUNT_KEYS}
-        for e in self._unreplayed(month):
+        for e in unreplayed:
             if e.get("day"):
                 _add_amounts(out.setdefault(e["provider"], {}).setdefault(
                     e["day"], _zero_amounts()), e)
