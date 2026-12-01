@@ -2186,7 +2186,7 @@ class BillingLedger:
             conn.close()
             self._local.conn = None
 
-    # — pending-spend journal ————————————————————————————————————————————
+    # -- pending-spend journal --
 
     @contextlib.contextmanager
     def _journal_locked(self):
