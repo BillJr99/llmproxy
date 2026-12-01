@@ -8581,6 +8581,7 @@ def _proxy_cycling_streaming(
                 _translated_stream_response(
                     resp, outbound, inbound, provider_name, upstream_model, config,
                     prefix=b"".join(buffered), account_id=account_id,
+                    request_payload=upstream_payload,
                 ),
                 route_reason, provider_name, upstream_model, idx,
             )
@@ -8608,11 +8609,15 @@ def _proxy_cycling_streaming(
         meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
 
         def _finish(r=captured_resp, pn=captured_provider, um=captured_model,
-                    acct=account_id, tail=tail, meter=meter) -> None:
+                    acct=account_id, tail=tail, meter=meter,
+                    sent=upstream_payload) -> None:
             with contextlib.suppress(Exception):
                 r.close()
+            # The payload is passed explicitly: when the response is closed
+            # before its first read, no request context is left to size it.
             _record_stream_usage(pn, um, bytes(tail), config, account_id=acct,
-                                 streamed_output_tokens=meter.tokens)
+                                 streamed_output_tokens=meter.tokens,
+                                 request_payload=sent)
 
         finish = _OnceFinalizer(_finish)
 
