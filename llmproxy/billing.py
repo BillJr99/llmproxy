@@ -178,9 +178,59 @@ def evaluate_provider_budget(
     }
 
 
+def ledger_unavailable_status(
+    provider_name: str,
+    provider_cfg: dict | None,
+    reason: str,
+    *,
+    month: str | None = None,
+) -> dict:
+    """Budget status for a budgeted provider whose spend cannot be read: refused."""
+    cfg = provider_cfg if isinstance(provider_cfg, dict) else {}
+    limit = provider_monthly_budget(cfg)
+    return {
+        "provider": provider_name,
+        "month": month or current_month_utc(),
+        "spend_usd": None,
+        "computed_usd": None,
+        "conservative_unpriced_usd": None,
+        "reported_usd": None,
+        "unpriced_requests": None,
+        "unpriced_tokens": None,
+        "limit_usd": round(limit, 6) if limit is not None else None,
+        "warn_fraction": provider_budget_warn_fraction(cfg),
+        "percent": None,
+        "status": "unavailable",
+        "warning": False,
+        "exceeded": True,
+        "ledger_error": reason,
+    }
+
+
+def budget_refusal_status_code(status: dict) -> int:
+    """402 for a spent budget, 503 when the balance cannot be read at all."""
+    return 503 if status.get("status") == "unavailable" else 402
+
+
 def budget_exceeded_error_body(status: dict) -> dict:
-    """Return an OpenAI-style JSON error payload for HTTP 402 budget refusal."""
+    """Return an OpenAI-style JSON error payload for a budget refusal."""
     prov = status.get("provider", "unknown")
+    if status.get("status") == "unavailable":
+        return {
+            "error": {
+                "message": (
+                    f"Provider '{prov}' has a monthly budget, but llmproxy cannot read its "
+                    "month-to-date spend (billing ledger unavailable), so paid calls to it "
+                    "are refused rather than starting again from $0."
+                ),
+                "type": "budget_unavailable",
+                "param": None,
+                "code": "budget_ledger_unavailable",
+                "provider": prov,
+                "month": status.get("month", ""),
+                "limit_usd": status.get("limit_usd"),
+            },
+        }
     limit = status.get("limit_usd")
     spend = status.get("spend_usd", 0.0)
     month = status.get("month", "")

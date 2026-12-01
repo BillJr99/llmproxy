@@ -3542,8 +3542,10 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   directory (`LLMPROXY_STATE_DIR`, else beside `config.json`) for every worker
   count, one included, so it survives restarts and redeploys; it is never
   cleared by a restart or by `POST /v1/usage/reset`. If that file cannot be
-  opened, llmproxy logs an error and keeps spend in memory, which a restart
-  loses. When a provider reaches its limit, paid calls to it return HTTP `402`
+  opened or written, budgets fail closed: paid calls to every provider that has
+  a `monthly_budget_usd` get HTTP `503` (`budget_ledger_unavailable`) and
+  `GET /v1/budget` shows `status: "unavailable"` with the reason, while free,
+  local and unbudgeted providers keep working. When a provider reaches its limit, paid calls to it return HTTP `402`
   (`budget_exceeded`), virtual cycling and fusion (panel, judge and
   synthesizer) skip it and use candidates still within budget, and free or
   local routes keep working.
@@ -3582,8 +3584,16 @@ How spend is counted:
 - **Paid calls with no usage at all** (a stream without a usage chunk, a client
   that disconnected first, a `/v1/<subpath>` passthrough response) count as
   unpriced too, charged an estimate from the request size plus its output cap
-  (else 4,096 tokens) at the conservative rates or the model's own, whichever is
-  higher.
+  at the conservative rates or the model's own, whichever is higher. With no
+  output cap in the request the estimate assumes 4,096 output tokens: an
+  estimate, not an upper bound, so set `max_tokens` (or
+  `max_completion_tokens`) when that matters. The same applies to usage with
+  no input/output split (only a total, or all zeros), which is never priced
+  as $0.
+- **Every completed paid response counts**, including ones routing throws
+  away: an empty fusion panel answer, an unusable judge or synthesizer reply,
+  a cycling candidate that ignored a forced capability, and a budget-starved
+  reply retried with a larger token budget.
 - **Reseller routes** are never priced from a first-party `openai/...` or
   `anthropic/...` entry; without their own price they count as unpriced.
 

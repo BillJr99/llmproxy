@@ -928,7 +928,9 @@ def _is_paid_call(
 
 def _maybe_log_budget_alert(status: dict) -> None:
     """Log once per (month, provider, level) when a warn or hard budget threshold is reached."""
-    if status.get("exceeded"):
+    if status.get("status") == "unavailable":
+        level = "unavailable"
+    elif status.get("exceeded"):
         level = "exceeded"
     elif status.get("warning"):
         level = "warning"
@@ -939,7 +941,13 @@ def _maybe_log_budget_alert(status: dict) -> None:
         if key in _budget_alerted:
             return
         _budget_alerted.add(key)
-    if level == "exceeded":
+    if level == "unavailable":
+        logger.error(
+            "[budget] provider '%s' has a monthly budget but its spend ledger is "
+            "unavailable (%s); refusing its paid calls",
+            status["provider"], status.get("ledger_error"),
+        )
+    elif level == "exceeded":
         logger.warning(
             "[budget] provider '%s' exceeded monthly budget $%.2f (spend $%.4f for %s)",
             status["provider"], status["limit_usd"], status["spend_usd"], status["month"],
@@ -953,10 +961,25 @@ def _maybe_log_budget_alert(status: dict) -> None:
 
 
 def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dict | None:
-    """Evaluate budget status if *provider_cfg* defines monthly_budget_usd, else None."""
+    """Evaluate budget status if *provider_cfg* defines monthly_budget_usd, else None.
+
+    Fails closed: when the durable spend ledger could not be opened, or a read
+    of it fails, a budgeted provider reports ``status: "unavailable"`` with
+    ``exceeded`` set, so paid calls to it are refused instead of the budget
+    quietly restarting from $0. Unbudgeted providers are unaffected.
+    """
     if not isinstance(provider_cfg, dict) or provider_monthly_budget(provider_cfg) is None:
         return None
-    return _billing.evaluate_provider_budget(provider_name, provider_cfg, get_backend())
+    from . import state as _state
+    reason = _state.billing_unavailable_reason()
+    if reason is None:
+        try:
+            return _billing.evaluate_provider_budget(provider_name, provider_cfg, get_backend())
+        except Exception as exc:  # noqa: BLE001 -- an unreadable balance must refuse, not pass
+            reason = f"{type(exc).__name__}: {exc}"
+            logger.error("[budget] cannot read month-to-date spend for '%s' (%s); "
+                         "refusing its paid calls", provider_name, reason)
+    return _billing.ledger_unavailable_status(provider_name, provider_cfg, reason)
 
 
 def _enforce_provider_budget(
@@ -971,8 +994,35 @@ def _enforce_provider_budget(
     status = _check_provider_budget(provider_name, provider_cfg)
     if status is not None and status["exceeded"]:
         _maybe_log_budget_alert(status)
-        return _error_body_response(_billing.budget_exceeded_error_body(status), 402)
+        return _error_body_response(_billing.budget_exceeded_error_body(status),
+                                    _billing.budget_refusal_status_code(status))
     return None
+
+
+_USAGE_COUNTER_KEYS = ("prompt_tokens", "completion_tokens", "total_tokens",
+                       "input_tokens", "output_tokens", "reasoning_tokens",
+                       "cache_read_tokens", "cache_creation_tokens",
+                       "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
+def _usage_has_signal(usage: dict) -> bool:
+    """True when *usage* carries a positive token counter or a reported cost."""
+    if not isinstance(usage, dict):
+        return False
+    for k in ("cost", "total_cost", "cost_details"):
+        if usage.get(k) is not None:
+            return True
+    for k in _USAGE_COUNTER_KEYS:
+        v = usage.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return True
+    for k in ("completion_tokens_details", "prompt_tokens_details", "output_tokens_details"):
+        d = usage.get(k)
+        if isinstance(d, dict) and any(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in d.values()
+        ):
+            return True
+    return False
 
 
 def _record_usage(
@@ -1005,6 +1055,10 @@ def _record_usage(
     historical per-model accounting untouched.
     """
     key = _usage_key(provider_name, upstream_model, account_id)
+    if usage and not _usage_has_signal(usage):
+        # A usage block of zeros (some translated streams emit one) says
+        # nothing about cost; treat it as missing so a paid call is charged.
+        usage = None
 
     prompt = completion = total = 0
     cost = 0.0
@@ -1060,14 +1114,23 @@ def _record_usage(
         else:
             conservative = 0.0
         computed = cost if (source != "unknown" and cost > 0) else 0.0
-        get_backend().record_monthly_spend(
-            _billing.current_month_utc(),
-            provider_name,
-            computed_cost=computed,
-            conservative_cost=conservative,
-            unpriced_requests=1 if is_unpriced_paid else 0,
-            unpriced_tokens=unpriced_tokens if is_unpriced_paid else 0,
-        )
+        try:
+            get_backend().record_monthly_spend(
+                _billing.current_month_utc(),
+                provider_name,
+                computed_cost=computed,
+                conservative_cost=conservative,
+                unpriced_requests=1 if is_unpriced_paid else 0,
+                unpriced_tokens=unpriced_tokens if is_unpriced_paid else 0,
+            )
+        except Exception as exc:  # noqa: BLE001 -- lost spend must close budgets, not crash
+            from . import state as _state
+            _state.mark_billing_unavailable(f"{type(exc).__name__}: {exc}")
+            logger.error(
+                "[budget] could not record $%.6f of spend for '%s' (%s: %s); budgeted "
+                "paid calls are refused until llmproxy restarts with a working ledger",
+                computed + conservative, provider_name, type(exc).__name__, exc,
+            )
         b_status = _check_provider_budget(
             provider_name, prov_cfg if isinstance(prov_cfg, dict) else None,
         )
@@ -1115,6 +1178,37 @@ def _pricing_entry_for(provider_name: str, upstream_model: str):
         return lookup_pricing(provider_name, upstream_model, load_detailed_pricing_map())
     except Exception:  # noqa: BLE001
         return None
+
+
+def _charge_discarded_response(
+    provider_name: str,
+    upstream_model: str,
+    body,
+    config: dict | None,
+    *,
+    account_id: str | None = None,
+    request_payload: dict | None = None,
+) -> None:
+    """Charge a completed 2xx response that routing decided not to use.
+
+    Fusion rejecting an empty panel answer, a judge or synthesizer whose body is
+    unusable, a cycling candidate that ignored a forced capability, a
+    budget-starved reply that is retried with more room: each was a finished,
+    billed upstream call, so its spend is recorded before the next attempt is
+    budget-checked. A 200 that carries only an error object (some providers
+    report quota exhaustion that way) and no usage is not a billed completion
+    and is skipped.
+    """
+    usage = extract_usage(body)
+    if usage is None:
+        try:
+            obj = json.loads(body) if isinstance(body, (bytes, bytearray, str)) else body
+        except (TypeError, ValueError):
+            obj = None
+        if isinstance(obj, dict) and obj.get("error"):
+            return
+    _record_usage(provider_name, upstream_model, usage=usage, config=config,
+                  account_id=account_id, request_payload=request_payload)
 
 
 def _record_stream_usage(
@@ -5578,6 +5672,7 @@ def _translated_stream_response(
     prefix: bytes = b"",
     account_id: str | None = None,
     request_payload: dict | None = None,
+    usage_model: str | None = None,
 ) -> Response:
     """Pipe a *non-identity* upstream SSE stream through the dialect adapters.
 
@@ -5636,10 +5731,13 @@ def _translated_stream_response(
             ):
                 yield frame
         finally:
-            if config is not None and upstream_model:
+            # Spend is keyed by the model, or by the caller's accounting label
+            # (a passthrough routed by ?provider= with no model in the body).
+            record_model = upstream_model or usage_model or ""
+            if config is not None and record_model:
                 # No captured usage still closes the accounting: a paid stream
                 # that never sent a usage chunk is charged conservatively.
-                _record_usage(provider_name, upstream_model, usage=captured or None,
+                _record_usage(provider_name, record_model, usage=captured or None,
                               config=config, account_id=account_id,
                               count_request=bool(captured),
                               request_payload=request_payload)
@@ -5853,7 +5951,7 @@ def _proxy_streaming(
             return Response(content, status=upstream_resp.status_code, content_type=ct)
         return _translated_stream_response(
             upstream_resp, outbound, inbound, provider_name, upstream_model, config,
-            request_payload=payload,
+            request_payload=payload, usage_model=record_model,
         )
 
     # Identity fast path: raw passthrough. The upstream is opened *eagerly*, as
@@ -7434,6 +7532,8 @@ def _call_with_account_failover(
                 return resp, acct.id
             if _is_quota_error(200, resp.get_data()):
                 _record_quota_saturation(provider_name, bound, upstream_model, None)
+                _charge_discarded_response(provider_name, upstream_model, resp.get_data(),
+                                           config, account_id=acct.id, request_payload=payload)
                 continue
             return resp, acct.id  # unusable but not quota — let the caller decide
         if _is_quota_error(resp.status_code, resp.get_data()):
@@ -7514,6 +7614,10 @@ def _escalate_budget_if_starved(
             "retrying with a larger token budget (%s)",
             label, provider_name, upstream_payload.get("model"), new_budget,
         )
+        # The starved reply was a completed, billed call even though it is
+        # discarded for a retry with more room.
+        _charge_discarded_response(provider_name, upstream_payload.get("model") or "",
+                                   resp.get_data(), None, request_payload=payload)
         payload = bumped
         resp = _proxy_request(endpoint, provider_name, provider_cfg, payload, attempt_timeout)
     return resp
@@ -7749,7 +7853,7 @@ def _proxy_cycling_non_streaming(
                 budget_blocked.append(b_status)
                 logger.warning(
                     "  [%s] skipping %s/%s: monthly budget exceeded ($%.4f / $%.2f)",
-                    label, provider_name, upstream_model, b_status["spend_usd"], b_status["limit_usd"],
+                    label, provider_name, upstream_model, b_status["spend_usd"] or 0.0, b_status["limit_usd"] or 0.0,
                 )
                 continue
         # The first candidate always gets its attempt: an already-tight budget
@@ -7815,6 +7919,8 @@ def _proxy_cycling_non_streaming(
                 # fixes that, not demoting the provider's health.
                 _record_outcome(provider_name, upstream_model, True,
                                 latency_ms=_elapsed_ms, account_id=account_id)
+                _charge_discarded_response(provider_name, upstream_model, body, config,
+                                           account_id=account_id, request_payload=upstream_payload)
                 logger.warning(
                     "  [%s] %s/%s returned 200 but did not honor a forced capability, trying next",
                     label, provider_name, upstream_model,
@@ -7826,6 +7932,8 @@ def _proxy_cycling_non_streaming(
                 # body — cool it so the rotation is sticky across requests.
                 if _is_quota_error(200, body):
                     _record_quota_saturation(provider_name, provider_cfg, upstream_model, None)
+                _charge_discarded_response(provider_name, upstream_model, body, config,
+                                           account_id=account_id, request_payload=upstream_payload)
                 _record_outcome(provider_name, upstream_model, False,
                                 latency_ms=_elapsed_ms, account_id=account_id)
                 logger.warning(
@@ -7897,7 +8005,8 @@ def _proxy_cycling_non_streaming(
 
     if last is None:
         if budget_blocked:
-            return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]), 402)
+            return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]),
+                                        _billing.budget_refusal_status_code(budget_blocked[0]))
         return _error(f"No '{label}' models available.", status=503)
     if last.status_code < 400:
         # A 200 that failed a content check (a forced tool call that never came,
@@ -7972,7 +8081,7 @@ def _proxy_cycling_streaming(
                 budget_blocked.append(b_status)
                 logger.warning(
                     "  [%s] skipping %s/%s: monthly budget exceeded ($%.4f / $%.2f)",
-                    label, provider_name, upstream_model, b_status["spend_usd"], b_status["limit_usd"],
+                    label, provider_name, upstream_model, b_status["spend_usd"] or 0.0, b_status["limit_usd"] or 0.0,
                 )
                 continue
         # As on the non-streaming path, candidate 0 always gets its attempt.
@@ -8381,7 +8490,8 @@ def _proxy_cycling_streaming(
             _exhausted_pool_body(label, _attempted, _last_detail), 502
         )
     if budget_blocked:
-        return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]), 402)
+        return _error_body_response(_billing.budget_exceeded_error_body(budget_blocked[0]),
+                                    _billing.budget_refusal_status_code(budget_blocked[0]))
     return _error(f"All '{label}' model candidates failed or are unavailable.", status=503)
 
 
@@ -10992,6 +11102,10 @@ def _proxy_fusion(
                         used.append(key)
                         success.append((cand, body))
                         continue
+                    # Empty, but still a completed (billed) call: charge it
+                    # before a backfill candidate is budget-checked.
+                    _charge_discarded_response(pn, uid, body, config, account_id=acct,
+                                               request_payload={**stripped, "model": uid})
                     failed.append({"model": key, "reason": "empty response"})
                 else:
                     status = resp.status_code if resp is not None else "exception"
@@ -11054,6 +11168,9 @@ def _proxy_fusion(
             print(f"[server:_proxy_fusion:judge] {jpn}/{juid}: {e}")
             traceback.print_exc()
             continue
+        if jresp is not None and jresp.status_code < 400 and _response_unusable(jresp.get_data()):
+            _charge_discarded_response(jpn, juid, jresp.get_data(), config, account_id=jacct,
+                                       request_payload={"model": juid, "messages": jmsgs})
         if jresp is not None and jresp.status_code < 400 and not _response_unusable(jresp.get_data()):
             _record_usage(jpn, juid, usage=extract_usage(jresp.get_data()), config=config, account_id=jacct,
                           request_payload={"model": juid, "messages": jmsgs})
@@ -11146,6 +11263,9 @@ def _proxy_fusion(
             spn, spc, suid = cand
             synth_id = f"{spn}/{suid}"
             break
+        if r is not None and r.status_code < 400:
+            _charge_discarded_response(cpn, cuid, r.get_data(), config, account_id=a,
+                                       request_payload={**stripped, "model": cuid, "messages": smsgs})
         status = r.status_code if r is not None else "error"
         logger.warning("  [fusion] synth %s/%s -> %s, trying next", cpn, cuid, status)
 
@@ -11964,7 +12084,17 @@ def usage_stats() -> Response:
 @app.route("/budget", methods=["GET"])
 def budget_status() -> Response:
     """Report per-provider monthly budget status, spend, and warn/exceeded state."""
-    return jsonify(_billing.build_budget_report(load_config(), get_backend()))
+    from . import state as _state
+    reason = _state.billing_unavailable_reason()
+    config = load_config()
+    report = _billing.build_budget_report(config, get_backend())
+    if reason is not None:
+        report["ledger_error"] = reason
+        for name, pcfg in (config.get("providers") or {}).items():
+            if isinstance(pcfg, dict) and provider_monthly_budget(pcfg) is not None:
+                report["providers"][name] = _billing.ledger_unavailable_status(
+                    name, pcfg, reason, month=report["month"])
+    return jsonify(report)
 
 
 @app.route("/v1/billing", methods=["GET"])

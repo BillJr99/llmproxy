@@ -198,8 +198,8 @@ def _prepare_billing_ledger() -> str | None:
     Unlike the routing store this runs for every worker count, one included,
     and is never truncated: a monthly budget that forgets what was spent on
     every restart would let each redeploy spend the whole budget again.
-    Returns the path in use, or None when the file could not be opened (then
-    spend is kept in memory and the error says so).
+    Returns the path in use, or None when the file could not be opened; then
+    budgeted paid providers fail closed rather than restarting from $0.
     """
     from . import state
 
@@ -209,10 +209,13 @@ def _prepare_billing_ledger() -> str | None:
         state.configure_billing(db_path)
         return str(db_path)
     state.configure_billing(None)
+    state.mark_billing_unavailable(reason)
     logging.getLogger("llmproxy").error(
-        "The billing ledger at %s could not be opened: %s. Monthly budget spend "
-        "is kept in memory and resets on restart. Make that directory writable "
-        "by %s (or set LLMPROXY_STATE_DIR somewhere that is).",
+        "The billing ledger at %s could not be opened: %s. Paid calls to every "
+        "provider with a monthly_budget_usd are REFUSED (HTTP 503) until it can "
+        "be, because its month-to-date spend cannot be read; free, local and "
+        "unbudgeted providers keep working. Make that directory writable by %s "
+        "(or set LLMPROXY_STATE_DIR somewhere that is).",
         db_path, reason, _describe_process_identity(),
     )
     return None
