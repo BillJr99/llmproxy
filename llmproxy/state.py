@@ -34,6 +34,9 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import logging
+import math
+import re
 import threading
 import time
 from collections import deque
@@ -52,6 +55,33 @@ def _zero_amounts() -> dict:
 def _add_amounts(row: dict, amounts: dict) -> None:
     for k in _AMOUNT_KEYS:
         row[k] = (row.get(k) or 0) + (amounts.get(k) or 0)
+
+
+@contextlib.contextmanager
+def _bounded_wait(ledger, busy_ms: int | None):
+    """Temporarily shorten this thread's SQLite busy timeout on *ledger*."""
+    conn = None
+    if busy_ms is not None:
+        with contextlib.suppress(Exception):
+            conn = ledger._conn()
+            conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+    try:
+        yield
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.execute(f"PRAGMA busy_timeout={int(BILLING_BUSY_TIMEOUT_S * 1000)}")
+
+
+def _bucket_day_for(month: str, day: str | None) -> str | None:
+    """The day bucket for spend in *month*: the given day, else today, if in that month.
+
+    A day outside the month (a caller that named a month but no day, near a
+    month boundary) gets no day bucket; that spend still counts in the month
+    total, where reconciliation treats it as uncovered.
+    """
+    day = day or utc_day()
+    return day if isinstance(day, str) and day.startswith(month + "-") else None
 
 
 def utc_day(ts: float | None = None) -> str:
@@ -305,6 +335,10 @@ class InMemoryState:
         self._pending_spend: dict[tuple[str, str, str], dict] = {}
         self._inflight_spend: list[dict] = []
         self._ledger_write_error: str | None = None
+        # One flush at a time: the error is cleared only by a flush that holds
+        # this lock and has made every held amount durable, so a second flush
+        # can never report success while the first one's retry is undecided.
+        self._flush_lock = threading.Lock()
         # Day buckets and per-day provider reports, for the in-memory case.
         self._daily_spend: dict[tuple[str, str], dict] = {}
         self._reported_days: dict[tuple[str, str], dict] = {}
@@ -479,7 +513,7 @@ class InMemoryState:
         unpriced_tokens: int = 0,
         day: str | None = None,
     ) -> None:
-        day = day or utc_day()
+        day = _bucket_day_for(month, day)
         amounts = {
             "computed_cost": max(0.0, float(computed_cost)),
             "conservative_cost": max(0.0, float(conservative_cost)),
@@ -501,48 +535,61 @@ class InMemoryState:
             row["computed_cost"] = round(row["computed_cost"], 10)
             row["conservative_cost"] = round(row["conservative_cost"], 10)
             row["updated_at"] = now
-            _add_amounts(self._daily_spend.setdefault((day, provider), _zero_amounts()),
-                         amounts)
+            if day is not None:
+                _add_amounts(self._daily_spend.setdefault((day, provider), _zero_amounts()),
+                             amounts)
 
-    def flush_pending_spend(self) -> str | None:
-        """Write held spend to the ledger; return the error if it still fails.
+    def flush_pending_spend(self, *, busy_ms: int | None = None,
+                            wait_s: float | None = None) -> str | None:
+        """Write held spend to the ledger; return why it is not all durable yet.
 
-        Never raises. The held amounts are taken out under the lock and written
-        without it, so a write waiting on a busy database never blocks budget
-        reads in this worker; while in flight they stay visible to reads (a
-        read may briefly count one twice, never miss it). A failed amount goes
-        back to the pending map, so nothing is lost or written twice.
+        Never raises. The held amounts are taken out under the billing lock and
+        written without it, so a write waiting on a busy database never blocks
+        budget reads in this worker; while in flight they stay visible to reads
+        (a read may briefly count one twice, never miss it). A failed amount
+        goes back to the pending map, so nothing is lost or written twice.
+
+        Flushes are serialized. A budget check passes *wait_s* and *busy_ms* so
+        it waits about a second for a flush already running and for a busy
+        database, then reports the spend as not yet durable (and refuses)
+        instead of stalling the request for the full busy timeout.
         """
         ledger = self._billing_ledger
         if ledger is None:
             return None
-        replay = getattr(ledger, "replay_journal", None)
-        if callable(replay):
-            replay()  # journaled spend is durable and counted; this only applies it
-        with self._billing_lock:
-            if not self._pending_spend:
-                self._ledger_write_error = None
-                return None
-            batch = self._pending_spend
-            self._pending_spend = {}
-            self._inflight_spend.append(batch)
-        error = None
-        failed: dict = {}
-        for key, amt in batch.items():
-            if error is not None:
-                failed[key] = amt
-                continue
-            try:
-                ledger.record_monthly_spend(key[0], key[1], day=key[2], **amt)
-            except Exception as exc:  # noqa: BLE001 -- held and retried, never lost
-                error = f"{type(exc).__name__}: {exc}"
-                failed[key] = amt
-        with self._billing_lock:
-            self._inflight_spend.remove(batch)
-            for key, amt in failed.items():
-                _add_amounts(self._pending_spend.setdefault(key, _zero_amounts()), amt)
-            self._ledger_write_error = error
-        return error
+        if not self._flush_lock.acquire(timeout=-1 if wait_s is None else wait_s):
+            return self._ledger_write_error or "a spend write is still in progress"
+        try:
+            replay = getattr(ledger, "replay_journal", None)
+            if callable(replay):
+                replay(busy_ms=busy_ms)  # journaled spend is durable and counted already
+            with self._billing_lock:
+                if not self._pending_spend:
+                    self._ledger_write_error = None
+                    return None
+                batch = self._pending_spend
+                self._pending_spend = {}
+                self._inflight_spend.append(batch)
+            error = None
+            failed: dict = {}
+            with _bounded_wait(ledger, busy_ms):
+                for key, amt in batch.items():
+                    if error is not None:
+                        failed[key] = amt
+                        continue
+                    try:
+                        ledger.record_monthly_spend(key[0], key[1], day=key[2], **amt)
+                    except Exception as exc:  # noqa: BLE001 -- held and retried, never lost
+                        error = f"{type(exc).__name__}: {exc}"
+                        failed[key] = amt
+            with self._billing_lock:
+                self._inflight_spend.remove(batch)
+                for key, amt in failed.items():
+                    _add_amounts(self._pending_spend.setdefault(key, _zero_amounts()), amt)
+                self._ledger_write_error = error if self._pending_spend else None
+            return self._ledger_write_error
+        finally:
+            self._flush_lock.release()
 
     @property
     def ledger_write_error(self) -> str | None:
@@ -577,7 +624,7 @@ class InMemoryState:
             held = self._held_amounts()
             rows = self._billing_ledger.daily_spend_rows(month)
             for (_m, prov, day), amt in held:
-                if day.startswith(month):
+                if day and day.startswith(month):
                     _add_amounts(rows.setdefault(prov, {}).setdefault(day, _zero_amounts()),
                                  amt)
             return rows
@@ -596,6 +643,9 @@ class InMemoryState:
                                                       fetched_at=fetched_at)
             return
         with self._billing_lock:
+            prev = self._reported_days.get((month, provider))
+            if prev is not None and prev["fetched_at"] > float(fetched_at):
+                return  # an older poll finishing late never replaces a newer report
             self._reported_days[(month, provider)] = {
                 "fetched_at": float(fetched_at),
                 "days": {d: float(v) for d, v in (days or {}).items()},
@@ -2234,8 +2284,7 @@ class BillingLedger:
                 entry = json.loads(raw)
             except ValueError:
                 entry = None  # a line torn by a crash or a full disk mid-append
-            if (isinstance(entry, dict) and entry.get("id") and entry.get("month")
-                    and entry.get("provider")):
+            if _valid_journal_entry(entry):
                 out.append(entry)
             elif rejects is not None:
                 rejects.append(raw)
@@ -2250,12 +2299,49 @@ class BillingLedger:
                 f"SELECT id FROM pending_applied WHERE id IN ({marks})", chunk).fetchall())
         return found
 
-    def replay_journal(self) -> str | None:
+    @property
+    def rejected_path(self):
+        if self._journal is None:
+            return None
+        return self._journal.with_name(self._journal.name + ".rejected")
+
+    def unresolved_reason(self) -> str | None:
+        """Why budgeted spend cannot be fully known from the ledger, or None.
+
+        Journal records that cannot be applied (torn, malformed, a bad amount)
+        stand for spend whose size is unknown. They are archived to
+        ``billing.db.pending.rejected`` and budgeted providers stay refused
+        until an operator has accounted for them and removed that file.
+        """
+        if self._journal is None:
+            return None
+        rej = self.rejected_path
+        try:
+            if rej.exists() and rej.stat().st_size > 0:
+                return (f"unresolved spend records in {rej}: check them, record their "
+                        "spend if real, then remove the file to reopen budgeted providers")
+            if self._journal.exists() and self._journal.stat().st_size > 0:
+                rejects: list[str] = []
+                with self._journal_locked():
+                    self._journal_entries(rejects)
+                if rejects:
+                    return f"unreadable spend records in {self._journal}"
+        except OSError as exc:
+            return f"cannot check the spend journal: {type(exc).__name__}: {exc}"
+        return None
+
+    def replay_journal(self, busy_ms: int | None = None) -> str | None:
         """Apply journaled spend to SQLite exactly once; return an error if any.
 
-        Each entry is applied in its own transaction together with its id in
-        ``pending_applied``, so a crash or a racing worker can never apply it
-        twice. The journal is emptied once every entry is applied.
+        The journal is read under its file lock, but the SQLite writes happen
+        without it (a writer waiting on a busy database must not block budget
+        reads, which need the same lock). Each entry is applied in its own
+        transaction with its id in ``pending_applied``, so a crash or a racing
+        worker can never apply it twice. The journal is then compacted under
+        the lock: applied entries leave it, entries that arrived meanwhile stay,
+        and records that cannot be applied move to the ``.rejected`` file, which
+        keeps budgeted providers refused until an operator clears it.
+        *busy_ms* bounds how long each write waits on a busy database.
         """
         if self._journal is None:
             return None
@@ -2263,9 +2349,12 @@ class BillingLedger:
             if not self._journal.exists() or self._journal.stat().st_size == 0:
                 return None
             with self._journal_locked():
-                rejects: list[str] = []
-                for entry in self._journal_entries(rejects):
-                    conn = self._conn()
+                entries = self._journal_entries()
+            conn = self._conn()
+            if busy_ms is not None:
+                conn.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+            try:
+                for entry in entries:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         cur = conn.execute(
@@ -2280,14 +2369,26 @@ class BillingLedger:
                     except Exception:
                         conn.execute("ROLLBACK")
                         raise
+            finally:
+                if busy_ms is not None:
+                    conn.execute(
+                        f"PRAGMA busy_timeout={int(BILLING_BUSY_TIMEOUT_S * 1000)}")
+            with self._journal_locked():
+                rejects: list[str] = []
+                current = self._journal_entries(rejects)
+                applied = self._applied_ids([e["id"] for e in current]) if current else set()
+                keep = [e for e in current if e["id"] not in applied]
                 if rejects:
-                    # Torn or malformed lines cannot be applied; keep them for
-                    # inspection rather than silently dropping them.
-                    with open(self._journal.with_name(self._journal.name + ".rejected"),
-                              "a", encoding="utf-8") as bad:
+                    with open(self.rejected_path, "a", encoding="utf-8") as bad:
                         bad.write("\n".join(rejects) + "\n")
-                with open(self._journal, "w", encoding="utf-8"):
-                    pass
+                    logging.getLogger("llmproxy").error(
+                        "[budget] %d spend journal record(s) could not be applied and were "
+                        "moved to %s; budgeted providers are refused until they are checked "
+                        "and that file is removed", len(rejects), self.rejected_path)
+                import json as _json
+                with open(self._journal, "w", encoding="utf-8") as fh:
+                    for e in keep:
+                        fh.write(_json.dumps(e) + "\n")
         except Exception as exc:  # noqa: BLE001 -- entries stay journaled and counted
             return f"{type(exc).__name__}: {exc}"
         return None
@@ -2342,7 +2443,7 @@ class BillingLedger:
         then holds the amount in memory and refuses budgeted calls until it is
         saved).
         """
-        day = day or utc_day()
+        day = _bucket_day_for(month, day)
         amounts = {
             "computed_cost": max(0.0, float(computed_cost)),
             "conservative_cost": max(0.0, float(conservative_cost)),
@@ -2352,10 +2453,10 @@ class BillingLedger:
         if self._journal is not None:
             self.replay_journal()
         try:
-            self._write_many([
-                (_SPEND_UPSERT_SQL, _spend_params(month, provider, amounts)),
-                (_DAILY_UPSERT_SQL, _daily_params(day, provider, amounts)),
-            ])
+            stmts = [(_SPEND_UPSERT_SQL, _spend_params(month, provider, amounts))]
+            if day is not None:
+                stmts.append((_DAILY_UPSERT_SQL, _daily_params(day, provider, amounts)))
+            self._write_many(stmts)
         except Exception:
             if self._journal is None:
                 raise
@@ -2404,16 +2505,30 @@ class BillingLedger:
 
     def upsert_reported_days(self, month: str, provider: str, days: dict,
                              *, fetched_at: float) -> None:
-        stmts = [
-            ("DELETE FROM reported_day WHERE month = ? AND provider = ?", (month, provider)),
-            ("INSERT INTO reported_meta(month, provider, fetched_at) VALUES(?, ?, ?) "
-             "ON CONFLICT(month, provider) DO UPDATE SET fetched_at = excluded.fetched_at",
-             (month, provider, float(fetched_at))),
-        ]
-        for day, amount in (days or {}).items():
-            stmts.append(("INSERT INTO reported_day(month, provider, day, amount) "
-                          "VALUES(?, ?, ?, ?)", (month, provider, day, float(amount))))
-        self._write_many(stmts)
+        # One transaction, and only if this poll started after the stored one:
+        # a slow older poll must never overwrite a newer report.
+        conn = self._conn()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT fetched_at FROM reported_meta WHERE month = ? AND provider = ?",
+                (month, provider)).fetchone()
+            if row is not None and float(row[0]) > float(fetched_at):
+                conn.execute("ROLLBACK")
+                return
+            conn.execute("DELETE FROM reported_day WHERE month = ? AND provider = ?",
+                         (month, provider))
+            conn.execute(
+                "INSERT INTO reported_meta(month, provider, fetched_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(month, provider) DO UPDATE SET fetched_at = excluded.fetched_at",
+                (month, provider, float(fetched_at)))
+            for day, amount in (days or {}).items():
+                conn.execute("INSERT INTO reported_day(month, provider, day, amount) "
+                             "VALUES(?, ?, ?, ?)", (month, provider, day, float(amount)))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     def reported_day_rows(self, month: str) -> dict[str, dict]:
         conn = self._conn()
@@ -2494,6 +2609,38 @@ class _BoundBillingLedger(BillingLedger):
 
 
 BILLING_BUSY_TIMEOUT_S = 30.0
+# Retries made from a budget check wait at most this long on a busy database,
+# so a stalled writer delays an admission decision by about a second, not 30.
+BILLING_CHECK_BUSY_MS = 1000
+
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_DAY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+
+def _valid_journal_entry(entry) -> bool:
+    """A journal record that can be applied as it stands (every field checked)."""
+    if not isinstance(entry, dict):
+        return False
+    eid, month, prov, day = (entry.get("id"), entry.get("month"),
+                             entry.get("provider"), entry.get("day"))
+    if not (isinstance(eid, str) and 0 < len(eid) <= 64):
+        return False
+    if not (isinstance(month, str) and _MONTH_RE.match(month)):
+        return False
+    if not (isinstance(prov, str) and prov.strip() and len(prov) <= 200):
+        return False
+    if day is not None and not (isinstance(day, str) and _DAY_RE.match(day)
+                                and day.startswith(month)):
+        return False
+    for k in ("computed_cost", "conservative_cost"):
+        v = entry.get(k, 0.0)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            return False
+    for k in ("unpriced_requests", "unpriced_tokens"):
+        v = entry.get(k, 0)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return False
+    return True
 
 _SPEND_UPSERT_SQL = (
     "INSERT INTO monthly_spend("

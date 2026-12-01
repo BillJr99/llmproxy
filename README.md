@@ -3549,9 +3549,15 @@ or the admin UI/API; omitted fields leave defaults unlimited):
   example a busy database) is appended to an fsync'd journal beside it,
   `billing.db.pending`, which every worker counts in its budget checks and
   which is replayed into the database exactly once (each entry has an id) as
-  soon as writes succeed again, and on startup. Only if the journal cannot be
-  written either is the amount held in memory; budgeted calls are then refused
-  until it is saved, and reopen as soon as it is. Nothing latches until a
+  soon as writes succeed again, and on startup. A journal record that cannot
+  be applied (torn by a crash, or with a malformed field or amount) is moved
+  to `billing.db.pending.rejected`, logged, and keeps budgeted providers
+  refused (`/v1/budget` shows `status: "unavailable"` with the file name)
+  until an operator has checked it, recorded its spend if it was real, and
+  removed the file. Only if the journal cannot be written either is the amount
+  held in memory; budgeted calls are then refused until it is saved, and
+  reopen as soon as it is. A budget check waits at most about a second for a
+  busy database before refusing. Nothing latches until a
   restart. Each further paid attempt in one request (a fusion account
   rotation, a retry with a larger token budget) re-checks the budget first. When a provider reaches its limit, paid calls to it return HTTP `402`
   (`budget_exceeded`), virtual cycling and fusion (panel, judge and
@@ -3599,7 +3605,8 @@ How spend is counted:
   (or of a response body that came back without usage) at three characters a
   token and at least one token per delta, plus 25% and 256 tokens for unseen
   tokens such as hidden reasoning, capped by `max_tokens`. When nothing could
-  be measured it is the request's `max_tokens` in full, else 4,096. A priced
+  be measured (a stream closed before any of its body was read, a body of an
+  unknown shape) it is the request's `max_tokens` in full, else 4,096. A priced
   model is charged its own list rates (its long-context tier when the input is
   that large) times 1.25, so the estimate is at most 1.25x the list price of a
   call of that size; only a model with no known price uses the conservative
@@ -3610,14 +3617,18 @@ How spend is counted:
   counted as requests and charged only if their response reports usage.
 - **Provider reports replace estimates, day by day.** Local spend is kept in
   UTC day buckets, the unit both cost reports use, and each poll stores the
-  report's per-day totals with the time the poll started. A day the report has
-  had 24 hours after its end to settle counts the larger of the provider's
-  figure and llmproxy's priced spend for that day, so estimates for it are
-  replaced by the real bill. Any other day (today, yesterday, a report still
-  catching up) counts the larger of the provider's figure and all of
-  llmproxy's spend for it, estimates included: a lagging report never drops
-  spend, and a charge in both is counted once. Spend llmproxy priced from real
-  usage is always a floor.
+  report's per-day buckets with the time the poll started (a slower, older
+  poll never replaces a newer one). Only a day the report lists explicitly is
+  covered; a day it omits is unknown and keeps llmproxy's own spend. A covered
+  day that has had 24 hours after its end to settle counts the larger of the
+  provider's figure and llmproxy's priced spend for that day, so estimates for
+  it are replaced by the real bill. Any other covered day counts the larger of
+  the provider's figure and all of llmproxy's spend for it, estimates
+  included. Because the report is organization-wide and cannot be split by
+  caller, a covered day is treated as overlapping llmproxy's own spend: the
+  larger figure counts, never the sum. That never drops llmproxy's own spend;
+  it can only under-count other organization spend the report has not caught
+  up with. Spend llmproxy priced from real usage is always a floor.
 - **Every completed paid response counts**, including ones routing throws
   away: an empty fusion panel answer, an unusable judge or synthesizer reply,
   a cycling candidate that ignored a forced capability, and a budget-starved

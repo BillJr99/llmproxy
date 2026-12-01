@@ -960,6 +960,27 @@ def _maybe_log_budget_alert(status: dict) -> None:
         )
 
 
+def _ledger_admission_problem(backend) -> str | None:
+    """Why the durable balance cannot be trusted right now, or None.
+
+    Retries held spend first (bounded to about a second each for a running
+    flush and a busy database), then checks for spend records that could not
+    be applied. Either one keeps budgeted providers refused.
+    """
+    from . import state as _state
+
+    flush = getattr(backend, "flush_pending_spend", None)
+    if callable(flush):
+        pending_error = flush(busy_ms=_state.BILLING_CHECK_BUSY_MS, wait_s=1.0)
+        if pending_error is not None:
+            return f"spend not yet saved: {pending_error}"
+    ledger = getattr(backend, "billing_ledger", None)
+    unresolved = getattr(ledger, "unresolved_reason", None)
+    if callable(unresolved):
+        return unresolved()
+    return None
+
+
 def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dict | None:
     """Evaluate budget status if *provider_cfg* defines monthly_budget_usd, else None.
 
@@ -979,10 +1000,7 @@ def _check_provider_budget(provider_name: str, provider_cfg: dict | None) -> dic
         # Spend a busy ledger could not take yet is retried here. While that
         # write still fails the balance is not durable, so the budget refuses;
         # the first flush that succeeds reopens it (nothing latches).
-        flush = getattr(backend, "flush_pending_spend", None)
-        pending_error = flush() if callable(flush) else None
-        if pending_error is not None:
-            reason = f"spend not yet saved: {pending_error}"
+        reason = _ledger_admission_problem(backend)
     if reason is None:
         try:
             return _billing.evaluate_provider_budget(provider_name, provider_cfg, get_backend())
@@ -1132,10 +1150,15 @@ def _record_usage(
         else:
             conservative = 0.0
         computed = cost if (source != "unknown" and cost > 0) else 0.0
+        # Month and UTC day from one clock reading, so a call at midnight on
+        # the last day of a month never lands in one month and the next day.
+        from . import state as _state
+        spend_ts = time.time()
         try:
             get_backend().record_monthly_spend(
-                _billing.current_month_utc(),
+                _billing.current_month_utc(spend_ts),
                 provider_name,
+                day=_state.utc_day(spend_ts),
                 computed_cost=computed,
                 conservative_cost=conservative,
                 unpriced_requests=1 if is_unpriced_paid else 0,
@@ -5734,9 +5757,11 @@ class _DeltaMeter:
     def __init__(self) -> None:
         self.deltas = 0
         self.chars = 0
+        self.observed = False  # any body seen at all; unseen is not a measured zero
         self._buf = b""
 
     def feed_chunk(self, chunk: dict) -> None:
+        self.observed = True
         choices = chunk.get("choices") if isinstance(chunk, dict) else None
         if isinstance(choices, list) and choices:
             self.deltas += 1
@@ -5745,6 +5770,8 @@ class _DeltaMeter:
                     self.chars += _billing._choice_text_len(ch)
 
     def feed_bytes(self, data: bytes) -> None:
+        if data:
+            self.observed = True
         self._buf += data
         if len(self._buf) > 4 * 1024 * 1024:  # a runaway line: keep counting by bytes
             self.chars += len(self._buf) // 2
@@ -5779,7 +5806,15 @@ class _DeltaMeter:
                         self.chars += len(t)
 
     @property
-    def tokens(self) -> int:
+    def tokens(self) -> int | None:
+        """Output tokens relayed, or None when no stream body was seen at all.
+
+        None makes the estimate use the request's ``max_tokens`` (or the
+        default), as for any unobserved output, instead of pricing a stream
+        closed before its first read as a measured zero.
+        """
+        if not self.observed:
+            return None
         return _billing.output_tokens_from_chars(self.chars, self.deltas)
 
 
@@ -12347,11 +12382,7 @@ def budget_status() -> Response:
     """Report per-provider monthly budget status, spend, and warn/exceeded state."""
     from . import state as _state
     backend = get_backend()
-    reason = _state.billing_unavailable_reason()
-    flush = getattr(backend, "flush_pending_spend", None)
-    pending_error = flush() if callable(flush) else None
-    if reason is None and pending_error is not None:
-        reason = f"spend not yet saved: {pending_error}"
+    reason = _state.billing_unavailable_reason() or _ledger_admission_problem(backend)
     config = load_config()
     report = _billing.build_budget_report(config, get_backend())
     if reason is not None:
