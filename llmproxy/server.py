@@ -5169,6 +5169,13 @@ def _infer_local_reasoning_level(model_id: str) -> str:
     return _infer_reasoning_level(model_id)
 
 
+def _advertise_model_context(model: dict) -> None:
+    input_limit = model.get("max_input_tokens")
+    if type(input_limit) is int or (type(input_limit) is float and math.isfinite(input_limit)):
+        model.setdefault("context_length", input_limit)
+        model.setdefault("max_model_len", input_limit)
+
+
 @app.route("/v1/models", methods=["GET"])
 @app.route("/models", methods=["GET"])
 def list_models() -> Response:
@@ -5526,6 +5533,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
     # Internal state (route cache, frozensets) stays canonical; only the
     # outbound `id` and `name` fields are rewritten here.
     for model in full_list:
+        _advertise_model_context(model)
         if _is_virtual_model(model["id"]):
             model["name"] = _virtual_display_name(model["id"])
             model["id"] = _display_id(model["id"])
@@ -5626,6 +5634,7 @@ def get_model(model_id: str) -> Response:
             if params:
                 m["supported_parameters"] = params
                 _advertise_reasoning(m, params)
+            _advertise_model_context(m)
             return jsonify(m)
 
     # The model passed the filter check but was not returned by the upstream
