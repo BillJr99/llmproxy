@@ -96,6 +96,47 @@ def test_models_rechecks_disk_before_no_providers_warning(server, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+def test_model_context_limit_aliases(client, server, monkeypatch, detail):
+    upstream = [
+        {"id": "input-limit", "max_input_tokens": 1_000_000, "max_tokens": 128_000},
+        {"id": "no-input-limit", "max_tokens": 32_000},
+        {"id": "with-context", "max_input_tokens": 100_000, "context_length": 80_000},
+        {"id": "with-model-len", "max_input_tokens": 100_000, "max_model_len": 64_000},
+        {"id": "boolean-input-limit", "max_input_tokens": True},
+    ]
+
+    class CatalogResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": upstream}
+
+    monkeypatch.setattr(server.requests, "get", lambda *args, **kwargs: CatalogResponse())
+    response = client.get("/v1/models")
+    assert response.status_code == 200
+    rows = {m["id"]: m for m in response.get_json()["data"]}
+    ids = [f"fakeprov__{model['id']}" for model in upstream]
+    if detail:
+        for model_id in ids:
+            response = client.get(f"/v1/models/{model_id}")
+            assert response.status_code == 200
+            rows[model_id] = response.get_json()
+
+    limits = [
+        {"context_length": 1_000_000, "max_model_len": 1_000_000},
+        {},
+        {"context_length": 80_000, "max_model_len": 100_000},
+        {"context_length": 100_000, "max_model_len": 64_000},
+        {},
+    ]
+    keys = ("max_input_tokens", "max_tokens", "context_length", "max_model_len")
+    for model, model_id, aliases in zip(upstream, ids, limits, strict=True):
+        expected = {key: model[key] for key in keys if key in model} | aliases
+        assert {key: rows[model_id][key] for key in keys if key in rows[model_id]} == expected
+
+
 def test_unknown_model_returns_4xx(client):
     """Posting to chat completions with an unknown model should not 500."""
     resp = client.post("/v1/chat/completions", json={
