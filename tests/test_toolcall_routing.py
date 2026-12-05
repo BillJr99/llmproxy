@@ -147,6 +147,61 @@ def test_nonstream_invalid_twice_fails_over(server, monkeypatch):
     assert "failover#1" in reason
 
 
+def test_nonstream_no_same_route_retry_after_a_failover(server, monkeypatch):
+    """A candidate reached by failover is never retried in place.
+
+    m1 misses a forced tool call (the existing capability failover); m2 then
+    returns an invalid call. m2 must be tried exactly once: the walk is
+    already a failover, so a same-route retry would hit one upstream twice.
+    """
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(payload["model"])
+        if payload["model"] == "m1":
+            return Response(_completion("no call"), status=200, content_type="application/json")
+        return Response(_completion(tool_args="{}"), status=200, content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    forced = {**PAYLOAD, "tool_choice": "required"}
+    resp = server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, forced, 5)
+    assert calls == ["m1", "m2"]
+    assert resp.status_code == 200
+
+
+def test_nonstream_failover_target_invalid_moves_on_without_retry(server, monkeypatch):
+    three = CANDS + [("p3", {"base_url": "http://p3.example/v1", "api_key": "k"}, "m3")]
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(payload["model"])
+        if payload["model"] == "m1":
+            return Response(b'{"error": "boom"}', status=500, content_type="application/json")
+        if payload["model"] == "m2":
+            return Response(_completion(tool_args="{}"), status=200, content_type="application/json")
+        return Response(_completion(tool_args='{"command": "ls"}'), status=200,
+                        content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    server._proxy_cycling_non_streaming("chat/completions", "t", three, PAYLOAD, 5)
+    assert calls == ["m1", "m2", "m3"]
+
+
+def test_stream_no_same_route_retry_after_a_failover(server, monkeypatch):
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        if "p1" in url:
+            return FakeStreamResp([b'data: {"error":{"message":"down"}}\n\n'])
+        return FakeStreamResp(_tool_stream(["{}"]))
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    resp, _body, _reason = _run_stream(server)
+    assert [("p1" in u) for u in posts] == [True, False]
+    assert resp.status_code == 200
+
+
 def test_nonstream_last_candidate_invalid_is_returned(server, monkeypatch):
     def fake(endpoint, pn, cfg, payload, timeout, **kw):
         return Response(_completion(tool_args="{}"), status=200, content_type="application/json")
