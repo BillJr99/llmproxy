@@ -1198,11 +1198,10 @@ def test_stream_finish_then_silent_real_socket_request_ends(server, monkeypatch)
     monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
     frames = _tool_stream(['{"command": "ls"}'])[:-1]  # no [DONE], socket stays open
     upstream = _SilentSSEServer(frames)
-    real_get = requests.Session.request
+    session = requests.Session()
 
     def fake_post(url, **kw):
-        session = requests.Session()
-        return real_get(session, "GET", upstream.url, stream=True, timeout=30)
+        return session.get(upstream.url, stream=True, timeout=30)
 
     monkeypatch.setattr(server.requests, "post", fake_post)
     result = {}
@@ -1219,6 +1218,7 @@ def test_stream_finish_then_silent_real_socket_request_ends(server, monkeypatch)
     finally:
         upstream.shutdown()
         worker.join(5)
+        session.close()
     assert time.monotonic() - started < 6
     _resp, body, _reason = result["out"]
     assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
@@ -1227,14 +1227,14 @@ def test_stream_finish_then_silent_real_socket_request_ends(server, monkeypatch)
 # codex3 3: grace is cancelled when another choice opens
 
 def test_hold_grace_cleared_when_another_choice_opens(server, monkeypatch):
-    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 1.0)
 
     def upstream():
         yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
         yield _delta_frame({}, "tool_calls")
         yield _choice_frame(1, {"role": "assistant", "tool_calls": [
             {"index": 0, "id": "c2", "type": "function", "function": {"name": "bash", "arguments": ""}}]})
-        time.sleep(0.6)
+        time.sleep(1.5)
         yield _choice_frame(1, {"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "pwd"}'}}]})
         yield _choice_frame(1, {}, "tool_calls")
         yield DONE
@@ -1290,7 +1290,9 @@ def test_hold_grace_drain_honors_byte_cap(server, monkeypatch):
     start_len = len(buffered)
     cap = start_bytes + 3 * len(usage)
     reader = server._PrefetchIter(upstream())
-    time.sleep(0.3)  # the helper has queued everything
+    waited = time.monotonic() + 5
+    while reader._q.qsize() < 10 and time.monotonic() < waited:
+        time.sleep(0.01)  # let the helper queue well past the cap
     decision, detail, rest = server._hold_tool_stream(
         reader, buffered, get_outbound(None), max_bytes=cap, max_seconds=5,
     )
@@ -1318,3 +1320,52 @@ def test_stream_n2_second_choice_reaches_client(server, monkeypatch):
     monkeypatch.setattr(server.requests, "post", lambda url, **kw: Lazy([]))
     _resp, body, _reason = _run_stream(server, cands=CANDS[:1], payload=dict(PAYLOAD, n=2))
     assert b"pwd" in body
+
+
+# review3 follow-up: an upstream that ignores n=2 and leaves the socket open ends
+# at the hold deadline as complete, so the relay never waits on the socket
+
+def test_hold_deadline_complete_when_upstream_ignores_n(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
+    release = threading.Event()
+
+    def upstream():
+        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+        yield _delta_frame({}, "tool_calls")
+        release.wait(10)
+
+    buffered = _tool_opening()
+    started = time.monotonic()
+    try:
+        decision, detail, rest = server._hold_tool_stream(
+            upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.6,
+            choices=2,
+        )
+        assert time.monotonic() - started < 3
+        assert (decision, detail) == ("tool", "complete")
+        assert list(rest) == []
+        assert hasattr(rest, "stop") and hasattr(rest, "reading")
+    finally:
+        release.set()
+
+
+def test_hold_complete_rest_keeps_the_reader_for_close(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
+    frames = _tool_stream(['{"command": "ls"}'])[:-1]
+    upstream = _SilentSSEServer(frames)
+    session = requests.Session()
+    try:
+        resp = session.get(upstream.url, stream=True, timeout=30)
+        chunks = resp.iter_content(chunk_size=None)
+        buffered = [next(chunks)]
+        decision, detail, rest = server._hold_tool_stream(
+            chunks, buffered, get_outbound(None), max_bytes=10**6, max_seconds=5,
+        )
+        assert (decision, detail) == ("tool", "complete")
+        closed = threading.Event()
+        held = server._HeldUpstream(resp, rest)
+        threading.Thread(target=lambda: (held.close(), closed.set()), daemon=True).start()
+        assert closed.wait(3), "close blocked on the hold's own reader"
+    finally:
+        upstream.shutdown()
+        session.close()

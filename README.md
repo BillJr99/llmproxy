@@ -2947,7 +2947,8 @@ declares tools, recognised markup in the assistant text is turned into proper
 `tool_calls`), and argument encoding is repaired. It is strict: only names of
 tools declared in the request are accepted, a block that does not parse cleanly
 (including markup with text its parameters do not account for, such as a
-truncated parameter) is left exactly as it was, and prose that merely mentions
+truncated parameter, also one whose missing closing tag would make it swallow
+the next parameter) is left exactly as it was, and prose that merely mentions
 a marker is never changed. JSON counts only as an unambiguous call envelope
 (`{"name": ..., "arguments": {...}}` with one argument key, or an OpenAI call
 object `{"type": "function", "function": {...}}`): an object with other keys, a
@@ -2988,8 +2989,11 @@ the first output before committing. If that output is a tool call (native, or a
 recognised marker), the rest of the stream is read before anything is sent, until
 the stream ends (`[DONE]`, a native completion event, or every choice finished
 plus a two-second grace for a trailing usage chunk, after which an upstream
-that leaves the connection open is no longer waited on; end markers are read
-from parsed events, so a marker name inside tool arguments ends nothing), for at most
+that leaves the connection open is no longer waited on and its socket is shut
+down so no worker stays blocked reading it; "every choice" means each of the
+`n` choices the request asked for, and the grace is cancelled whenever a choice
+is open again; end markers are read from parsed events, so a marker name inside
+tool arguments ends nothing), for at most
 `toolcall_hold_max_seconds` (default `60`, clamped to the cycle deadline; a
 wall-clock bound, enforced even while the upstream is silent) and
 `stream_buffer_max_bytes`, and then validated. A held stream whose native

@@ -8009,6 +8009,15 @@ class _StreamEndWatch:
         seen = self._seen | self._expected
         return bool(self._seen) and seen <= self._finished
 
+    @property
+    def seen_finished(self) -> bool:
+        """Every choice that has appeared finished (requested ``n`` aside).
+
+        An upstream may ignore ``n`` and send fewer choices; at the hold
+        deadline this, not ``finished``, decides that nothing is still open.
+        """
+        return self.terminal or (bool(self._seen) and self._seen <= self._finished)
+
     def _note(self, chunk) -> None:
         if not isinstance(chunk, dict):
             return
@@ -8178,6 +8187,13 @@ def _shutdown_response_socket(resp) -> None:
     socket is left alone.
     """
     raw = getattr(resp, "raw", None)
+    if raw is None or getattr(raw, "_connection", None) is None:
+        # Released (fully read) or never a urllib3 stream: the connection may
+        # already be back in the pool, serving someone else. Leave it alone.
+        return
+    with contextlib.suppress(Exception):
+        if raw.isclosed():
+            return
     candidates = [getattr(getattr(raw, "_connection", None), "sock", None)]
     fp = getattr(getattr(raw, "_fp", None), "fp", None)
     candidates.append(getattr(getattr(fp, "raw", None), "_sock", None))
@@ -8185,6 +8201,28 @@ def _shutdown_response_socket(resp) -> None:
         if isinstance(sock, socket.socket):
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
+
+
+class _DrainedReader:
+    """An empty rest that still owns the hold's stopped reader.
+
+    Returned when the hold decided the stream is over: the relay reads
+    nothing more, and ``_HeldUpstream.close`` still sees the helper (``stop``,
+    ``reading``) so it shuts the socket rather than waiting on a read.
+    """
+
+    def __init__(self, reader) -> None:
+        self._reader = reader
+
+    def __iter__(self):
+        return iter(())
+
+    def stop(self) -> None:
+        self._reader.stop()
+
+    @property
+    def reading(self) -> bool:
+        return bool(getattr(self._reader, "reading", False))
 
 
 class _HeldUpstream:
@@ -8302,7 +8340,30 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
         while True:
             now = time.monotonic()
             if now >= deadline:
-                return _as(decision), "partial", reader
+                if not watch.seen_finished:
+                    return _as(decision), "partial", reader
+                # Out of time, but every choice that appeared has finished
+                # (an upstream may ignore ``n``, or the grace straddled the
+                # deadline): take what already arrived, within the byte cap,
+                # and end rather than relay from a connection left open.
+                while total < max_bytes:
+                    kind, chunk = reader.get(0)
+                    if kind != "chunk":
+                        break
+                    if chunk:
+                        buffered.append(chunk)
+                        total += len(chunk)
+                        watch.feed(chunk)
+                        if watch.terminal:
+                            break
+                        if not watch.seen_finished:
+                            return _as(decision), "partial", reader
+                else:
+                    return _as(decision), "partial", reader
+                if kind == "error":
+                    raise chunk
+                reader.stop()
+                return _as(decision), "complete", _DrainedReader(reader)
             grace_over = grace_until is not None and now >= grace_until
             if grace_over:
                 # Every choice finished and the grace for a trailing usage
@@ -8318,7 +8379,7 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
             if kind == "timeout":
                 if grace_until is not None and time.monotonic() >= grace_until:
                     reader.stop()
-                    return _as(decision), "complete", iter(())
+                    return _as(decision), "complete", _DrainedReader(reader)
                 continue
             if kind == "end":
                 if decision == "undecided":
@@ -8337,7 +8398,7 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
             watch.feed(chunk)
             if watch.terminal:
                 reader.stop()
-                return _as(decision), "complete", iter(())
+                return _as(decision), "complete", _DrainedReader(reader)
             if not watch.finished:
                 # A choice is open again (or a new one began): no grace.
                 grace_until = None

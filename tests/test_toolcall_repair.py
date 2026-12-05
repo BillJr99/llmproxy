@@ -919,3 +919,12 @@ def test_stream_truncated_parameter_keeps_text(text, size):
 def test_complete_parameters_still_parse(text):
     _out, calls, _fams = t.extract_tool_calls(text, GEO)
     assert [_args(c) for c in calls] == [{"city": "Oslo", "country": "Norway"}]
+
+
+def test_qwen_value_mentioning_parameter_tag_inline_still_parses():
+    text = (
+        "<tool_call>\n<function=bash>\n<parameter=command>\n"
+        "grep -n '<parameter=' notes.txt\n</parameter>\n</function>\n</tool_call>"
+    )
+    _out, calls, _fams = t.extract_tool_calls(text, TOOLS)
+    assert [_args(c) for c in calls] == [{"command": "grep -n '<parameter=' notes.txt"}]

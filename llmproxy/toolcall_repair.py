@@ -305,7 +305,9 @@ _QWEN_START = re.compile(r"<tool_call>")
 _QWEN_END = re.compile(r"</tool_call>")
 _QWEN_FN = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.S)
 _QWEN_PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.S)
-_QWEN_PARAM_OPEN = re.compile(r"<parameter=")
+# A sibling parameter opening on its own line inside a value (the previous
+# parameter lost its closing tag); a value merely mentioning the tag is fine.
+_QWEN_PARAM_OPEN = re.compile(r"(?:^|\n)[ \t]*<parameter=[^>\s]+>")
 
 _MISTRAL_START = re.compile(r"\[TOOL_CALLS\]")
 _MISTRAL_NAMED = re.compile(r"([A-Za-z0-9_.\-]+)(?:\[CALL_ID\][A-Za-z0-9_\-]+)?\[ARGS\]")
