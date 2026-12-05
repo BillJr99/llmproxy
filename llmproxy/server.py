@@ -8010,13 +8010,13 @@ class _StreamEndWatch:
         return bool(self._seen) and seen <= self._finished
 
     @property
-    def seen_finished(self) -> bool:
-        """Every choice that has appeared finished (requested ``n`` aside).
+    def pending(self) -> bool:
+        """Part of an event has arrived but not yet its end.
 
-        An upstream may ignore ``n`` and send fewer choices; at the hold
-        deadline this, not ``finished``, decides that nothing is still open.
+        That half event may open a choice (a split event for a later choice),
+        so until it completes nothing can be called finished.
         """
-        return self.terminal or (bool(self._seen) and self._seen <= self._finished)
+        return not self.terminal and bool(bytes(self._buf).strip())
 
     def _note(self, chunk) -> None:
         if not isinstance(chunk, dict):
@@ -8168,6 +8168,10 @@ class _PrefetchIter:
     def stop(self) -> None:
         self._stop.set()
 
+    def queued(self) -> int:
+        """How many items are queued right now (a snapshot; more may follow)."""
+        return self._q.qsize()
+
     @property
     def reading(self) -> bool:
         """True while the helper thread may be inside an upstream read."""
@@ -8280,6 +8284,12 @@ class _HeldUpstream:
 
 _TOOLCALL_FINISH_GRACE_S: float = 2.0
 
+# The final look once every requested choice has finished (the grace ran out,
+# or the hold deadline came first): it takes only items that were already
+# queued when it began, at most this long. It is not part of the hold's
+# deadline, and it never waits for more data.
+_TOOLCALL_FINAL_LOOK_S: float = 0.25
+
 
 def _requested_choices(payload) -> int:
     """How many choices the request asked for (OpenAI ``n``; 1 when absent or odd)."""
@@ -8309,10 +8319,14 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
     read timeout. A zero budget reads nothing more.
 
     ``choices`` is the number of choices the request asked for (OpenAI
-    ``n``): the finish grace starts only once each of them has finished, and
-    it is cancelled whenever a choice is open again. Chunks already queued
-    when the grace ends are still taken, within the same byte and wall-clock
-    bounds as every other read.
+    ``n``): the finish grace starts only once each of them has finished (and
+    no event is half received), and it is cancelled whenever a choice is open
+    again. While a requested choice is missing the hold never ends as
+    complete: at the deadline it returns partial with the live reader. Once
+    every requested choice has finished, a final look (``_final_look``) takes
+    only the items already queued, bounded by that snapshot, by
+    ``_TOOLCALL_FINAL_LOOK_S`` and by the byte cap, separate from the
+    deadline.
     """
     started = time.monotonic()
     total = sum(len(c) for c in buffered)
@@ -8331,55 +8345,86 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
     if max_seconds <= 0 or total >= max_bytes:
         return _as(decision), "partial", rest
     deadline = started + max_seconds
-    grace_until = time.monotonic() + _TOOLCALL_FINISH_GRACE_S if watch.finished else None
+    grace_until = (time.monotonic() + _TOOLCALL_FINISH_GRACE_S
+                   if watch.finished and not watch.pending else None)
     if isinstance(rest, _PrefetchIter):
         reader = rest
     else:
         reader = _PrefetchIter(rest, _StreamEndWatch(outbound, buffered, choices))
+
+    def _final_look():
+        """End the hold once every requested choice has finished.
+
+        Takes only what was already queued when it began: at most that many
+        items (an empty chunk uses one like any other), for at most
+        ``_TOOLCALL_FINAL_LOOK_S``, within the byte cap, never waiting for
+        more. Returns the hold's result, or None when a choice is open again
+        or an event is half received, so the stream is not over after all.
+        """
+        nonlocal total, decision
+        budget = reader.queued()
+        look_until = time.monotonic() + _TOOLCALL_FINAL_LOOK_S
+        while budget > 0 and time.monotonic() < look_until:
+            budget -= 1
+            kind, chunk = reader.get(0)
+            if kind == "timeout":
+                break
+            if kind == "end":
+                if decision == "undecided":
+                    decision = _window_tool_decision(buffered, outbound, recover)
+                return _as(decision), "complete", reader
+            if kind == "error":
+                raise chunk
+            if not chunk:
+                continue
+            buffered.append(chunk)
+            total += len(chunk)
+            if decision == "undecided":
+                decision = _window_tool_decision(buffered, outbound, recover)
+                if decision == "text":
+                    return "text", "partial", reader
+            watch.feed(chunk)
+            if watch.terminal:
+                break
+            if not watch.finished:
+                return None
+            if total >= max_bytes:
+                return _as(decision), "partial", reader
+        if watch.pending:
+            return None
+        reader.stop()
+        return _as(decision), "complete", _DrainedReader(reader)
+
     try:
         while True:
             now = time.monotonic()
             if now >= deadline:
-                if not watch.seen_finished:
-                    return _as(decision), "partial", reader
-                # Out of time, but every choice that appeared has finished
-                # (an upstream may ignore ``n``, or the grace straddled the
-                # deadline): take what already arrived, within the byte cap,
-                # and end rather than relay from a connection left open.
-                while total < max_bytes:
-                    kind, chunk = reader.get(0)
-                    if kind != "chunk":
-                        break
-                    if chunk:
-                        buffered.append(chunk)
-                        total += len(chunk)
-                        watch.feed(chunk)
-                        if watch.terminal:
-                            break
-                        if not watch.seen_finished:
-                            return _as(decision), "partial", reader
-                else:
-                    return _as(decision), "partial", reader
-                if kind == "error":
-                    raise chunk
-                reader.stop()
-                return _as(decision), "complete", _DrainedReader(reader)
-            grace_over = grace_until is not None and now >= grace_until
-            if grace_over:
-                # Every choice finished and the grace for a trailing usage
-                # chunk ran out: take only what has already arrived (bounded
-                # like any read below), then end even though the upstream left
-                # the connection open.
-                wait = 0.0
-            else:
-                wait = deadline - now
-                if grace_until is not None:
-                    wait = min(wait, grace_until - now)
+                # The hard deadline. Only a stream whose every requested
+                # choice has finished gets the bounded final look; while a
+                # requested choice is missing (or an event is half received)
+                # the hold commits what it has and the relay streams on from
+                # the same reader. An upstream that ignores ``n`` therefore
+                # streams until it closes or its read timeout, never "complete"
+                # by inference.
+                if watch.finished and not watch.pending:
+                    result = _final_look()
+                    if result is not None:
+                        return result
+                return _as(decision), "partial", reader
+            if grace_until is not None and now >= grace_until:
+                # Every requested choice finished and the grace for a trailing
+                # usage chunk ran out: take what already arrived and end even
+                # though the upstream left the connection open.
+                result = _final_look()
+                if result is not None:
+                    return result
+                grace_until = None  # not over after all: hold on to the deadline
+                continue
+            wait = deadline - now
+            if grace_until is not None:
+                wait = min(wait, grace_until - now)
             kind, chunk = reader.get(wait)
             if kind == "timeout":
-                if grace_until is not None and time.monotonic() >= grace_until:
-                    reader.stop()
-                    return _as(decision), "complete", _DrainedReader(reader)
                 continue
             if kind == "end":
                 if decision == "undecided":
@@ -8399,8 +8444,9 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
             if watch.terminal:
                 reader.stop()
                 return _as(decision), "complete", _DrainedReader(reader)
-            if not watch.finished:
-                # A choice is open again (or a new one began): no grace.
+            if not watch.finished or watch.pending:
+                # A choice is open again, a new one began, or an event is half
+                # received (it may open a choice): no grace.
                 grace_until = None
             elif grace_until is None:
                 grace_until = time.monotonic() + _TOOLCALL_FINISH_GRACE_S

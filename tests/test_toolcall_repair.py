@@ -928,3 +928,73 @@ def test_qwen_value_mentioning_parameter_tag_inline_still_parses():
     )
     _out, calls, _fams = t.extract_tool_calls(text, TOOLS)
     assert [_args(c) for c in calls] == [{"command": "grep -n '<parameter=' notes.txt"}]
+
+
+# ── review fix round 4 (PR #193): compact Qwen markup with a missing closing tag ──
+
+# Compact form (no newlines): the city parameter lost its closing tag, so the
+# non-greedy match would make "Oslo<parameter=country>Norway" the city value.
+QWEN_COMPACT_TRUNCATED = (
+    "<tool_call><function=weather><parameter=city>Oslo"
+    "<parameter=country>Norway</parameter></function></tool_call>"
+)
+
+
+def test_qwen_compact_truncated_parameter_keeps_text():
+    out, calls, _fams = t.extract_tool_calls(QWEN_COMPACT_TRUNCATED, GEO)
+    assert calls == []
+    assert out == QWEN_COMPACT_TRUNCATED
+
+
+@pytest.mark.parametrize("size", [1, 2, 5, 11, 64, 10_000])
+def test_stream_qwen_compact_truncated_parameter_keeps_text(size):
+    text = QWEN_COMPACT_TRUNCATED
+    pieces = [text[i:i + size] for i in range(0, len(text), size)]
+    out, _rw = _run(pieces, tools=GEO)
+    assert _calls(out) == []
+    assert _content(out) == text
+
+
+def test_qwen_compact_complete_parameters_parse():
+    text = QWEN_COMPACT_TRUNCATED.replace("Oslo", "Oslo</parameter>")
+    _out, calls, _fams = t.extract_tool_calls(text, GEO)
+    assert [_args(c) for c in calls] == [{"city": "Oslo", "country": "Norway"}]
+
+
+QWEN_LITERAL_MENTIONS = [
+    # an undeclared parameter name is not a sibling: the value just mentions it
+    ("<tool_call><function=weather><parameter=city>Oslo, see <parameter=zone> notes"
+     "</parameter></function></tool_call>",
+     {"city": "Oslo, see <parameter=zone> notes"}),
+    # a quoted tag is a literal mention, even for a declared name
+    ("<tool_call><function=weather><parameter=city>the tag '<parameter=country>' is literal"
+     "</parameter><parameter=country>Norway</parameter></function></tool_call>",
+     {"city": "the tag '<parameter=country>' is literal", "country": "Norway"}),
+    ("<tool_call><function=weather><parameter=city>use `<parameter=country>` here"
+     "</parameter></function></tool_call>",
+     {"city": "use `<parameter=country>` here"}),
+    # the named parameter is also given on its own, so the mention swallowed nothing
+    ("<tool_call><function=weather><parameter=city>Oslo <parameter=country> text"
+     "</parameter><parameter=country>Norway</parameter></function></tool_call>",
+     {"city": "Oslo <parameter=country> text", "country": "Norway"}),
+    # bash: a command that greps for the tag of an undeclared name
+    ("<tool_call><function=bash><parameter=command>grep -n <parameter=path> notes.txt"
+     "</parameter></function></tool_call>",
+     {"command": "grep -n <parameter=path> notes.txt"}),
+]
+
+
+@pytest.mark.parametrize("text,args", QWEN_LITERAL_MENTIONS)
+def test_qwen_compact_literal_parameter_mention_still_parses(text, args):
+    tools = {**TOOLS, **GEO}
+    _out, calls, _fams = t.extract_tool_calls(text, tools)
+    assert [_args(c) for c in calls] == [args]
+
+
+@pytest.mark.parametrize("text,args", QWEN_LITERAL_MENTIONS)
+@pytest.mark.parametrize("size", [1, 7, 10_000])
+def test_stream_qwen_compact_literal_parameter_mention_still_parses(text, args, size):
+    pieces = [text[i:i + size] for i in range(0, len(text), size)]
+    out, _rw = _run(pieces, tools={**TOOLS, **GEO})
+    assert [json.loads(c["function"]["arguments"]) for c in _calls(out)] == [args]
+    assert _content(out) == ""
