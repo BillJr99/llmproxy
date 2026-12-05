@@ -204,9 +204,10 @@ When a request targets a (non-fusion) virtual model, llmproxy:
    are then promoted to the front in ranked order, optionally followed by
    [free-tier cache affinity](#free_tier_cache_affinity) so one conversation
    sticks to one model. Last of all,
-   [context-window fit](#context_aware_routing) sinks any candidate whose window
-   is known to be too small for the request — a no-op, and literally the same
-   list object, whenever nothing is known to overflow.
+   [context-window fit](#context_aware_routing) drops any candidate whose window
+   is known to be too small for the request (and answers
+   `context_length_exceeded` when nothing fits) - a no-op, and literally the
+   same list object, whenever nothing is known to overflow.
 
    Capability ordering is **three-valued**: a model tagged for the capability
    ranks first, a model with *no* capability metadata second, and one whose
@@ -1113,10 +1114,11 @@ the cause. They now fail as JSON that names the reason.
 **What a virtual pool reports.** A pool has many members, and `/api/show` has room
 for one answer, so the two fields resolve differently and deliberately:
 
-- **Context window: the minimum across current members.** The router may dispatch
-  to any of them, and an ill-fitting candidate is only demoted, never dropped, so
-  advertising more than the smallest member's window invites a prompt an upstream
-  will reject.
+- **Context window: the same number `/v1/models` reports.** The largest across
+  current members while [context-aware routing](#context_aware_routing) is on
+  (the default), since the router then drops members too small for a request and
+  answers `context_length_exceeded` when none fits; the smallest when it is off,
+  since any member may then receive any prompt.
 - **Capabilities: the union across members.** Capability gating actively steers
   toward a capable candidate and drops known-incapable ones, so a capability any
   member has is one the router can honour. Reporting the intersection would hide
@@ -1457,7 +1459,7 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
     "tool_signal_routing": true,
     "workers": 1,
     "cycle_deadline_seconds": 0,
-    "context_aware_routing": false,
+    "context_aware_routing": true,
     "context_safety_factor": 1.3,
     "context_output_reserve": 4096,
     "stream_commit_on_content": false,
@@ -1637,7 +1639,7 @@ chat reply is not. Paste this into the `server` block:
 | Setting | Why it helps an agent |
 |---|---|
 | [`free_tier_cache_affinity`](#free_tier_cache_affinity) | Keeps one conversation on one model, so tool-calling conventions and instruction-following do not change mid-task and the upstream prompt cache keeps paying. The load being spread by the default was yours anyway. |
-| [`context_aware_routing`](#context_aware_routing) | A long agentic session outgrows small windows; this sinks candidates known not to fit instead of walking the pool collecting `400 context_length_exceeded`. |
+| [`context_aware_routing`](#context_aware_routing) | On by default now; listed so an older config that set it `false` is noticed. A long agentic session outgrows small windows; this drops candidates known not to fit instead of walking the pool collecting `400 context_length_exceeded`. |
 | [`cycle_deadline_seconds`](#cycle_deadline_seconds) | Bounds the whole candidate walk. Without it a run of slow upstreams can keep a client waiting for minutes, which presents to the user as "the proxy is broken". |
 | [`virtual_timeout_seconds`](#virtual-timeout-agentic) | Raises the per-candidate idle bound above its hard-coded 60s, which the deadline above otherwise clamps the first-token wait down to. Reasoning models routinely think for longer than a minute before emitting anything. |
 | [`stream_commit_on_content`](#stream_commit_on_content) | Waits for a chunk carrying real output before committing, so the common free-tier failure "accept, emit a role preamble, then die" becomes a clean failover instead of a corrupt stream the client has already started reading. |
@@ -1891,7 +1893,12 @@ applied to free-tier capacity ordering, where spreading is the entire point.
 
 The key is a client-supplied `prompt_cache_key` (top-level or under `metadata`)
 when present, since only the client knows what it considers one conversation.
-Otherwise it is derived from the conversation's **root**: every system turn,
+Next comes a **session header** the client sends: `X-Session-Id`,
+`X-Conversation-Id`, `Session-Id` (which also matches Codex's `session_id`),
+`Conversation-Id` or `X-Claude-Code-Session-Id`, checked in that order.
+`server.affinity_session_headers` (a list of header names) replaces that set. A
+header survives a client that rewrites its system prompt every turn, which the
+derived key below does not. Otherwise the key is derived from the conversation's **root**: every system turn,
 plus the first non-system turn. Those are the only messages an agentic client
 does not rewrite, so the key is identical on turn 1 and on turn 40. A bare first
 user turn with no substantial system prompt (200+ characters) gets **no** key:
@@ -1929,7 +1936,23 @@ the ordering passes that put it first:
 ```
 X-LLMProxy-Route-Reason: capacity,request_fit=standard(tool_signals:dimensions),capability=tools
 X-LLMProxy-Selected-Model: groq/llama-3.3-70b-versatile
+X-LLMProxy-Model: groq/llama-3.3-70b-versatile
+X-LLMProxy-Affinity: hit
 ```
+
+`X-LLMProxy-Model` is a short alias of `X-LLMProxy-Selected-Model` (same value).
+`X-LLMProxy-Affinity` appears when
+[`free_tier_cache_affinity`](#free_tier_cache_affinity) pins models for the
+request, and says whether this turn stayed on its conversation's model:
+
+| Value | Meaning |
+|---|---|
+| `hit` | The conversation was pinned to a model and that model answered. |
+| `moved` | The conversation was pinned to a model, but another one answered (the pinned one failed, was cooling, or left the pool). The pin now follows the new model. |
+| `miss` | The conversation has a key but no live pin yet (first turn, or the pin expired). |
+| `none` | No conversation key: no `prompt_cache_key`, no session header, and too little transcript to derive one. |
+
+Both are set before the first byte of a streamed reply, like the other headers.
 
 A `failover#N` suffix means the ranked pick failed and this is the Nth fallback,
 so the header alone distinguishes *chosen* from *settled for*. When a tier was
@@ -2361,20 +2384,52 @@ with no regard for context, and so failing the same way. A long agentic session
 walked the whole pool and ended on the last `400` or a `503`, which is exactly the
 point at which the work was most valuable.
 
-Set `server.context_aware_routing` to `true` and a further stable reordering runs:
-candidates whose window is **known** to be smaller than the request needs sort last.
-Two properties are deliberate and worth stating, because they are what keep bad
-metadata from turning a working request into a hard failure:
+`server.context_aware_routing` is **on by default** for virtual models (set it
+to `false` to turn it off). When a request is larger than some candidate's
+**known** window, that candidate is **dropped** from the walk, because it could
+only answer with a `400`. The rules:
 
-- **It demotes; it never drops.** An oversized candidate is still tried, just last,
-  so a wrong `context_length` costs one wasted attempt rather than a `503`.
-- **Unknown is neutral, not a demotion.** A model with no reported window keeps its
-  incoming position rather than sinking alongside one known to be too small.
+- **Known too small: dropped.** It is not tried at all, for the primary pool, the
+  fallback tail and the capability-gated tail alike.
+- **Unknown: kept, as a last resort.** Once a request is big enough to overflow
+  some known window, a model with no known window is a gamble, so it is tried
+  after every model known to fit (keeping its relative order).
+- **Nothing fits: one clean error.** When every candidate is known to be too
+  small, the reply is a single OpenAI-style `400` instead of a walk through the
+  pool, so the client can compact its history and retry:
 
-Windows are discovered from each provider's `/models` listing. Several
-OpenAI-compatible gateways report their *output* cap in `context_length`, so a
-top-level `model_context` map overrides discovery for any model, keyed by either a
-bare upstream id or a qualified `provider/model` one:
+  ```json
+  {"error": {"message": "This request needs about 412345 tokens of context ...",
+             "type": "invalid_request_error", "param": "messages",
+             "code": "context_length_exceeded"}}
+  ```
+
+Requests that fit everywhere are untouched (the pass returns the same list).
+
+> **Changed in this release.** The pass used to be off by default and only moved
+> too-small models to the back. That was safe while windows were mostly unknown,
+> but it meant a long session still spent a round trip on every small model.
+> With known windows for the free routes (below), dropping is the better trade.
+
+**Where windows come from**, most authoritative first:
+
+1. The top-level `model_context` config map (below).
+2. The provider's own `/models` listing (`context_length` or `context_window`).
+3. A built-in table (`_DEFAULT_MODEL_CONTEXT` in `llmproxy/server.py`) for free
+   routing targets whose gateways publish no window: the models that serve
+   `llmproxy/flagship__free` and `llmproxy/free` in practice (tokenrouter,
+   aihubmix, teamorouter, opencode-console, tokenharbor free ids). Each value is
+   the window that providers which do report one list for the same weights.
+4. A window **borrowed from other providers** that list the same weights
+   (joined on the flagship catalog's normalized model key; the most common
+   value wins, ties go to the smaller). A free variant may be capped below its
+   parent, but a borrowed window errs high, and erring high can only keep a
+   model that then `400`s, as before; it never drops one that would have
+   worked. The startup log line reports how many windows were borrowed.
+
+Several OpenAI-compatible gateways report their *output* cap in `context_length`,
+so a top-level `model_context` map overrides every other source for any model,
+keyed by either a bare upstream id or a qualified `provider/model` one:
 
 ```json
 "model_context": {
@@ -2393,7 +2448,19 @@ fits the prompt is not chosen and then made to fail on its own output. The margi
 asymmetric on purpose: overestimating costs one suboptimal but working pick, while
 underestimating costs a `400` and a walk down the pool.
 
-When the pass fires it appends `context_fit=~Ntok` to `X-LLMProxy-Route-Reason`.
+When the pass fires it appends `context_fit=~Ntok,context_dropped=N` to
+`X-LLMProxy-Route-Reason`.
+
+**Virtual models advertise a window.** `GET /v1/models` and
+`GET /v1/models/<virtual>` give every virtual model (except fusion, whose panel
+has no single window) a `context_length` and `max_model_len`: the **largest**
+known window among its current pool members while this pass is on, because a
+request too big for a smaller member is routed only to members that hold it,
+and a request beyond the largest gets the clean `context_length_exceeded`
+above. Clients such as omp, pi and opencode size their own compaction from
+this field. With the pass turned off any member may get any prompt, so the
+**smallest** known window is reported instead. The Ollama
+[`/api/show`](#ollama-protocol-endpoints) endpoint reports the same number.
 
 <a name="request_log"></a>
 ### `server.request_log` — one structured record per request
@@ -4961,7 +5028,8 @@ because each was written around a failure mode rather than around a function:
 | --- | --- |
 | `tests/test_cycling_robustness.py` | The core failover classes: 200-with-error bodies, empty completions, forced-capability misses, quota cooldowns, route headers. |
 | `tests/test_stream_hardening.py` | Terminal frames and health demotion on a mid-stream death, the identity fast path's status check, the pre-commit window, whole-response buffering, and the cycle deadline. Each gated behavior is asserted **off** by default as well as on. |
-| `tests/test_context_routing.py` | Context-window fit: the demote-never-drop and unknown-is-neutral invariants, the `model_context` override, and the discovery cache. |
+| `tests/test_context_routing.py` | The older reorder-only helper `_order_by_context_fit`: demote-never-drop and unknown-is-neutral invariants, the `model_context` override, and the discovery cache. |
+| `tests/test_context_carryover.py` | Known windows for every model that served `flagship__free`, borrowed sibling windows, context fit dropping too-small models and the `context_length_exceeded` 400, the windows virtual models advertise, session-header affinity keys and the `X-LLMProxy-Model` / `X-LLMProxy-Affinity` headers (also on streams). |
 | `tests/test_capability_states.py` | Three-valued capability ordering, `cache_control` round-tripping, the free-tier affinity switch, and the worker default. |
 | `tests/test_responses_dialect.py` | The Responses API: input-item mapping, output fan-out, the typed streaming events, and the conversation store. |
 

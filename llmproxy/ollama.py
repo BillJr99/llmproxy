@@ -105,29 +105,23 @@ def _resolve(model_id: str):
 def _context_length(kind: str, payload) -> int | None:
     """The context window to advertise, or None when nothing is known.
 
-    For a pool this is the **minimum** across current candidates. The router may
-    dispatch a request to any member, and ``_order_by_context_fit`` only demotes
-    an ill-fitting candidate rather than dropping it, so advertising anything
-    larger than the smallest member can hand the client a prompt an upstream
-    will reject.
+    For a pool this is ``server._virtual_context_length``, the same number
+    ``/v1/models`` reports: the **largest** known window among current
+    candidates while context-aware routing is on (the default), because the
+    router then drops members too small for a request and answers
+    ``context_length_exceeded`` when none fits; the **smallest** when routing is
+    turned off, since any member may then receive any prompt.
     """
     from . import server
 
-    config = server.load_config()
-    ctx_map = server._get_model_context(config)
-    discovered = server._get_model_context_snapshot()
-
     if kind == "real":
+        config = server.load_config()
         provider, upstream = payload
-        return server._model_context_window(provider, upstream, ctx_map, discovered)
-
-    windows = [
-        w for w in (
-            server._model_context_window(pn, um, ctx_map, discovered)
-            for pn, _cfg, um in payload
-        ) if w is not None
-    ]
-    return min(windows) if windows else None
+        return server._model_context_window(
+            provider, upstream, server._get_model_context(config),
+            server._get_model_context_snapshot(),
+        )
+    return server._virtual_context_length(payload)
 
 
 def _capabilities(kind: str, payload) -> list[str]:
