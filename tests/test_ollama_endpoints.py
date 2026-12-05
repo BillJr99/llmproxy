@@ -6,8 +6,9 @@ Flask's HTML 404 and the client silently substituted a hardcoded default, which
 is worse than no answer: it is a wrong answer the client has no way to notice.
 
 The tests below pin the two properties that make the endpoint trustworthy — a
-pool advertises the window that is true of *every* member, and a fact llmproxy
-does not have is omitted rather than invented.
+pool advertises the window the router can honour for it (the largest member
+while context-aware routing filters, the smallest when it is off), and a fact
+llmproxy does not have is omitted rather than invented.
 """
 
 from __future__ import annotations
@@ -105,14 +106,29 @@ def test_real_model_reports_its_discovered_context(client, server, monkeypatch):
     assert info[f"{arch}.context_length"] == 131072
 
 
-def test_pool_reports_the_minimum_context_not_the_maximum(client, server, monkeypatch):
-    """The router may dispatch to any member, and an oversized prompt is only
-    demoted, never blocked — so the smallest window is the only honest answer."""
+def test_pool_reports_the_maximum_context_while_routing_filters(client, server, monkeypatch):
+    """Context-aware routing (on by default) drops members too small for a
+    request and answers context_length_exceeded when none fits, so the client
+    can use the largest window in the pool. Same number as /v1/models."""
     _pool(server, monkeypatch, [("fakeprov", "small"), ("fakeprov", "big")])
     monkeypatch.setattr(
         server, "_get_model_context_snapshot",
         lambda: {"fakeprov/small": 8192, "fakeprov/big": 1000000},
     )
+    info = client.post("/api/show", json={"model": "llmproxy/free"}).get_json()["model_info"]
+    arch = info["general.architecture"]
+    assert info[f"{arch}.context_length"] == 1000000
+
+
+def test_pool_reports_the_minimum_context_when_routing_is_off(client, server, monkeypatch):
+    """With context_aware_routing off any member may get any prompt, so the
+    smallest window is the only honest answer."""
+    _pool(server, monkeypatch, [("fakeprov", "small"), ("fakeprov", "big")])
+    monkeypatch.setattr(
+        server, "_get_model_context_snapshot",
+        lambda: {"fakeprov/small": 8192, "fakeprov/big": 1000000},
+    )
+    monkeypatch.setattr(server, "_context_aware_routing_enabled", lambda *_a, **_k: False)
     info = client.post("/api/show", json={"model": "llmproxy/free"}).get_json()["model_info"]
     arch = info["general.architecture"]
     assert info[f"{arch}.context_length"] == 8192

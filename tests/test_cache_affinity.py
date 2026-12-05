@@ -30,16 +30,23 @@ def test_bare_first_turn_has_no_affinity_key():
 
 def test_explicit_prompt_cache_key_wins():
     payload = {"prompt_cache_key": "conv-42", "messages": [{"role": "user", "content": "hi"}]}
-    assert server._affinity_key(payload) == "conv-42"
+    key = server._affinity_key(payload)
+    # Opaque and namespaced (scoped by caller and model), never the raw value.
+    assert key.startswith("pck:") and "conv-42" not in key
+    assert key != server._affinity_key({**payload, "prompt_cache_key": "conv-43"})
 
 
 def test_prompt_cache_key_is_read_from_metadata_too():
-    assert server._affinity_key({"metadata": {"prompt_cache_key": "c9"}, "messages": []}) == "c9"
+    assert server._affinity_key({"metadata": {"prompt_cache_key": "c9"}, "messages": []}) \
+        == server._affinity_key({"prompt_cache_key": "c9", "messages": []})
 
 
 def test_oversized_client_key_is_truncated():
-    payload = {"prompt_cache_key": "x" * 9000, "messages": []}
-    assert len(server._affinity_key(payload)) == server._AFFINITY_KEY_MAX_CHARS
+    cap = server._AFFINITY_KEY_MAX_CHARS
+    key = server._affinity_key({"prompt_cache_key": "x" * 9000, "messages": []})
+    assert len(key) < 64
+    # Only the first _AFFINITY_KEY_MAX_CHARS characters identify the conversation.
+    assert key == server._affinity_key({"prompt_cache_key": "x" * cap + "y", "messages": []})
 
 
 def test_continuation_keys_on_the_stable_prefix():
