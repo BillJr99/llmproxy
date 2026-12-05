@@ -738,3 +738,80 @@ def test_codex2_4_ollama_show_still_503s_when_nothing_is_reachable(server, monke
     _pool(monkeypatch, server, [], windows={})
     r = server.app.test_client().post("/api/show", json={"model": "llmproxy/flagship__free"})
     assert r.status_code == 503
+
+
+# ── #193 x #194: context fallback then tool-call repair on the fallback ────
+
+_TOOLS = [{"type": "function", "function": {
+    "name": "bash", "description": "run",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                   "required": ["command"]}}}]
+_DSML_CALL = (
+    "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n"
+    "<｜DSML｜parameter name=\"command\" string=\"true\">ls -la</｜DSML｜parameter>\n"
+    "</｜DSML｜invoke>\n</｜DSML｜function_calls>"
+)
+_QWEN_CALL = '<tool_call>\n{"name": "bash", "arguments": {"command": "ls -la"}}\n</tool_call>'
+
+
+def _sse_frame(delta, finish=None):
+    return b"data: " + json.dumps(
+        {"id": "s", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
+        ensure_ascii=False).encode() + b"\n\n"
+
+
+def _markup_stream(text, size=9):
+    frames = [_sse_frame({"role": "assistant"})]
+    frames += [_sse_frame({"content": text[i:i + size]}) for i in range(0, len(text), size)]
+    return frames + [_sse_frame({}, "stop"), b"data: [DONE]\n\n"]
+
+
+@pytest.mark.parametrize("markup", [_DSML_CALL, _QWEN_CALL], ids=["dsml", "qwen"])
+def test_tool_request_falls_back_on_context_and_fallback_markup_is_repaired(
+        server, monkeypatch, markup):
+    called = _record_upstream(monkeypatch, server,
+                              lambda: _FakeResp(chunks=_markup_stream(markup)))
+    _pool(monkeypatch, server, [SMALL, BIG])
+    body = {"model": "llmproxy__free", "stream": True, "tools": _TOOLS, **_long(100_000)}
+    r = server.app.test_client().post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.data
+    assert called == ["big"], "the too-small primary must be skipped for the fallback"
+    assert "context_dropped=1" in r.headers["X-LLMProxy-Route-Reason"]
+    calls, finishes, text = {}, [], ""
+    for part in r.data.split(b"\n\n"):
+        if not part.startswith(b"data: {"):
+            continue
+        for ch in json.loads(part[6:]).get("choices") or []:
+            delta = ch.get("delta") or {}
+            text += delta.get("content") or ""
+            for tc in delta.get("tool_calls") or []:
+                entry = calls.setdefault(tc["index"], ["", ""])
+                entry[0] += (tc.get("function") or {}).get("name") or ""
+                entry[1] += (tc.get("function") or {}).get("arguments") or ""
+            if ch.get("finish_reason"):
+                finishes.append(ch["finish_reason"])
+    assert [(n, json.loads(a)) for n, a in calls.values()] == [("bash", {"command": "ls -la"})]
+    assert "DSML" not in text and "<tool_call>" not in text
+    assert finishes == ["tool_calls"]
+
+
+@pytest.mark.parametrize("markup", [_DSML_CALL, _QWEN_CALL], ids=["dsml", "qwen"])
+def test_tool_request_falls_back_on_context_non_streaming_repaired(server, monkeypatch, markup):
+    completion = json.dumps({
+        "id": "c1", "object": "chat.completion", "model": "big",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": markup},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }).encode()
+    called = _record_upstream(monkeypatch, server, lambda: _FakeResp(body=completion))
+    _pool(monkeypatch, server, [SMALL, BIG])
+    body = {"model": "llmproxy__free", "tools": _TOOLS, **_long(100_000)}
+    r = server.app.test_client().post("/v1/chat/completions", json=body)
+    assert r.status_code == 200, r.data
+    assert called == ["big"]
+    assert "context_dropped=1" in r.headers["X-LLMProxy-Route-Reason"]
+    choice = r.get_json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    calls = choice["message"]["tool_calls"]
+    assert [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls] == [
+        ("bash", {"command": "ls -la"})]
