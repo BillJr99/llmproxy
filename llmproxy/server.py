@@ -64,6 +64,7 @@ import queue
 import random
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -7527,19 +7528,25 @@ class _StreamEndWatch:
     _NATIVE_END = frozenset({"message_stop", "response.completed", "response.incomplete",
                              "response.failed", "response.done"})
 
-    def __init__(self, outbound, buffered: list[bytes]) -> None:
+    def __init__(self, outbound, buffered: list[bytes], choices: int = 1) -> None:
         self._outbound = outbound
         self._identity = bool(getattr(outbound, "is_identity", False))
         self._buf = bytearray()
         self._seen: set = set()
         self._finished: set = set()
+        # Choices the request asked for (OpenAI ``n``): until each of them has
+        # appeared and finished, a finished choice 0 is not the end.
+        self._expected = frozenset(range(max(1, choices)))
         self.terminal = False
         for chunk in buffered:
             self.feed(chunk)
 
     @property
     def finished(self) -> bool:
-        return self.terminal or (bool(self._seen) and self._seen <= self._finished)
+        if self.terminal:
+            return True
+        seen = self._seen | self._expected
+        return bool(self._seen) and seen <= self._finished
 
     def _note(self, chunk) -> None:
         if not isinstance(chunk, dict):
@@ -7691,6 +7698,33 @@ class _PrefetchIter:
     def stop(self) -> None:
         self._stop.set()
 
+    @property
+    def reading(self) -> bool:
+        """True while the helper thread may be inside an upstream read."""
+        return self._thread.is_alive()
+
+
+_HELD_CLOSE_WAIT_S: float = 1.0
+
+
+def _shutdown_response_socket(resp) -> None:
+    """Shut down the socket under a streaming ``requests`` response.
+
+    Closing the response from another thread waits for the lock its reader
+    holds while blocked in ``recv``; ``shutdown`` needs no such lock and
+    wakes that read at once (it returns end of file), so the reader ends and
+    releases the connection. Best effort: anything that is not a live
+    socket is left alone.
+    """
+    raw = getattr(resp, "raw", None)
+    candidates = [getattr(getattr(raw, "_connection", None), "sock", None)]
+    fp = getattr(getattr(raw, "_fp", None), "fp", None)
+    candidates.append(getattr(getattr(fp, "raw", None), "_sock", None))
+    for sock in candidates:
+        if isinstance(sock, socket.socket):
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
 
 class _HeldUpstream:
     """An upstream response whose remaining bytes come from *rest*.
@@ -7711,12 +7745,31 @@ class _HeldUpstream:
     def iter_content(self, chunk_size=None):  # noqa: ANN001 - requests' signature
         yield from self._rest
 
+    def _close_resp(self) -> None:
+        with contextlib.suppress(Exception):
+            self._resp.close()
+
     def close(self) -> None:
+        """Close without ever blocking on a reader stuck in a socket read.
+
+        When a ``_PrefetchIter`` helper may still be inside ``recv`` (the
+        hold stopped reading a connection the upstream left open), a plain
+        ``close`` waits for that read to return, which on a silent upstream
+        is the whole socket timeout. So the socket is shut down first, which
+        ends the read, and the close itself runs on a helper thread that is
+        waited on for at most ``_HELD_CLOSE_WAIT_S``.
+        """
         stop = getattr(self._rest, "stop", None)
         if stop is not None:
             stop()
-        with contextlib.suppress(Exception):
-            self._resp.close()
+        if not getattr(self._rest, "reading", False):
+            self._close_resp()
+            return
+        _shutdown_response_socket(self._resp)
+        closer = threading.Thread(target=self._close_resp, name="llmproxy-held-close",
+                                  daemon=True)
+        closer.start()
+        closer.join(_HELD_CLOSE_WAIT_S)
 
     def __enter__(self):
         return self
@@ -7729,8 +7782,16 @@ class _HeldUpstream:
 _TOOLCALL_FINISH_GRACE_S: float = 2.0
 
 
+def _requested_choices(payload) -> int:
+    """How many choices the request asked for (OpenAI ``n``; 1 when absent or odd)."""
+    n = payload.get("n") if isinstance(payload, dict) else None
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        return 1
+    return min(n, 128)
+
+
 def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
-                      max_seconds: float, recover: bool = True):
+                      max_seconds: float, recover: bool = True, choices: int = 1):
     """Read on while the stream opens with a tool call, so it can be validated.
 
     Returns ``(decision, detail, rest)``. ``decision`` is ``"text"`` (commit
@@ -7747,6 +7808,12 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
     ``max_seconds`` is a wall-clock bound: reads happen on a helper thread, so
     a silent upstream cannot hold the request past it, whatever the socket's
     read timeout. A zero budget reads nothing more.
+
+    ``choices`` is the number of choices the request asked for (OpenAI
+    ``n``): the finish grace starts only once each of them has finished, and
+    it is cancelled whenever a choice is open again. Chunks already queued
+    when the grace ends are still taken, within the same byte and wall-clock
+    bounds as every other read.
     """
     started = time.monotonic()
     total = sum(len(c) for c in buffered)
@@ -7757,7 +7824,7 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
     def _as(d: str) -> str:
         return "tool" if d == "tool" else "text"
 
-    watch = _StreamEndWatch(outbound, buffered)
+    watch = _StreamEndWatch(outbound, buffered, choices)
     if watch.terminal:
         # Nothing valid follows the end marker: do not wait for the upstream
         # to close the connection.
@@ -7769,30 +7836,28 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
     if isinstance(rest, _PrefetchIter):
         reader = rest
     else:
-        reader = _PrefetchIter(rest, _StreamEndWatch(outbound, buffered))
+        reader = _PrefetchIter(rest, _StreamEndWatch(outbound, buffered, choices))
     try:
         while True:
             now = time.monotonic()
-            if grace_until is not None and now >= grace_until:
-                # Every choice finished and the grace for a trailing usage
-                # chunk ran out: the stream is over even though the upstream
-                # left the connection open. Keep anything that just arrived,
-                # stop reading and give the relay nothing to wait on.
-                while True:
-                    kind, chunk = reader.get(0)
-                    if kind != "chunk":
-                        break
-                    if chunk:
-                        buffered.append(chunk)
-                reader.stop()
-                return _as(decision), "complete", iter(())
             if now >= deadline:
                 return _as(decision), "partial", reader
-            wait = deadline - now
-            if grace_until is not None:
-                wait = min(wait, grace_until - now)
+            grace_over = grace_until is not None and now >= grace_until
+            if grace_over:
+                # Every choice finished and the grace for a trailing usage
+                # chunk ran out: take only what has already arrived (bounded
+                # like any read below), then end even though the upstream left
+                # the connection open.
+                wait = 0.0
+            else:
+                wait = deadline - now
+                if grace_until is not None:
+                    wait = min(wait, grace_until - now)
             kind, chunk = reader.get(wait)
             if kind == "timeout":
+                if grace_until is not None and time.monotonic() >= grace_until:
+                    reader.stop()
+                    return _as(decision), "complete", iter(())
                 continue
             if kind == "end":
                 if decision == "undecided":
@@ -7812,7 +7877,10 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
             if watch.terminal:
                 reader.stop()
                 return _as(decision), "complete", iter(())
-            if watch.finished and grace_until is None:
+            if not watch.finished:
+                # A choice is open again (or a new one began): no grace.
+                grace_until = None
+            elif grace_until is None:
                 grace_until = time.monotonic() + _TOOLCALL_FINISH_GRACE_S
             if total >= max_bytes:
                 return _as(decision), "partial", reader
@@ -9413,6 +9481,7 @@ def _proxy_cycling_streaming(
                 ),
                 max_seconds=_toolcall_hold_seconds(deadline, config),
                 recover=bool(toolcall.recover),
+                choices=_requested_choices(payload),
             )
             # From here the rest of the upstream comes from ``rest`` only, for
             # both relay paths (see _HeldUpstream): never from a second
