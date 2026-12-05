@@ -8386,10 +8386,10 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
             watch.feed(chunk)
             if watch.terminal:
                 break
-            if not watch.finished:
-                return None
             if total >= max_bytes:
                 return _as(decision), "partial", reader
+            if not watch.finished:
+                return None
         if watch.pending:
             return None
         reader.stop()
