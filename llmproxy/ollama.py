@@ -102,32 +102,50 @@ def _resolve(model_id: str):
     return None, None
 
 
-def _context_length(kind: str, payload) -> int | None:
-    """The context window to advertise, or None when nothing is known.
+def _fallback_pool(model_id: str) -> list:
+    """The fallback tail chat would walk for *model_id* when its own pool is empty.
 
-    For a pool this is the **minimum** across current candidates. The router may
-    dispatch a request to any member, and ``_order_by_context_fit`` only demotes
-    an ill-fitting candidate rather than dropping it, so advertising anything
-    larger than the smallest member can hand the client a prompt an upstream
-    will reject.
+    Same lists and the same de-duplication as the chat path
+    (``server._virtual_fallback_candidates``: free, then local).
     """
     from . import server
 
-    config = server.load_config()
-    ctx_map = server._get_model_context(config)
-    discovered = server._get_model_context_snapshot()
+    try:
+        canonical = server._canonicalize_model_id(model_id, server.load_config())
+        f_free, f_local = server._virtual_fallback_candidates(canonical)
+    except Exception:  # noqa: BLE001 - metadata must never fail on a lookup
+        return []
+    seen: set = set()
+    pool = []
+    for c in list(f_free) + list(f_local):
+        if (c[0], c[2]) not in seen:
+            seen.add((c[0], c[2]))
+            pool.append(c)
+    return pool
+
+
+def _context_length(kind: str, payload, model_id: str | None = None) -> int | None:
+    """The context window to advertise, or None when nothing is known.
+
+    For a pool this is ``server._virtual_context_length``, the same number
+    ``/v1/models`` reports: the **largest** known window among current
+    candidates while context-aware routing is on (the default), because the
+    router then drops members too small for a request and answers
+    ``context_length_exceeded`` when none fits; the **smallest** when routing is
+    turned off, since any member may then receive any prompt.
+    """
+    from . import server
 
     if kind == "real":
+        config = server.load_config()
         provider, upstream = payload
-        return server._model_context_window(provider, upstream, ctx_map, discovered)
-
-    windows = [
-        w for w in (
-            server._model_context_window(pn, um, ctx_map, discovered)
-            for pn, _cfg, um in payload
-        ) if w is not None
-    ]
-    return min(windows) if windows else None
+        return server._model_context_window(
+            provider, upstream, server._get_model_context(config),
+            server._get_model_context_snapshot(),
+        )
+    canonical = (server._canonicalize_model_id(model_id, server.load_config())
+                 if model_id else None)
+    return server._virtual_context_length(payload, model_id=canonical)
 
 
 def _capabilities(kind: str, payload) -> list[str]:
@@ -220,8 +238,13 @@ def show():
             404,
         )
     if kind == "virtual" and not payload:
-        # The pool exists but is empty — the same condition that makes a chat
-        # request 503. Reuse that hint so both surfaces name the real cause.
+        # An empty primary slice is not yet a 503: chat walks the rest of the
+        # endpoint's cost tier (the fallback tail) before giving up, so the
+        # metadata describes that tail. Only when it is empty too is this the
+        # condition that makes a chat request 503; reuse that hint so both
+        # surfaces name the real cause.
+        payload = _fallback_pool(model_id)
+    if kind == "virtual" and not payload:
         return _err(
             f"No '{model_id}' models are currently available. "
             + server._virtual_model_hint(
@@ -232,7 +255,7 @@ def show():
 
     arch = "llmproxy"
     model_info: dict = {"general.architecture": arch}
-    window = _context_length(kind, payload)
+    window = _context_length(kind, payload, model_id)
     if window is not None:
         # Keyed to match general.architecture, which is how Ollama clients
         # resolve the field: model_info[f"{arch}.context_length"].
