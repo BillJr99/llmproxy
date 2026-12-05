@@ -1118,7 +1118,10 @@ for one answer, so the two fields resolve differently and deliberately:
   current members while [context-aware routing](#context_aware_routing) is on
   (the default), since the router then drops members too small for a request and
   answers `context_length_exceeded` when none fits; the smallest when it is off,
-  since any member may then receive any prompt.
+  since any member may then receive any prompt. When a narrowed virtual's own
+  slice is empty but its fallback tail (the rest of its cost tier) is not,
+  `/api/show` describes that tail, as chat would route there; it answers `503`
+  only when both are empty.
 - **Capabilities: the union across members.** Capability gating actively steers
   toward a capable candidate and drops known-incapable ones, so a capability any
   member has is one the router can honour. Reporting the intersection would hide
@@ -1904,8 +1907,15 @@ derived key below does not. A header spelled with an underscore (Codex sends
 the app sees them (its `header_map` default). Codex also sends a
 `prompt_cache_key` on `/v1/responses`, which is matched first anyway. A
 client-supplied key or session id is stored only as a hash scoped by the
-caller's `Authorization` header and the requested model, so two callers using
-the same id (or one caller in two pools) never share a pin. Otherwise the key is derived from the conversation's **root**: every system turn,
+caller and the requested model, so two callers using the same id (or one caller
+in two pools) never share a pin. llmproxy does not authenticate callers, so the
+caller is the pair (`Authorization` header, client address): clients that send
+no header, a placeholder or one shared gateway key are still told apart by
+their address (the TCP peer, never `X-Forwarded-For`, which a client can forge).
+A caller keeps its pin while its key and address stay the same. Clients behind
+one reverse proxy share its address, so there only the header and the session
+id separate them: give each client its own key or send unique session ids
+(UUIDs, as Codex and Claude Code do). Otherwise the key is derived from the conversation's **root**: every system turn,
 plus the first non-system turn. Those are the only messages an agentic client
 does not rewrite, so the key is identical on turn 1 and on turn 40. A bare first
 user turn with no substantial system prompt (200+ characters) gets **no** key:
@@ -1950,8 +1960,10 @@ X-LLMProxy-Affinity: hit
 `X-LLMProxy-Model` is a short alias of `X-LLMProxy-Selected-Model` (same value).
 `X-LLMProxy-Affinity` appears on a successful (2xx) reply when
 [`free_tier_cache_affinity`](#free_tier_cache_affinity) pins models for the
-request (never on a `context_length_exceeded` 400 or an all-failed 5xx, where
-no model served the turn), and says whether this turn stayed on its conversation's model:
+request and a candidate's reply was actually accepted (never on a
+`context_length_exceeded` 400, an all-failed 5xx, or a final `200` passed
+through after every candidate failed the forced-capability or usable-body
+check, where no model served the turn and the pin did not move), and says whether this turn stayed on its conversation's model:
 
 | Value | Meaning |
 |---|---|
@@ -2399,10 +2411,15 @@ one (prompt times the safety factor, plus the full output budget) and an
 **unbuffered** one (the raw prompt plus at most `context_output_reserve` tokens
 of output, or less when `max_tokens` is lower). The rules:
 
-- **Trusted window too small for the unbuffered need: dropped.** It could only
+- **Trusted window smaller than the raw prompt: dropped.** It could only
   answer with a `400`, so it is not tried, for the primary pool, the fallback
   tail and the capability-gated tail alike. Trusted means configured, reported
   by the provider or in the built-in table, and at least 16384 tokens.
+- **Trusted window that holds the raw prompt but not the output reserve: tried
+  last in its own band and cost tier** (`context_last_resort=N`). It has room
+  for a short answer, so it is kept, behind every other candidate of its band
+  and cost tier, but never moved past them: a tight free model is still tried
+  before any paid model, and a tight primary model before the fallback tail.
 - **Otherwise too small: demoted, never dropped.** A window that only misses
   the buffered estimate, a borrowed window (item 4 below), and a reported
   window under 16384 (often an output cap misreported as `context_length`)
@@ -2415,11 +2432,10 @@ of output, or less when `max_tokens` is lower). The rules:
   the bands (primary pool, fallback tail, capability-gated tail) or across a
   cost tier of the loadbalanced waterfall: a paid model known to fit never
   jumps ahead of a free one whose window is unknown.
-- **Nothing fits: one clean error.** When every candidate was dropped, the
-  roomiest ones whose window still holds the raw prompt are tried anyway
-  (`context_last_resort=N`). Only when the raw prompt exceeds every window is
-  the reply a single OpenAI-style `400` instead of a walk through the pool, so
-  the client can compact its history and retry:
+- **Nothing fits: one clean error.** When the raw prompt exceeds every known
+  window, so every candidate was dropped, the reply is a single OpenAI-style
+  `400` instead of a walk through the pool, so the client can compact its
+  history and retry:
 
   ```json
   {"error": {"message": "This request needs about 412345 tokens of context ...",

@@ -7059,6 +7059,7 @@ def _apply_context_fit(
     config: dict | None = None,
     inferred: dict[str, int] | None = None,
     prefer_known: bool = False,
+    stats: dict | None = None,
 ) -> tuple[list[tuple[str, dict, str]], list[tuple[str, dict, str]], int]:
     """Split candidates into ``(kept, dropped, demoted_count)`` by context window.
 
@@ -7072,10 +7073,15 @@ def _apply_context_fit(
       or one below the unbuffered need whose window is only borrowed or looks
       like a misreported output cap. It is still tried, after the rest.
 
+    - **Tight**: a trusted window that holds the raw prompt but not the output
+      reserve. Kept, behind the demoted ones, in its own cost tier; counted in
+      ``stats["tight"]`` when *stats* is given. Only a window smaller than the
+      raw prompt itself is dropped.
+
     Kept order: known to fit, then unknown windows (a gamble once a request is
-    big enough to overflow something), then demoted. Order within each band is
-    preserved, so the earlier ranking passes still decide among the models
-    that fit.
+    big enough to overflow something), then demoted, then tight. Order within
+    each band is preserved, so the earlier ranking passes still decide among
+    the models that fit.
 
     Returns *candidates* itself (with no drops and no demotions) when nothing
     overflows, which is the common case, so the pass costs the earlier passes
@@ -7087,9 +7093,11 @@ def _apply_context_fit(
         return candidates, [], 0
     needed = _required_context_tokens(payload, config)
     hard = _hard_context_tokens(payload, config)
+    raw = _estimate_context_tokens(payload)
     fits: list[tuple[str, dict, str]] = []
     unknown: list[tuple[str, dict, str]] = []
     demoted: list[tuple[str, dict, str]] = []
+    tight: list[tuple[str, dict, str]] = []
     dropped: list[tuple[str, dict, str]] = []
     for c in candidates:
         window, source = _model_context_window_source(
@@ -7097,16 +7105,26 @@ def _apply_context_fit(
         if window is None:
             unknown.append(c)
         elif window < hard and _context_window_droppable(window, source):
-            dropped.append(c)
+            # Holds the raw prompt but not the output reserve: room for a short
+            # answer only. Kept as a last resort INSIDE its own band and cost
+            # tier, so a tight free route is still tried before any paid route
+            # (and a tight primary before the fallback tail).
+            if window >= raw:
+                tight.append(c)
+            else:
+                dropped.append(c)
         elif window < needed or window < hard:
             demoted.append(c)
         else:
             fits.append(c)
-    if not dropped and not demoted and not (prefer_known and fits and unknown):
+    if stats is not None:
+        stats["tight"] = stats.get("tight", 0) + len(tight)
+    if not dropped and not demoted and not tight and not (prefer_known and fits and unknown):
         return candidates, [], 0
     dropped_ids = {id(c) for c in dropped}
     kept = [c for c in candidates if id(c) not in dropped_ids]
-    return _context_band_order(kept, fits, unknown, config), dropped, len(demoted)
+    return (_context_band_order(kept, fits, unknown, config, tight=tight),
+            dropped, len(demoted))
 
 
 def _context_band_order(
@@ -7114,8 +7132,9 @@ def _context_band_order(
     fits: list[tuple[str, dict, str]],
     unknown: list[tuple[str, dict, str]],
     config: dict | None,
+    tight: list[tuple[str, dict, str]] | None = None,
 ) -> list[tuple[str, dict, str]]:
-    """Fits, then unknown, then demoted, WITHIN each run of one cost tier.
+    """Fits, then unknown, then demoted, then tight, WITHIN each run of one cost tier.
 
     Context confidence must never outrank cost: in the loadbalanced waterfall
     (free, then local, then opt-in paid) a paid model known to fit must not jump
@@ -7127,11 +7146,14 @@ def _context_band_order(
     cfg = config if config is not None else load_config()
     fit_ids = {id(c) for c in fits}
     unknown_ids = {id(c) for c in unknown}
+    tight_ids = {id(c) for c in tight or ()}
 
     def band(c) -> int:
         if id(c) in fit_ids:
             return 0
-        return 1 if id(c) in unknown_ids else 2
+        if id(c) in unknown_ids:
+            return 1
+        return 3 if id(c) in tight_ids else 2
 
     def tier(c) -> int:
         try:
@@ -7174,31 +7196,6 @@ def _context_overflows_any(
             if window is not None and window < needed:
                 return True
     return False
-
-
-def _context_last_resort(
-    dropped: list[tuple[str, dict, str]],
-    payload: dict,
-    ctx_map: dict[str, int],
-    discovered: dict[str, int],
-    config: dict | None = None,
-) -> list[tuple[str, dict, str]]:
-    """Dropped candidates whose window still holds the raw prompt, largest first.
-
-    Used only when context fit has dropped every candidate. The drop threshold
-    adds an output reserve to the prompt, so a prompt that itself fits the
-    largest window may still have been dropped everywhere; it is better to try
-    the roomiest model than to refuse a prompt that fits. A context_length_exceeded
-    400 is therefore sent only when the raw prompt estimate exceeds every window.
-    """
-    raw = _estimate_context_tokens(payload)
-    sized = []
-    for c in dropped:
-        window = _model_context_window(c[0], c[2], ctx_map, discovered)
-        if window is not None and window >= raw:
-            sized.append((window, c))
-    sized.sort(key=lambda wc: -wc[0])
-    return [c for _w, c in sized]
 
 
 def _context_length_exceeded(model_full: str, needed: int, largest: int | None) -> Response:
@@ -8443,16 +8440,40 @@ def _note_affinity_pin(affinity_key: str | None) -> None:
         logger.debug("[server:_note_affinity_pin] %s", e)
 
 
+def _note_affinity_commit(provider_name: str, upstream_model: str) -> None:
+    """Record that *provider_name/upstream_model* actually served this request.
+
+    Called by the cycling engines at the point a candidate's reply is accepted
+    (the same point ``on_success`` re-pins), never before trying a candidate.
+    ``_note_selected_model`` runs before each attempt, so the "selected" model
+    of a request whose every candidate failed, including a final HTTP 200
+    that failed the forced-capability or usable-body check, is merely the last
+    one tried; only this record says a reply was committed.
+    """
+    if not has_request_context():
+        return
+    try:
+        state = g.get("llmproxy_affinity")
+        if isinstance(state, dict):
+            state["committed"] = f"{provider_name}/{upstream_model}"
+    except Exception as e:  # noqa: BLE001 - never fail a request over provenance
+        logger.debug("[server:_note_affinity_commit] %s", e)
+
+
 def _affinity_outcome(selected: str | None) -> str | None:
     """``hit``/``moved``/``miss``/``none`` for this request, or None when not tracked.
 
     None as well when no model served the request: a pin cannot have been hit
-    or moved by a reply nobody produced.
+    or moved by a reply nobody produced. "Served" means committed by the
+    cycling engine (``_note_affinity_commit``); *selected* must match it, so a
+    rejected final 200 (selected but never committed) reports nothing.
     """
     if not selected:
         return None
     state = g.get("llmproxy_affinity")
     if not isinstance(state, dict):
+        return None
+    if state.get("committed") != selected:
         return None
     if not state.get("keyed"):
         return "none"
@@ -8743,6 +8764,7 @@ def _proxy_cycling_non_streaming(
             # A success at or above a recorded size limit disproves it.
             _note_accepted_size(provider_name, upstream_model,
                                 _payload_size_bytes(payload))
+            _note_affinity_commit(provider_name, upstream_model)
             if on_success is not None:
                 on_success(provider_name, upstream_model, body, account_id)
             return _stamp_route_headers(
@@ -9174,6 +9196,7 @@ def _proxy_cycling_streaming(
         # A stream that survived the pre-commit window was accepted, so a size
         # limit recorded for this target at or below this request is wrong.
         _note_accepted_size(provider_name, upstream_model, _payload_size_bytes(payload))
+        _note_affinity_commit(provider_name, upstream_model)
         if on_success is not None:
             on_success(provider_name, upstream_model, None, account_id)
         logger.info(
@@ -9389,19 +9412,29 @@ def _session_affinity_header() -> str | None:
 def _scoped_affinity_key(source: str, value: str, payload: dict) -> str:
     """``<source>:<hash>`` of a client-named key, scoped by caller and model.
 
-    The hash covers the caller's ``Authorization`` header (so two API keys
-    never share a pin) and the requested model (so one client's session in two
-    pools keeps two pins). Opaque on purpose: the affinity store, which may be
-    SQLite on disk, never holds the raw session id or cache key.
+    The caller is the pair (``Authorization`` header, client address). The
+    header alone is not an identity: llmproxy does not authenticate callers,
+    so many clients send no header or the same placeholder or shared gateway
+    key, and two of them reusing a session id ("default") would read and
+    overwrite each other's pin. The client address (``request.remote_addr``,
+    the TCP peer, never a spoofable forwarding header) separates them. A
+    caller keeps its pin while its key and address stay the same; callers
+    behind one reverse proxy share an address, so there the header and the
+    session id must tell them apart. The requested model is in the hash too,
+    so one client's session in two pools keeps two pins. Opaque on purpose:
+    the affinity store, which may be SQLite on disk, never holds the raw
+    session id or cache key.
     """
     auth = ""
+    addr = ""
     if has_request_context():
         try:
             auth = request.headers.get("Authorization", "") or ""
+            addr = request.remote_addr or ""
         except Exception:  # noqa: BLE001
-            auth = ""
+            auth = auth or ""
     model = payload.get("model") if isinstance(payload, dict) else None
-    raw = "\x00".join((auth, model if isinstance(model, str) else "", value))
+    raw = "\x00".join((auth, addr, model if isinstance(model, str) else "", value))
     return f"{source}:{hashlib.sha256(raw.encode('utf-8', 'ignore')).hexdigest()[:32]}"
 
 
@@ -9457,7 +9490,8 @@ def _affinity_key(payload: dict) -> str | None:
         explicit = meta.get("prompt_cache_key") if isinstance(meta, dict) else None
     # Client-named keys (an explicit prompt_cache_key or a session header) are
     # short and often guessable ("default"), so each is stored as an opaque
-    # hash scoped by the caller's Authorization and the requested model: two
+    # hash scoped by the caller (Authorization plus client address, see
+    # _scoped_affinity_key) and the requested model: two
     # clients, or one client in two pools, cannot share or overwrite each
     # other's pin, and the raw value never reaches the affinity store. The
     # "pck:"/"session:" source prefix keeps the two namespaces, and the derived
@@ -12561,6 +12595,7 @@ def _proxy_endpoint(
         context_fit = _context_aware_routing_enabled(config)
         ctx_dropped: list[tuple[str, dict, str]] = []
         ctx_demoted = 0
+        ctx_stats: dict = {}
         ctx_big = False
         if context_fit:
             _ctx_map = _get_model_context(config)
@@ -12573,7 +12608,7 @@ def _proxy_endpoint(
                 payload, _ctx_map, _ctx_discovered, config)
             ordered, ctx_dropped, ctx_demoted = _apply_context_fit(
                 ordered, payload, _ctx_map, _ctx_discovered, config,
-                prefer_known=ctx_big,
+                prefer_known=ctx_big, stats=ctx_stats,
             )
         # Route around anything that has already refused a request this large.
         # Runs after every other model-level pass and before accounts are
@@ -12605,45 +12640,41 @@ def _proxy_endpoint(
             if context_fit:
                 tail, _tail_ctx, _tail_dem = _apply_context_fit(
                     tail, payload, _ctx_map, _ctx_discovered, config,
-                    prefer_known=ctx_big)
+                    prefer_known=ctx_big, stats=ctx_stats)
                 ctx_dropped.extend(_tail_ctx)
                 ctx_demoted += _tail_dem
             ordered = ordered + _expand_accounts(tail, payload)
         if context_fit and gate_dropped:
             gate_dropped, _gate_ctx, _gate_dem = _apply_context_fit(
                 gate_dropped, payload, _ctx_map, _ctx_discovered, config,
-                prefer_known=ctx_big)
+                prefer_known=ctx_big, stats=ctx_stats)
             ctx_dropped.extend(_gate_ctx)
             ctx_demoted += _gate_dem
         ordered = ordered + _expand_accounts(gate_dropped, payload)
-        ctx_last_resort = 0
+        # A candidate that holds the raw prompt but not the output reserve was
+        # kept (last, inside its own band and cost tier) by _apply_context_fit,
+        # so an empty pool here means the raw prompt exceeds every window.
+        ctx_last_resort = ctx_stats.get("tight", 0)
         if not ordered and ctx_dropped:
-            # Every candidate was dropped. Refuse only when the raw prompt
-            # exceeds every window; otherwise try the roomiest ones.
-            last = _context_last_resort(
-                ctx_dropped, payload, _ctx_map, _ctx_discovered, config)
-            if not last:
-                needed_tokens = _hard_context_tokens(payload, config)
-                windows = [
-                    w for w in (
-                        _model_context_window(pn, um, _ctx_map, _ctx_discovered)
-                        for pn, _pc, um in ctx_dropped
-                    ) if w is not None
-                ]
-                logger.info(
-                    "  [%s] no candidate can hold ~%d tokens (%d dropped by context fit)",
-                    model_full, needed_tokens, len(ctx_dropped),
-                )
-                return _context_length_exceeded(
-                    model_full, needed_tokens, max(windows) if windows else None)
-            ctx_last_resort = len(last)
-            ordered = _expand_accounts(last, payload)
-        if ctx_dropped or ctx_demoted:
+            needed_tokens = _hard_context_tokens(payload, config)
+            windows = [
+                w for w in (
+                    _model_context_window(pn, um, _ctx_map, _ctx_discovered)
+                    for pn, _pc, um in ctx_dropped
+                ) if w is not None
+            ]
+            logger.info(
+                "  [%s] no candidate can hold ~%d tokens (%d dropped by context fit)",
+                model_full, needed_tokens, len(ctx_dropped),
+            )
+            return _context_length_exceeded(
+                model_full, needed_tokens, max(windows) if windows else None)
+        if ctx_dropped or ctx_demoted or ctx_last_resort:
             # Counted across the primary pool and both tails, after all of
             # them were filtered, so the header reports every drop.
             _fit = (
                 f"{ROUTE_SOURCE_CONTEXT_FIT}=~{_required_context_tokens(payload, config)}tok"
-                f",context_dropped={len(ctx_dropped) - ctx_last_resort}"
+                f",context_dropped={len(ctx_dropped)}"
             )
             if ctx_demoted:
                 _fit += f",context_demoted={ctx_demoted}"
