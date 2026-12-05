@@ -206,7 +206,8 @@ def _call_from_obj(obj, tools: dict) -> dict | None:
     """
     if not isinstance(obj, dict):
         return None
-    if "type" in obj and obj["type"] not in _CALL_TYPES:
+    if "type" in obj and (not isinstance(obj["type"], str) or obj["type"] not in _CALL_TYPES):
+        # JSON Schema and other data use non-string types (lists, objects).
         return None
     if "id" in obj and not isinstance(obj["id"], str):
         return None
@@ -770,6 +771,10 @@ def extract_tool_calls(text: str, tools: dict) -> tuple[str, list[dict], list[st
 
 def _call_signature(name, arguments) -> tuple:
     """A comparable form of one call, to spot a textual echo of a native call."""
+    if not isinstance(name, str):
+        # A malformed native name (a list, an object) must not make the
+        # signature unhashable; validation reports it.
+        name = repr(name)
     if isinstance(arguments, str):
         try:
             value = json.loads(arguments)
@@ -839,8 +844,10 @@ def normalize_completion(data, tools: dict, recover_tools: dict | None = None) -
                     notes.append("markup_duplicate_dropped")
                 if fresh:
                     msg["tool_calls"] = (existing if isinstance(existing, list) else []) + fresh
-                    if choice.get("finish_reason") in (None, "stop"):
-                        choice["finish_reason"] = "tool_calls"
+                # Signal by the calls that survive, including a native call
+                # whose textual echo was dropped.
+                if msg.get("tool_calls") and choice.get("finish_reason") in (None, "stop"):
+                    choice["finish_reason"] = "tool_calls"
                 msg["content"] = remaining.strip() or None
                 notes.extend(f"markup:{f}" for f in families)
     return notes
@@ -874,8 +881,12 @@ def validate_call(name, arguments, tools: dict) -> str | None:
         except (ValueError, TypeError):
             return f"{name}: arguments are not valid JSON"
     else:
-        if not isinstance(arguments, str) or not arguments.strip():
+        if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
+            # Absent arguments mean "no arguments".
             args = {}
+        elif not isinstance(arguments, str):
+            # A raw array, number or Boolean is malformed, not absent.
+            return f"{name}: arguments are not a JSON object"
         else:
             try:
                 # Strict JSON: NaN, Infinity and -Infinity are not JSON and a
@@ -937,7 +948,7 @@ def validate_completion(data, tools: dict) -> list[str]:
 
 class _ChoiceState:
     __slots__ = ("held", "started", "bare", "native", "native_slots", "slot_map", "next_index",
-                 "synthesized", "pending", "consolidated", "bad")
+                 "synthesized", "pending", "consolidated", "bad", "deduped")
 
     def __init__(self) -> None:
         self.held = ""
@@ -956,6 +967,8 @@ class _ChoiceState:
         self.consolidated = False
         # structural problems seen in native deltas (a non-object function)
         self.bad: list[str] = []
+        # a recovered call was dropped as an echo of a native call
+        self.deduped = False
 
 
 class ToolCallStreamRewriter:
@@ -1045,12 +1058,21 @@ class ToolCallStreamRewriter:
                     return "", []
                 st.bare = False
             else:
-                remaining, calls, families = extract_tool_calls(buf, self.recover)
+                try:
+                    remaining, calls, families = extract_tool_calls(buf, self.recover)
+                except Exception:  # noqa: BLE001 - a parser bug must not lose held text
+                    logger.warning("[toolcall_repair] parser error; releasing held text", exc_info=True)
+                    return buf, []
                 if calls:
                     self.families.extend(families)
                     return remaining, calls
                 return buf, []
-        emit, calls, held, families = _scan(buf, self.recover, final)
+        try:
+            emit, calls, held, families = _scan(buf, self.recover, final)
+        except Exception:  # noqa: BLE001 - a parser bug must not lose held text
+            logger.warning("[toolcall_repair] parser error; releasing held text", exc_info=True)
+            st.bare = False
+            return buf, []
         self.families.extend(families)
         st.held = held
         return emit, calls
@@ -1119,6 +1141,7 @@ class ToolCallStreamRewriter:
                 fn = call["function"]
                 if _call_signature(fn["name"], fn["arguments"]) in native_sigs:
                     self.duplicates_dropped += 1
+                    st.deduped = True
                     continue
                 slot = self._free_slot(st)
                 st.native[slot] = [fn["name"], fn["arguments"]]
@@ -1184,10 +1207,11 @@ class ToolCallStreamRewriter:
                 if tail:
                     changed = True
                     choice["finish_reason"] = None
-                    final_finish = "tool_calls" if st.synthesized and finish == "stop" else finish
+                    calls_signalled = st.synthesized or st.deduped
+                    final_finish = "tool_calls" if calls_signalled and finish == "stop" else finish
                     tail.append(self._chunk(index, {}, final_finish))
                     extra.extend(tail)
-                elif st.synthesized and finish == "stop":
+                elif (st.synthesized or st.deduped) and finish == "stop":
                     choice["finish_reason"] = "tool_calls"
                     changed = True
         out: list = []

@@ -888,3 +888,243 @@ def test_stream_double_encoded_native_args_repaired_when_held(server, monkeypatc
     assert len(posts) == 1
     calls = _stream_calls(body)
     assert len(calls) == 1 and json.loads(calls[0][1]) == {"command": "ls"}
+
+
+# ── review fix round 2 (PR #193): codex review2 and agy review2 ─────────────
+
+ANTH = get_outbound("anthropic")
+RESP_OUT = get_outbound("responses")
+
+
+def _ev(name, obj):
+    return f"event: {name}\ndata: {json.dumps(obj)}\n\n".encode()
+
+
+def _anth_opening():
+    return [
+        _ev("message_start", {"type": "message_start",
+                              "message": {"model": "m", "usage": {"input_tokens": 5}}}),
+        _ev("content_block_start", {"type": "content_block_start", "index": 0,
+                                    "content_block": {"type": "tool_use", "id": "t1",
+                                                      "name": "bash", "input": {}}}),
+    ]
+
+
+def _anth_args(text):
+    return _ev("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                       "delta": {"type": "input_json_delta", "partial_json": text}})
+
+
+def _anth_end():
+    return [
+        _ev("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                              "usage": {"output_tokens": 7}}),
+        _ev("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def _policy(server, payload=PAYLOAD):
+    return server._toolcall_policy(payload, "chat/completions")
+
+
+# codex2 1: Anthropic tool_choice none survives canonicalization
+
+def test_anthropic_tool_choice_none_disables_recovery(server):
+    body = {"model": "x", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "bash", "input_schema": TOOLS[0]["function"]["parameters"]}],
+            "tool_choice": {"type": "none"}}
+    canonical = get_inbound("anthropic").to_canonical_request(body)
+    assert canonical.get("tool_choice") == "none"
+    policy = _policy(server, canonical)
+    assert policy.recover == {}
+    example = '{"name": "bash", "arguments": {"command": "ls"}}'
+    out, _notes, _problems = server._repair_completion_body(_completion(example), policy)
+    msg = json.loads(out)["choices"][0]["message"]
+    assert msg["content"] == example
+    assert not msg.get("tool_calls")
+
+
+# codex2 2 / agy2 3: native end markers are read from parsed events
+
+def test_hold_argument_text_naming_end_marker_is_not_terminal(server):
+    buffered = _anth_opening()
+    frames = [_anth_args('{"command": "echo message_stop response.completed'),
+              _anth_args(' done"}'), *_anth_end()]
+    decision, detail, _rest = server._hold_tool_stream(
+        iter(frames), buffered, ANTH, max_bytes=10**6, max_seconds=5,
+    )
+    assert (decision, detail) == ("tool", "complete")
+    assert buffered[-1] == frames[-1]
+    assert server._stream_toolcall_problems(buffered, ANTH, _policy(server)) == ([], False)
+
+
+def test_hold_responses_completed_waits_for_its_data_line(server):
+    release = threading.Event()
+    opening = [
+        _ev("response.created", {"type": "response.created", "response": {"model": "m"}}),
+        _ev("response.output_item.added", {
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": ""}}),
+    ]
+    completed = json.dumps({"type": "response.completed", "response": {
+        "model": "m", "status": "completed",
+        "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7}}})
+
+    def upstream():
+        yield _ev("response.function_call_arguments.delta", {
+            "type": "response.function_call_arguments.delta", "output_index": 0,
+            "delta": '{"command": "ls"}'})
+        yield b"event: response.completed\n"
+        yield f"data: {completed}\n\n".encode()
+        release.wait(10)
+
+    buffered = list(opening)
+    try:
+        decision, detail, _rest = server._hold_tool_stream(
+            upstream(), buffered, RESP_OUT, max_bytes=10**6, max_seconds=5,
+        )
+    finally:
+        release.set()
+    assert (decision, detail) == ("tool", "complete")
+    assert b'"usage"' in b"".join(buffered)
+
+
+# codex2 3 / agy2 2: the synthetic finish of a partial native copy is not a finish
+
+def test_hold_anthropic_slow_arguments_not_cut_by_grace(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+
+    def upstream():
+        time.sleep(0.6)
+        yield _anth_args('{"command": "ls"}')
+        yield from _anth_end()
+
+    buffered = _anth_opening()
+    decision, detail, _rest = server._hold_tool_stream(
+        upstream(), buffered, ANTH, max_bytes=10**6, max_seconds=5,
+    )
+    assert (decision, detail) == ("tool", "complete")
+    assert server._stream_toolcall_problems(buffered, ANTH, _policy(server)) == ([], False)
+
+
+# codex2 3 / agy2 1: after the grace period the relay does not wait on the socket
+
+def test_stream_finish_then_silence_relay_ends_after_grace(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+    release = threading.Event()
+    frames = _tool_stream(['{"command": "ls"}'])[:-1]  # no [DONE], connection stays open
+    monkeypatch.setattr(server.requests, "post",
+                        lambda url, **kw: HangingStreamResp(frames, release))
+    started = time.monotonic()
+    try:
+        _resp, body, _reason = _run_stream(server, cands=CANDS[:1])
+    finally:
+        release.set()
+    assert time.monotonic() - started < 3
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+    assert b"timed out" not in body and b"error" not in body
+
+
+# codex2 3: the opening window is wall-clock bounded for a tool request
+
+def test_open_window_bounded_on_silent_preamble(server):
+    release = threading.Event()
+    later = _delta_frame({"content": "hi"})
+
+    class Resp(FakeStreamResp):
+        def iter_content(self, chunk_size=None):
+            yield ROLE
+            release.wait(10)
+            yield later
+
+    started = time.monotonic()
+    error_body, buffered, rest, reason = server._open_stream_window(
+        Resp([]), get_outbound(None), max_bytes=10**6, max_seconds=0.3, bounded=True,
+    )
+    elapsed = time.monotonic() - started
+    release.set()
+    assert elapsed < 2
+    assert (error_body, buffered, reason) == (None, [ROLE], "budget")
+    assert list(rest) == [later]
+
+
+# codex2 4: the helper thread never reads past the end marker
+
+def test_prefetch_does_not_read_after_done(server, monkeypatch):
+    readers = []
+
+    class Capture(server._PrefetchIter):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            readers.append(self)
+
+    monkeypatch.setattr(server, "_PrefetchIter", Capture)
+    release = threading.Event()
+    after = []
+
+    def upstream():
+        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+        yield _delta_frame({}, "tool_calls")
+        yield DONE
+        after.append("read after [DONE]")
+        release.wait(10)
+
+    try:
+        decision, detail, rest = server._hold_tool_stream(
+            upstream(), _tool_opening(), get_outbound(None), max_bytes=10**6, max_seconds=5,
+        )
+        assert (decision, detail) == ("tool", "complete")
+        assert list(rest) == []
+        for r in readers:
+            r._thread.join(1)
+        assert after == []
+        assert readers and not any(r._thread.is_alive() for r in readers)
+    finally:
+        release.set()
+
+
+# codex2 5: full-buffer mode keeps the remainder past the byte cap
+
+def test_stream_buffer_full_cap_keeps_remainder(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"stream_buffer_full": True,
+                                                   "stream_buffer_max_bytes": 400})
+    args = '{"command": "' + "x" * 600 + '"}'
+    frags = [args[i:i + 50] for i in range(0, len(args), 50)]
+    monkeypatch.setattr(server.requests, "post",
+                        lambda url, **kw: FakeStreamResp(_tool_stream(frags)))
+    _resp, body, _reason = _run_stream(server, cands=CANDS[:1])
+    assert _stream_calls(body) == [("bash", args)]
+    assert b'"finish_reason":"tool_calls"' in body.replace(b" ", b"")
+    assert body.rstrip().endswith(b"data: [DONE]")
+
+
+# codex2 6: structured JSON output streams through intact
+
+def test_stream_json_schema_text_reaches_client(server, monkeypatch):
+    text = '{"type": ["string", "null"], "description": "x"}'
+    frames = [ROLE, _delta_frame({"content": text}), _delta_frame({}, "stop"), DONE]
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: FakeStreamResp(frames))
+    _resp, body, _reason = _run_stream(server, cands=CANDS[:1])
+    got = "".join((c["choices"][0]["delta"].get("content") or "")
+                  for c in _chunks(body) if c.get("choices"))
+    assert got == text
+
+
+# codex2 7: a repair error never hides validation
+
+def test_repair_body_malformed_native_name_is_a_problem(server):
+    body = json.dumps({"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "a", "type": "function", "function": {"name": [], "arguments": "{}"}}]}}]}).encode()
+    _out, _notes, problems = server._repair_completion_body(body, _policy(server))
+    assert problems == ["tool call has no function name"]
+
+
+def test_repair_body_normalizer_crash_still_validates(server, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("normalizer bug")
+
+    monkeypatch.setattr(server._toolcall, "normalize_completion", boom)
+    _out, _notes, problems = server._repair_completion_body(_completion(tool_args="{}"), _policy(server))
+    assert problems == ["bash: missing required argument 'command'"]
