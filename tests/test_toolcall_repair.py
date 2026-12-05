@@ -961,6 +961,27 @@ def test_qwen_compact_complete_parameters_parse():
     assert [_args(c) for c in calls] == [{"city": "Oslo", "country": "Norway"}]
 
 
+def test_qwen_compact_many_parameters_builds_name_sets_once(monkeypatch):
+    # The declared and given name sets are built once per function call, not
+    # once per parameter: 8,000 parameters used to take seconds (quadratic).
+    n = 8000
+    tools = {"big": {"properties": {f"p{i}": {"type": "string"} for i in range(n)}}}
+    body = "".join(f"<parameter=p{i}>v{i}</parameter>" for i in range(n))
+    text = f"<tool_call><function=big>{body}</function></tool_call>"
+    calls_to = []
+    real = t._qwen_sibling_names
+
+    def counting(schema, params):
+        calls_to.append(1)
+        return real(schema, params)
+
+    monkeypatch.setattr(t, "_qwen_sibling_names", counting)
+    _out, calls, _fams = t.extract_tool_calls(text, tools)
+    assert len(calls) == 1
+    assert len(_args(calls[0])) == n
+    assert len(calls_to) == 1
+
+
 QWEN_LITERAL_MENTIONS = [
     # an undeclared parameter name is not a sibling: the value just mentions it
     ("<tool_call><function=weather><parameter=city>Oslo, see <parameter=zone> notes"

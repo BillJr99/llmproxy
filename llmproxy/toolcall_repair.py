@@ -443,7 +443,15 @@ def _parse_deepseek_tokens(text: str, tools: dict, final: bool):
     return calls, end
 
 
-def _qwen_swallowed_sibling(value: str, schema, params) -> bool:
+def _qwen_sibling_names(schema, params):
+    """The declared and given parameter names, built once per function call."""
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    declared = set(props) if isinstance(props, dict) and props else None
+    given = {p.group(1) for p in params}
+    return declared, given
+
+
+def _qwen_swallowed_sibling(value: str, declared, given) -> bool:
     """True when *value* holds the opening of a sibling parameter.
 
     That happens when the parameter before it lost its closing tag, so the
@@ -455,9 +463,6 @@ def _qwen_swallowed_sibling(value: str, schema, params) -> bool:
     """
     if _QWEN_PARAM_OPEN.search(value):
         return True
-    props = schema.get("properties") if isinstance(schema, dict) else None
-    declared = set(props) if isinstance(props, dict) and props else None
-    given = {p.group(1) for p in params}
     for m in _QWEN_PARAM_TAG.finditer(value):
         before = value[m.start() - 1] if m.start() else ""
         after = value[m.end()] if m.end() < len(value) else ""
@@ -500,7 +505,8 @@ def _parse_qwen(text: str, tools: dict, final: bool):
             if _QWEN_PARAM.sub("", inner).strip():
                 return FAIL
             params = list(_QWEN_PARAM.finditer(inner))
-            if any(_qwen_swallowed_sibling(p.group(2), tools[name], params) for p in params):
+            declared, given = _qwen_sibling_names(tools[name], params)
+            if any(_qwen_swallowed_sibling(p.group(2), declared, given) for p in params):
                 # A truncated parameter swallowed the next one: not a clean call.
                 return FAIL
             args = {
