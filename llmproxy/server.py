@@ -366,6 +366,15 @@ _model_route_cache_lock = threading.Lock()
 # context can never disagree about which models exist.
 _model_context_cache: dict[str, int] = {}
 
+# Context windows INFERRED for models whose own provider lists none, keyed like
+# ``_model_context_cache``. Each entry is the most common window that other
+# providers report for the same weights (joined on
+# ``flagship.normalize_model_id``). Kept apart from the discovered cache on
+# purpose: the flagship spec gate reads that cache as "this exact endpoint said
+# so" and must not start treating a borrowed number as native. Replaced
+# wholesale on every rebuild (one reference swap), so readers never need a lock.
+_model_context_inferred: dict[str, int] = {}
+
 # Capabilities each provider publishes about its own models, keyed by
 # lowercased "provider/upstream_id". Kept beside the context cache and rebuilt
 # with it, from the same listing, so it costs no extra fetch and can never
@@ -2926,6 +2935,8 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
             if caps:
                 new_caps[f"{route[0]}/{route[1]}".lower()] = caps
 
+    new_inferred = _infer_sibling_context(set(new_cache.values()), new_context)
+
     with _model_route_cache_lock:
         if only_if_empty and _model_route_cache:
             logger.info(
@@ -2940,6 +2951,8 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
         # never see routes from one rebuild and context from another.
         _model_context_cache.clear()
         _model_context_cache.update(new_context)
+        global _model_context_inferred
+        _model_context_inferred = new_inferred
         _model_capability_cache.clear()
         _model_capability_cache.update(new_caps)
     # The listing layer is built from the capability snapshot just swapped, so
@@ -2952,11 +2965,63 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
         # len(new_cache) is twice the model count while len(new_context) is not
         # — printed side by side they read as though at most half the models
         # have a known context window.
-        "[server:_rebuild_route_cache] %d model(s) (%d with a known context window) in %.1fs",
-        len(set(new_cache.values())), len(new_context),
+        "[server:_rebuild_route_cache] %d model(s) (%d with a known context window, "
+        "%d more inferred from other providers) in %.1fs",
+        len(set(new_cache.values())), len(new_context), len(new_inferred),
         time.monotonic() - _rebuild_started,
     )
     return all_models
+
+
+def _infer_sibling_context(
+    routes: set[tuple[str, str]],
+    known: dict[str, int],
+) -> dict[str, int]:
+    """Borrow a context window for every route whose provider lists none.
+
+    Several free gateways (tokenrouter, aihubmix, teamorouter, the opencode
+    console) publish no ``context_length`` at all, while the same weights are
+    listed with a window by other providers in the same deployment. This joins
+    them on ``flagship.normalize_model_id`` and takes the MOST COMMON window
+    among the siblings (ties go to the smaller one), so a single gateway that
+    reports its output cap as ``context_length`` cannot drag the answer down.
+
+    Why borrowing is safe for routing even though a free variant may really be
+    smaller than its parent: context fit only ever DROPS a model whose window is
+    known to be too small. A borrowed parent window errs high, so at worst it
+    keeps a model that 400s, which is exactly what happened before any window
+    was known. It never removes a model that would have worked. A
+    ``model_context`` config entry overrides the borrowed value.
+    """
+    from collections import Counter
+
+    from .flagship import normalize_model_id
+
+    by_family: dict[str, Counter] = {}
+    for qualified, window in known.items():
+        _pn, _sep, upstream = qualified.partition("/")
+        key = normalize_model_id(upstream)
+        if key:
+            by_family.setdefault(key, Counter())[window] += 1
+    out: dict[str, int] = {}
+    if not by_family:
+        return out
+    for provider_name, upstream in routes:
+        qualified = f"{provider_name}/{upstream}".lower()
+        if qualified in known:
+            continue
+        counts = by_family.get(normalize_model_id(upstream))
+        if not counts:
+            continue
+        # Highest count first, then the smaller window on a tie.
+        window, _n = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        out[qualified] = window
+    return out
+
+
+def _get_model_context_inferred() -> dict[str, int]:
+    """The current map of borrowed context windows (see ``_infer_sibling_context``)."""
+    return _model_context_inferred
 
 
 def _coerce_context_length(value) -> int | None:
@@ -5169,6 +5234,30 @@ def _infer_local_reasoning_level(model_id: str) -> str:
     return _infer_reasoning_level(model_id)
 
 
+def _advertise_virtual_context(vmodel: dict, config: dict | None = None) -> None:
+    """Give a virtual model the ``context_length`` of its pool (see ``_virtual_context_length``).
+
+    Clients such as omp, pi and opencode size their own history compaction from
+    this field; without it they fell back to a local guess. Fusion is skipped:
+    it fans one prompt out to a whole panel, so no single window describes it.
+    Never raises: a listing must not fail over one pool's metadata.
+    """
+    try:
+        if _is_fusion_model(vmodel["id"]):
+            return
+        # Never trigger a discovery fetch from here: with an empty route cache
+        # each lookup below would rebuild it, once per virtual model.
+        with _model_route_cache_lock:
+            if not _model_route_cache:
+                return
+        window = _virtual_context_length(_get_virtual_candidates(vmodel["id"]), config)
+        if window is not None:
+            vmodel.setdefault("context_length", window)
+            vmodel.setdefault("max_model_len", window)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("[server:_advertise_virtual_context] %s: %s", vmodel.get("id"), e)
+
+
 def _advertise_model_context(model: dict) -> None:
     input_limit = model.get("max_input_tokens")
     if type(input_limit) is int or (type(input_limit) is float and math.isfinite(input_limit)):
@@ -5520,6 +5609,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
         if vparams:
             vmodel["supported_parameters"] = vparams
             _advertise_reasoning(vmodel, vparams)
+        _advertise_virtual_context(vmodel, config)
 
     full_list = synthetic + all_models
 
@@ -5582,14 +5672,20 @@ def get_model(model_id: str) -> Response:
             candidates = _flagship_ordered_candidates(
                 candidates, _get_flagship_scores(),
                 _get_normalized_free_limits(load_config()))
-        return jsonify({
+        body = {
             "id": _display_id(model_id),
             "object": "model",
             "owned_by": "llmproxy",
             "name": _virtual_display_name(model_id),
             "_note": f"Virtual model: '{model_id}' cycles through matching candidates until one succeeds.",
             "_candidates": [f"{pn}/{um}" for pn, _, um in candidates],
-        })
+        }
+        if not _is_fusion_model(model_id):
+            window = _virtual_context_length(candidates)
+            if window is not None:
+                body["context_length"] = window
+                body["max_model_len"] = window
+        return jsonify(body)
 
     # Prefer the route cache so clients can use the display ID they got from
     # /v1/models directly.  Fall back to parse_model_string for slash format.
@@ -6703,6 +6799,26 @@ _CONTEXT_SAFETY_FACTOR: float = 1.30
 # tool-calling agent's turn (a call plus a short rationale), not for prose.
 _CONTEXT_OUTPUT_RESERVE: int = 4096
 
+# Built-in context windows for free routing targets whose provider publishes
+# none in its /models listing. These are the models that actually serve the
+# free virtuals (llmproxy/flagship__free, llmproxy/free) in practice, so without
+# an entry here context-aware routing was blind for nearly all free traffic.
+# Each value is the window the same weights are listed with by the providers
+# that do report one (the consensus value, read from a live /v1/models listing
+# on 2026-12-04). A free variant can be capped below its parent; that errs on
+# the side of keeping a candidate, which is the safe direction because context
+# fit drops only models KNOWN to be too small. ``config['model_context']``
+# overrides any entry here, and a provider that starts reporting its own window
+# wins over this table too.
+_DEFAULT_MODEL_CONTEXT: dict[str, int] = {
+    "tokenrouter/deepseek/deepseek-v4.1-flash-1017-free": 1048576,
+    "opencode-console/deepseek-v4.1-flash-free": 1048576,
+    "tokenharbor/deepseek-v4.1-flash:free": 1048576,
+    "aihubmix/coding-glm-5.3-free": 1048576,
+    "aihubmix/coding-kimi-k3-free": 1048576,
+    "teamorouter/gemini-4-hydrogen-free": 1048576,
+}
+
 
 def _get_model_context(config: dict) -> dict[str, int]:
     """Return ``config['model_context']`` as a lowercased map of id -> positive int.
@@ -6742,13 +6858,19 @@ def _model_context_window(
     upstream_id: str,
     ctx_map: dict[str, int],
     discovered: dict[str, int],
+    inferred: dict[str, int] | None = None,
 ) -> int | None:
-    """One model's context window: config override first, then discovery.
+    """One model's context window, most authoritative source first.
 
-    Config wins deliberately. Several OpenAI-compatible gateways report their
-    *output* cap in ``context_length``, so ``model_context`` exists exactly to
-    correct an upstream that misreports. Returns None when nothing is known,
-    which callers must treat as neutral.
+    1. ``config['model_context']`` (bare or qualified id). Config wins
+       deliberately: several OpenAI-compatible gateways report their *output*
+       cap in ``context_length``, so this exists to correct one that misreports.
+    2. The provider's own /models listing (*discovered*).
+    3. The built-in ``_DEFAULT_MODEL_CONTEXT`` table for known free targets.
+    4. A window borrowed from other providers listing the same weights
+       (*inferred*, defaulting to the live ``_model_context_inferred`` map).
+
+    Returns None when nothing is known, which callers must treat as neutral.
     """
     bare = ctx_map.get(upstream_id.lower())
     if bare is not None:
@@ -6756,7 +6878,15 @@ def _model_context_window(
     qualified = f"{provider_name}/{upstream_id}".lower()
     if qualified in ctx_map:
         return ctx_map[qualified]
-    return discovered.get(qualified)
+    found = discovered.get(qualified)
+    if found is not None:
+        return found
+    found = _DEFAULT_MODEL_CONTEXT.get(qualified)
+    if found is not None:
+        return found
+    if inferred is None:
+        inferred = _model_context_inferred
+    return inferred.get(qualified)
 
 
 def _estimate_context_tokens(payload: dict) -> int:
@@ -6838,6 +6968,109 @@ def _order_by_context_fit(
     if not any(too_small(c) for c in candidates):
         return candidates
     return sorted(candidates, key=too_small)
+
+
+def _context_aware_routing_enabled(config: dict | None = None) -> bool:
+    """Whether virtual-model routing filters candidates by context window.
+
+    On by default since the free routes gained known windows: a conversation
+    that has outgrown a model used to be sent to it anyway, 400, and walk the
+    whole pool. ``server.context_aware_routing: false`` in the config still
+    turns it off.
+    """
+    return _config_bool("context_aware_routing", True, config)
+
+
+def _apply_context_fit(
+    candidates: list[tuple[str, dict, str]],
+    payload: dict,
+    ctx_map: dict[str, int],
+    discovered: dict[str, int],
+    config: dict | None = None,
+    inferred: dict[str, int] | None = None,
+) -> tuple[list[tuple[str, dict, str]], list[tuple[str, dict, str]]]:
+    """Split candidates into ``(kept, dropped)`` by known context window.
+
+    A candidate whose window is KNOWN and smaller than the request needs is
+    dropped: it would answer with a non-transient 400, so trying it only costs a
+    round trip. A candidate with an UNKNOWN window is kept as a last resort,
+    behind every candidate known to fit, because once a request is big enough to
+    overflow some known window, an unknown window is a gamble. Order within each
+    band is preserved, so the earlier ranking passes still decide among the
+    models that fit.
+
+    Returns *candidates* itself (and an empty dropped list) when nothing is
+    known to overflow, which is the common case, so the pass costs the earlier
+    passes nothing on ordinary requests.
+    """
+    if not candidates:
+        return candidates, []
+    needed = _required_context_tokens(payload, config)
+    fits: list[tuple[str, dict, str]] = []
+    unknown: list[tuple[str, dict, str]] = []
+    dropped: list[tuple[str, dict, str]] = []
+    for c in candidates:
+        window = _model_context_window(c[0], c[2], ctx_map, discovered, inferred)
+        if window is None:
+            unknown.append(c)
+        elif window < needed:
+            dropped.append(c)
+        else:
+            fits.append(c)
+    if not dropped:
+        return candidates, []
+    return fits + unknown, dropped
+
+
+def _context_length_exceeded(model_full: str, needed: int, largest: int | None) -> Response:
+    """One OpenAI-style ``context_length_exceeded`` 400 for a request nothing can hold.
+
+    Sent instead of walking the pool when every candidate's window is known
+    and too small, so the client gets a clean signal to compact its history
+    rather than a string of upstream 400s ending in a 503.
+    """
+    limit = f" The largest window in the pool is {largest} tokens." if largest else ""
+    body = {
+        "error": {
+            "message": (
+                f"This request needs about {needed} tokens of context (estimate, "
+                f"including output room), more than any '{_display_id(model_full)}' "
+                f"candidate can hold.{limit} Shorten or compact the conversation."
+            ),
+            "type": "invalid_request_error",
+            "param": "messages",
+            "code": "context_length_exceeded",
+        }
+    }
+    return _error_body_response(body, 400)
+
+
+def _virtual_context_length(
+    candidates: list[tuple[str, dict, str]],
+    config: dict | None = None,
+) -> int | None:
+    """The context window to advertise for a virtual model's pool.
+
+    The LARGEST known window among the current candidates while context-aware
+    routing is on (the default): a request that needs more than a smaller
+    member holds is routed only to members that can take it, so the client can
+    use the pool's full capacity, and a request beyond even the largest gets a
+    clean ``context_length_exceeded``. With routing turned off a big request
+    may still land on the smallest member, so the SMALLEST known window is the
+    only honest answer then. None when no member's window is known.
+    """
+    cfg = config if config is not None else load_config()
+    ctx_map = _get_model_context(cfg)
+    discovered = _get_model_context_snapshot()
+    windows = [
+        w for w in (
+            _model_context_window(pn, um, ctx_map, discovered)
+            for pn, _cfg, um in candidates
+        ) if w is not None
+    ]
+    if not windows:
+        return None
+    return max(windows) if _context_aware_routing_enabled(cfg) else min(windows)
 
 
 # Token thresholds for mapping a request's estimated input size to a reasoning
@@ -7903,6 +8136,14 @@ def _escalate_budget_if_starved(
 
 ROUTE_HEADER_SELECTED_MODEL = "X-LLMProxy-Selected-Model"
 ROUTE_HEADER_ROUTE_REASON = "X-LLMProxy-Route-Reason"
+# Short alias of the selected upstream, same value as X-LLMProxy-Selected-Model.
+ROUTE_HEADER_MODEL = "X-LLMProxy-Model"
+# Whether this turn stayed on the model its conversation was pinned to:
+# hit (served by the pinned model), moved (pinned elsewhere, served by another),
+# miss (keyed conversation with no live pin yet), none (no conversation key).
+# Only sent when model pinning is active for the request (a free pool with
+# server.free_tier_cache_affinity on).
+ROUTE_HEADER_AFFINITY = "X-LLMProxy-Affinity"
 # Every provenance header shares this prefix, which is what lets a response
 # rebuild copy them forward without having to know their individual names.
 ROUTE_HEADER_PREFIX = "x-llmproxy-"
@@ -7948,9 +8189,40 @@ def _note_selected_model(
         g.llmproxy_selected_model = f"{provider_name}/{upstream_model}"
         if route_reason is not None:
             g.llmproxy_route_reason = _route_reason_with_attempt(route_reason, attempt_index)
-    except Exception as e:  # noqa: BLE001 — never fail a request over provenance
+    except Exception as e:  # noqa: BLE001 - never fail a request over provenance
         print(f"[server:_note_selected_model] {e}")
         traceback.print_exc()
+
+
+def _note_affinity_pin(affinity_key: str | None) -> None:
+    """Remember, for the response headers, which model this conversation was pinned to.
+
+    Read BEFORE the turn runs, because a success re-pins to whatever served it.
+    A no-op outside a request context.
+    """
+    if not has_request_context():
+        return
+    try:
+        target = _affinity_pinned_target(affinity_key) if affinity_key else None
+        g.llmproxy_affinity = {
+            "keyed": bool(affinity_key),
+            "pin": f"{target[0]}/{target[1]}" if target else None,
+        }
+    except Exception as e:  # noqa: BLE001 - never fail a request over provenance
+        logger.debug("[server:_note_affinity_pin] %s", e)
+
+
+def _affinity_outcome(selected: str | None) -> str | None:
+    """``hit``/``moved``/``miss``/``none`` for this request, or None when not tracked."""
+    state = g.get("llmproxy_affinity")
+    if not isinstance(state, dict):
+        return None
+    if not state.get("keyed"):
+        return "none"
+    pin = state.get("pin")
+    if not pin:
+        return "miss"
+    return "hit" if selected == pin else "moved"
 
 
 def _stamp_route_provenance(resp: "Response") -> "Response":
@@ -7972,6 +8244,12 @@ def _stamp_route_provenance(resp: "Response") -> "Response":
         reason = g.get("llmproxy_route_reason")
         if reason and ROUTE_HEADER_ROUTE_REASON not in resp.headers:
             resp.headers[ROUTE_HEADER_ROUTE_REASON] = reason
+        served = resp.headers.get(ROUTE_HEADER_SELECTED_MODEL) or selected
+        if served and ROUTE_HEADER_MODEL not in resp.headers:
+            resp.headers[ROUTE_HEADER_MODEL] = served
+        outcome = _affinity_outcome(served)
+        if outcome and ROUTE_HEADER_AFFINITY not in resp.headers:
+            resp.headers[ROUTE_HEADER_AFFINITY] = outcome
     except Exception as e:  # noqa: BLE001 — never fail a served response over a header
         print(f"[server:_stamp_route_provenance] {e}")
         traceback.print_exc()
@@ -8829,12 +9107,59 @@ _AFFINITY_KEY_MAX_CHARS = 4096
 _AFFINITY_MIN_SYSTEM_CHARS = 200
 
 
+# Request headers a client may use to name its conversation. Checked in this
+# order after an explicit ``prompt_cache_key``. Werkzeug folds ``_`` and ``-``
+# together, so ``Session-Id`` also matches the ``session_id`` header Codex
+# sends. ``server.affinity_session_headers`` (a list) replaces the default set.
+_DEFAULT_SESSION_HEADERS: tuple[str, ...] = (
+    "X-Session-Id",
+    "X-Conversation-Id",
+    "Session-Id",
+    "Conversation-Id",
+    "X-Claude-Code-Session-Id",
+)
+
+
+def _session_affinity_header() -> str | None:
+    """The client's own session id from a request header, or None.
+
+    A no-op outside a request context, so routing helpers stay directly
+    callable from unit tests and from code that runs after the request ended.
+    """
+    if not has_request_context():
+        return None
+    try:
+        names = _config_list("affinity_session_headers", None)
+        if names is None:
+            names = list(_DEFAULT_SESSION_HEADERS)
+        for name in names:
+            if not isinstance(name, str) or not name.strip():
+                continue
+            value = request.headers.get(name.strip())
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:_AFFINITY_KEY_MAX_CHARS]
+    except Exception as e:  # noqa: BLE001 - a routing hint must never fail a request
+        logger.debug("[server:_session_affinity_header] %s", e)
+    return None
+
+
+def _config_list(key: str, default, config: dict | None = None):
+    """Read ``server.<key>`` as a list, or *default* when absent or not a list."""
+    try:
+        cfg = config if config is not None else load_config()
+        value = cfg.get("server", {}).get(key)
+        return value if isinstance(value, list) else default
+    except Exception:  # noqa: BLE001
+        return default
+
+
 def _affinity_key(payload: dict) -> str | None:
     """Return a stable key identifying this CONVERSATION, or None.
 
     Prefers a client-supplied ``prompt_cache_key`` (top-level or under
-    ``metadata``), which is the only source that knows what the client considers
-    one conversation. Otherwise the key is derived from the conversation's
+    ``metadata``), then a client session header (``X-Session-Id`` and the others
+    in ``_DEFAULT_SESSION_HEADERS``); those are the only sources that know what
+    the client considers one conversation. Otherwise the key is derived from the conversation's
     **root**: every system turn, plus the first non-system turn. Those are the
     only messages an agentic client does not rewrite, so the key is identical on
     turn 1 and on turn 40.
@@ -8870,6 +9195,13 @@ def _affinity_key(payload: dict) -> str | None:
         explicit = meta.get("prompt_cache_key") if isinstance(meta, dict) else None
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()[:_AFFINITY_KEY_MAX_CHARS]
+
+    # Next, a session id the client sends as a header (X-Session-Id and the
+    # like, see _DEFAULT_SESSION_HEADERS). It survives a rewritten system
+    # prompt, which the derived root hash below does not.
+    session = _session_affinity_header()
+    if session:
+        return f"session:{session}"
 
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -11845,6 +12177,9 @@ def _proxy_endpoint(
             ordered = _cycling_candidates(candidates)
             decisions.append(ROUTE_SOURCE_CYCLING)
 
+        # Computed once, inside the request context, because a session header
+        # can be part of the key and on_success may run without one.
+        request_affinity_key = _affinity_key(payload)
         # Record token/cost (and request count) for every cycled candidate,
         # scoped to the account that actually served it so per-account free-tier
         # quota is metered independently.
@@ -11863,7 +12198,7 @@ def _proxy_endpoint(
             # turn keeps the same model (and therefore the same prompt cache and
             # the same tool-calling conventions) until it stops working.
             if is_free_virtual and _free_tier_cache_affinity_enabled(config):
-                _record_affinity_success(_affinity_key(payload), pn, um)
+                _record_affinity_success(request_affinity_key, pn, um)
         # Proactively prefer candidates that support the capabilities this
         # request needs (tools/vision/reasoning/json).  Stable, never drops
         # candidates, and a no-op when nothing is needed or no metadata exists.
@@ -11932,7 +12267,8 @@ def _proxy_endpoint(
         # still gets the best-ranked candidate and best-first is never
         # contradicted. See _order_by_sticky_affinity.
         if is_free_virtual and _free_tier_cache_affinity_enabled(config):
-            akey = _affinity_key(payload)
+            akey = request_affinity_key
+            _note_affinity_pin(akey)
             if akey and len(ordered) > 1:
                 pinned = ordered[0] if ordered else None
                 ordered = _order_by_sticky_affinity(ordered, akey)
@@ -11945,15 +12281,23 @@ def _proxy_endpoint(
         # hold the conversation is not a usable pick at all. Capability metadata
         # only predicts a soft failure; a known-undersized window predicts a hard
         # one.
-        if _config_bool("context_aware_routing", False, config):
-            before_ctx = ordered
-            ordered = _order_by_context_fit(
-                ordered, payload, _get_model_context(config),
-                _get_model_context_snapshot(), config,
+        #
+        # Candidates KNOWN to be too small are dropped here (and from the
+        # fallback tail below); unknown windows are kept behind the ones known
+        # to fit. If nothing at all can hold the request, the client gets one
+        # context_length_exceeded 400 instead of a walk through the pool.
+        context_fit = _context_aware_routing_enabled(config)
+        ctx_dropped: list[tuple[str, dict, str]] = []
+        if context_fit:
+            _ctx_map = _get_model_context(config)
+            _ctx_discovered = _get_model_context_snapshot()
+            ordered, ctx_dropped = _apply_context_fit(
+                ordered, payload, _ctx_map, _ctx_discovered, config,
             )
-            if ordered is not before_ctx:
+            if ctx_dropped:
                 decisions.append(
                     f"{ROUTE_SOURCE_CONTEXT_FIT}=~{_required_context_tokens(payload, config)}tok"
+                    f",context_dropped={len(ctx_dropped)}"
                 )
         # Route around anything that has already refused a request this large.
         # Runs after every other model-level pass and before accounts are
@@ -11982,8 +12326,30 @@ def _proxy_endpoint(
                 fallback_free, fallback_local, payload, config, needed, model_full,
             )
             gate_dropped.extend(tail_dropped)
+            if context_fit:
+                tail, _tail_ctx = _apply_context_fit(
+                    tail, payload, _ctx_map, _ctx_discovered, config)
+                ctx_dropped.extend(_tail_ctx)
             ordered = ordered + _expand_accounts(tail, payload)
+        if context_fit and gate_dropped:
+            gate_dropped, _gate_ctx = _apply_context_fit(
+                gate_dropped, payload, _ctx_map, _ctx_discovered, config)
+            ctx_dropped.extend(_gate_ctx)
         ordered = ordered + _expand_accounts(gate_dropped, payload)
+        if not ordered and ctx_dropped:
+            needed_tokens = _required_context_tokens(payload, config)
+            windows = [
+                w for w in (
+                    _model_context_window(pn, um, _ctx_map, _ctx_discovered)
+                    for pn, _pc, um in ctx_dropped
+                ) if w is not None
+            ]
+            logger.info(
+                "  [%s] no candidate can hold ~%d tokens (%d dropped by context fit)",
+                model_full, needed_tokens, len(ctx_dropped),
+            )
+            return _context_length_exceeded(
+                model_full, needed_tokens, max(windows) if windows else None)
         if len(ordered) > primary_count:
             decisions.append(f"fallback={len(ordered) - primary_count}")
             logger.info(
