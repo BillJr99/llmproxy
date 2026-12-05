@@ -102,7 +102,7 @@ def _resolve(model_id: str):
     return None, None
 
 
-def _context_length(kind: str, payload) -> int | None:
+def _context_length(kind: str, payload, model_id: str | None = None) -> int | None:
     """The context window to advertise, or None when nothing is known.
 
     For a pool this is ``server._virtual_context_length``, the same number
@@ -121,7 +121,9 @@ def _context_length(kind: str, payload) -> int | None:
             provider, upstream, server._get_model_context(config),
             server._get_model_context_snapshot(),
         )
-    return server._virtual_context_length(payload)
+    canonical = (server._canonicalize_model_id(model_id, server.load_config())
+                 if model_id else None)
+    return server._virtual_context_length(payload, model_id=canonical)
 
 
 def _capabilities(kind: str, payload) -> list[str]:
@@ -226,7 +228,7 @@ def show():
 
     arch = "llmproxy"
     model_info: dict = {"general.architecture": arch}
-    window = _context_length(kind, payload)
+    window = _context_length(kind, payload, model_id)
     if window is not None:
         # Keyed to match general.architecture, which is how Ollama clients
         # resolve the field: model_info[f"{arch}.context_length"].

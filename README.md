@@ -1894,11 +1894,18 @@ applied to free-tier capacity ordering, where spreading is the entire point.
 The key is a client-supplied `prompt_cache_key` (top-level or under `metadata`)
 when present, since only the client knows what it considers one conversation.
 Next comes a **session header** the client sends: `X-Session-Id`,
-`X-Conversation-Id`, `Session-Id` (which also matches Codex's `session_id`),
-`Conversation-Id` or `X-Claude-Code-Session-Id`, checked in that order.
+`X-Conversation-Id`, `Session-Id`, `Conversation-Id` or
+`X-Claude-Code-Session-Id`, checked in that order.
 `server.affinity_session_headers` (a list of header names) replaces that set. A
 header survives a client that rewrites its system prompt every turn, which the
-derived key below does not. Otherwise the key is derived from the conversation's **root**: every system turn,
+derived key below does not. A header spelled with an underscore (Codex sends
+`session_id`) reaches llmproxy only on the Flask development server: Gunicorn
+22 and later, which the stock entrypoint runs, drops underscore headers before
+the app sees them (its `header_map` default). Codex also sends a
+`prompt_cache_key` on `/v1/responses`, which is matched first anyway. A
+client-supplied key or session id is stored only as a hash scoped by the
+caller's `Authorization` header and the requested model, so two callers using
+the same id (or one caller in two pools) never share a pin. Otherwise the key is derived from the conversation's **root**: every system turn,
 plus the first non-system turn. Those are the only messages an agentic client
 does not rewrite, so the key is identical on turn 1 and on turn 40. A bare first
 user turn with no substantial system prompt (200+ characters) gets **no** key:
@@ -1941,9 +1948,10 @@ X-LLMProxy-Affinity: hit
 ```
 
 `X-LLMProxy-Model` is a short alias of `X-LLMProxy-Selected-Model` (same value).
-`X-LLMProxy-Affinity` appears when
+`X-LLMProxy-Affinity` appears on a successful (2xx) reply when
 [`free_tier_cache_affinity`](#free_tier_cache_affinity) pins models for the
-request, and says whether this turn stayed on its conversation's model:
+request (never on a `context_length_exceeded` 400 or an all-failed 5xx, where
+no model served the turn), and says whether this turn stayed on its conversation's model:
 
 | Value | Meaning |
 |---|---|
@@ -2385,18 +2393,33 @@ walked the whole pool and ended on the last `400` or a `503`, which is exactly t
 point at which the work was most valuable.
 
 `server.context_aware_routing` is **on by default** for virtual models (set it
-to `false` to turn it off). When a request is larger than some candidate's
-**known** window, that candidate is **dropped** from the walk, because it could
-only answer with a `400`. The rules:
+to `false` to turn it off). It compares each candidate's **known** window with
+the request, using two estimates (see the end of this section): a **buffered**
+one (prompt times the safety factor, plus the full output budget) and an
+**unbuffered** one (the raw prompt plus at most `context_output_reserve` tokens
+of output, or less when `max_tokens` is lower). The rules:
 
-- **Known too small: dropped.** It is not tried at all, for the primary pool, the
-  fallback tail and the capability-gated tail alike.
-- **Unknown: kept, as a last resort.** Once a request is big enough to overflow
-  some known window, a model with no known window is a gamble, so it is tried
-  after every model known to fit (keeping its relative order).
-- **Nothing fits: one clean error.** When every candidate is known to be too
-  small, the reply is a single OpenAI-style `400` instead of a walk through the
-  pool, so the client can compact its history and retry:
+- **Trusted window too small for the unbuffered need: dropped.** It could only
+  answer with a `400`, so it is not tried, for the primary pool, the fallback
+  tail and the capability-gated tail alike. Trusted means configured, reported
+  by the provider or in the built-in table, and at least 16384 tokens.
+- **Otherwise too small: demoted, never dropped.** A window that only misses
+  the buffered estimate, a borrowed window (item 4 below), and a reported
+  window under 16384 (often an output cap misreported as `context_length`)
+  only move the candidate to the back. It is still tried.
+- **Unknown: kept, after the fits.** Once a request is big enough to overflow
+  some known window anywhere in the pool, a model with no known window is a
+  gamble, so it is tried after every model known to fit and before the
+  demoted ones.
+- **Within each band and cost tier.** The reordering never moves a model across
+  the bands (primary pool, fallback tail, capability-gated tail) or across a
+  cost tier of the loadbalanced waterfall: a paid model known to fit never
+  jumps ahead of a free one whose window is unknown.
+- **Nothing fits: one clean error.** When every candidate was dropped, the
+  roomiest ones whose window still holds the raw prompt are tried anyway
+  (`context_last_resort=N`). Only when the raw prompt exceeds every window is
+  the reply a single OpenAI-style `400` instead of a walk through the pool, so
+  the client can compact its history and retry:
 
   ```json
   {"error": {"message": "This request needs about 412345 tokens of context ...",
@@ -2421,11 +2444,12 @@ Requests that fit everywhere are untouched (the pass returns the same list).
    aihubmix, teamorouter, opencode-console, tokenharbor free ids). Each value is
    the window that providers which do report one list for the same weights.
 4. A window **borrowed from other providers** that list the same weights
-   (joined on the flagship catalog's normalized model key; the most common
-   value wins, ties go to the smaller). A free variant may be capped below its
-   parent, but a borrowed window errs high, and erring high can only keep a
-   model that then `400`s, as before; it never drops one that would have
-   worked. The startup log line reports how many windows were borrowed.
+   (joined on the flagship catalog's normalized model key; the largest value
+   wins, ignoring values under 16384 when a larger one exists, since those are
+   usually output caps). A free variant may be capped below its parent, so a
+   borrowed window only ever demotes: it never drops a model and never causes
+   the `context_length_exceeded` reply. The startup log line reports how many
+   windows were borrowed.
 
 Several OpenAI-compatible gateways report their *output* cap in `context_length`,
 so a top-level `model_context` map overrides every other source for any model,
@@ -2449,18 +2473,27 @@ asymmetric on purpose: overestimating costs one suboptimal but working pick, whi
 underestimating costs a `400` and a walk down the pool.
 
 When the pass fires it appends `context_fit=~Ntok,context_dropped=N` to
-`X-LLMProxy-Route-Reason`.
+`X-LLMProxy-Route-Reason` (N counted across the primary pool and both tails),
+plus `context_demoted=N` and `context_last_resort=N` when those apply. The
+`~Ntok` figure is the buffered estimate.
 
 **Virtual models advertise a window.** `GET /v1/models` and
 `GET /v1/models/<virtual>` give every virtual model (except fusion, whose panel
 has no single window) a `context_length` and `max_model_len`: the **largest**
-known window among its current pool members while this pass is on, because a
-request too big for a smaller member is routed only to members that hold it,
-and a request beyond the largest gets the clean `context_length_exceeded`
-above. Clients such as omp, pi and opencode size their own compaction from
-this field. With the pass turned off any member may get any prompt, so the
-**smallest** known window is reported instead. The Ollama
-[`/api/show`](#ollama-protocol-endpoints) endpoint reports the same number.
+known window among its pool members while this pass is on, because a request
+too big for a smaller member is routed only to members that hold it, and a
+request beyond the largest gets the clean `context_length_exceeded` above.
+Clients such as omp, pi and opencode size their own compaction from this
+field. The pool is the one routing would walk: `loadbalanced` leaves out paid
+members unless `allow_implicit_paid` is on. Only configured or
+provider-reported windows (16384 and up) count when any member has one; a
+built-in table or borrowed window is a best guess for a free variant and must
+not raise the figure above what the rest of the pool holds. The fallback tail
+is left out of this maximum (advertising less than the router can reach only
+makes a client compact early). With the pass turned off any member may get any
+prompt, the fallback tail included, so the **smallest** known window across
+both is reported instead. The Ollama [`/api/show`](#ollama-protocol-endpoints)
+endpoint reports the same number.
 
 <a name="request_log"></a>
 ### `server.request_log` — one structured record per request

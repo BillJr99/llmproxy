@@ -2982,16 +2982,17 @@ def _infer_sibling_context(
     Several free gateways (tokenrouter, aihubmix, teamorouter, the opencode
     console) publish no ``context_length`` at all, while the same weights are
     listed with a window by other providers in the same deployment. This joins
-    them on ``flagship.normalize_model_id`` and takes the MOST COMMON window
-    among the siblings (ties go to the smaller one), so a single gateway that
-    reports its output cap as ``context_length`` cannot drag the answer down.
+    them on ``flagship.normalize_model_id`` and takes the LARGEST window among
+    the siblings, ignoring values under ``_SUSPECT_CONTEXT_WINDOW`` whenever a
+    larger one exists (those are usually an output cap a gateway reported as
+    ``context_length``), so a capped gateway cannot drag the answer down.
 
     Why borrowing is safe for routing even though a free variant may really be
-    smaller than its parent: context fit only ever DROPS a model whose window is
-    known to be too small. A borrowed parent window errs high, so at worst it
-    keeps a model that 400s, which is exactly what happened before any window
-    was known. It never removes a model that would have worked. A
-    ``model_context`` config entry overrides the borrowed value.
+    smaller than its parent: a borrowed window is DEMOTE-ONLY (see
+    ``_context_window_droppable``). It can move a candidate behind the ones
+    known to fit, but never drops it and never justifies a
+    context_length_exceeded 400, so it never removes a model that would have
+    worked. A ``model_context`` config entry overrides the borrowed value.
     """
     from collections import Counter
 
@@ -3013,9 +3014,10 @@ def _infer_sibling_context(
         counts = by_family.get(normalize_model_id(upstream))
         if not counts:
             continue
-        # Highest count first, then the smaller window on a tie.
-        window, _n = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        out[qualified] = window
+        # The largest plausible window: erring high is the safe direction for
+        # a demote-only value, and a small outlier is usually an output cap.
+        plausible = [w for w in counts if w >= _SUSPECT_CONTEXT_WINDOW]
+        out[qualified] = max(plausible) if plausible else max(counts)
     return out
 
 
@@ -5250,7 +5252,8 @@ def _advertise_virtual_context(vmodel: dict, config: dict | None = None) -> None
         with _model_route_cache_lock:
             if not _model_route_cache:
                 return
-        window = _virtual_context_length(_get_virtual_candidates(vmodel["id"]), config)
+        window = _virtual_context_length(
+            _get_virtual_candidates(vmodel["id"]), config, model_id=vmodel["id"])
         if window is not None:
             vmodel.setdefault("context_length", window)
             vmodel.setdefault("max_model_len", window)
@@ -5681,7 +5684,7 @@ def get_model(model_id: str) -> Response:
             "_candidates": [f"{pn}/{um}" for pn, _, um in candidates],
         }
         if not _is_fusion_model(model_id):
-            window = _virtual_context_length(candidates)
+            window = _virtual_context_length(candidates, model_id=model_id)
             if window is not None:
                 body["context_length"] = window
                 body["max_model_len"] = window
@@ -6872,21 +6875,69 @@ def _model_context_window(
 
     Returns None when nothing is known, which callers must treat as neutral.
     """
+    return _model_context_window_source(
+        provider_name, upstream_id, ctx_map, discovered, inferred)[0]
+
+
+# Where a context window came from (see _model_context_window_source).
+CONTEXT_SOURCE_CONFIG = "config"
+CONTEXT_SOURCE_PROVIDER = "provider"
+CONTEXT_SOURCE_TABLE = "table"
+CONTEXT_SOURCE_INFERRED = "inferred"
+
+# A reported window below this is as likely to be an output cap misreported as
+# ``context_length`` (8192 and 4096 are the usual culprits) as a real window.
+# Such a value, and any borrowed one, may DEMOTE a candidate but never drop it
+# or justify a context_length_exceeded 400.
+_SUSPECT_CONTEXT_WINDOW: int = 16384
+
+
+def _model_context_window_source(
+    provider_name: str,
+    upstream_id: str,
+    ctx_map: dict[str, int],
+    discovered: dict[str, int],
+    inferred: dict[str, int] | None = None,
+) -> tuple[int | None, str | None]:
+    """``(window, source)`` for one model; ``(None, None)`` when unknown.
+
+    Same precedence as ``_model_context_window``. *source* is one of the
+    ``CONTEXT_SOURCE_*`` names, which context fit uses to decide whether a
+    window is trustworthy enough to drop a candidate on.
+    """
     bare = ctx_map.get(upstream_id.lower())
     if bare is not None:
-        return bare
+        return bare, CONTEXT_SOURCE_CONFIG
     qualified = f"{provider_name}/{upstream_id}".lower()
     if qualified in ctx_map:
-        return ctx_map[qualified]
+        return ctx_map[qualified], CONTEXT_SOURCE_CONFIG
     found = discovered.get(qualified)
     if found is not None:
-        return found
+        return found, CONTEXT_SOURCE_PROVIDER
     found = _DEFAULT_MODEL_CONTEXT.get(qualified)
     if found is not None:
-        return found
+        return found, CONTEXT_SOURCE_TABLE
     if inferred is None:
         inferred = _model_context_inferred
-    return inferred.get(qualified)
+    found = inferred.get(qualified)
+    if found is not None:
+        return found, CONTEXT_SOURCE_INFERRED
+    return None, None
+
+
+def _context_window_droppable(window: int, source: str | None) -> bool:
+    """Whether a window is trusted enough to DROP a candidate (or 400) on.
+
+    Config always is: it is the operator's correction. A provider-reported or
+    built-in-table window is, unless it is small enough to be a misreported
+    output cap. A borrowed window never is: the free variant it was borrowed for
+    may differ, so it may only demote.
+    """
+    if source == CONTEXT_SOURCE_CONFIG:
+        return True
+    if source in (CONTEXT_SOURCE_PROVIDER, CONTEXT_SOURCE_TABLE):
+        return window >= _SUSPECT_CONTEXT_WINDOW
+    return False
 
 
 def _estimate_context_tokens(payload: dict) -> int:
@@ -6935,6 +6986,25 @@ def _required_context_tokens(payload: dict, config: dict | None = None) -> int:
     if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         budget = 0
     return int(_estimate_context_tokens(payload) * max(1.0, factor)) + max(budget, reserve)
+
+
+def _hard_context_tokens(payload: dict, config: dict | None = None) -> int:
+    """The UNBUFFERED tokens a request needs: its prompt plus a modest output reserve.
+
+    ``_required_context_tokens`` inflates the prompt by the safety factor and
+    reserves the client's whole ``max_tokens``, which is right for choosing
+    between candidates (a wrong guess there costs one suboptimal pick) and wrong
+    for refusing one outright: a 96k-token prompt against a 128k window, or a
+    50k prompt with ``max_tokens: 65536``, would be rejected though it fits.
+    Dropping a candidate and the context_length_exceeded 400 use this figure
+    instead: the raw estimate plus at most ``context_output_reserve`` tokens of
+    output (less when the client caps itself lower).
+    """
+    reserve = _config_int("context_output_reserve", _CONTEXT_OUTPUT_RESERVE, config)
+    budget = payload.get("max_completion_tokens") or payload.get("max_tokens")
+    if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+        reserve = min(reserve, budget)
+    return _estimate_context_tokens(payload) + max(0, reserve)
 
 
 def _order_by_context_fit(
@@ -6988,38 +7058,147 @@ def _apply_context_fit(
     discovered: dict[str, int],
     config: dict | None = None,
     inferred: dict[str, int] | None = None,
-) -> tuple[list[tuple[str, dict, str]], list[tuple[str, dict, str]]]:
-    """Split candidates into ``(kept, dropped)`` by known context window.
+    prefer_known: bool = False,
+) -> tuple[list[tuple[str, dict, str]], list[tuple[str, dict, str]], int]:
+    """Split candidates into ``(kept, dropped, demoted_count)`` by context window.
 
-    A candidate whose window is KNOWN and smaller than the request needs is
-    dropped: it would answer with a non-transient 400, so trying it only costs a
-    round trip. A candidate with an UNKNOWN window is kept as a last resort,
-    behind every candidate known to fit, because once a request is big enough to
-    overflow some known window, an unknown window is a gamble. Order within each
-    band is preserved, so the earlier ranking passes still decide among the
-    models that fit.
+    Two thresholds, because the two outcomes have very different costs:
 
-    Returns *candidates* itself (and an empty dropped list) when nothing is
-    known to overflow, which is the common case, so the pass costs the earlier
-    passes nothing on ordinary requests.
+    - **Dropped**: a candidate whose window is trusted (``_context_window_droppable``)
+      and smaller than the UNBUFFERED need (``_hard_context_tokens``). It could
+      only answer with a non-transient 400, so trying it costs a round trip.
+    - **Demoted**: a candidate smaller than the BUFFERED need
+      (``_required_context_tokens``: safety factor plus the full output budget),
+      or one below the unbuffered need whose window is only borrowed or looks
+      like a misreported output cap. It is still tried, after the rest.
+
+    Kept order: known to fit, then unknown windows (a gamble once a request is
+    big enough to overflow something), then demoted. Order within each band is
+    preserved, so the earlier ranking passes still decide among the models
+    that fit.
+
+    Returns *candidates* itself (with no drops and no demotions) when nothing
+    overflows, which is the common case, so the pass costs the earlier passes
+    nothing on ordinary requests. *prefer_known* still moves unknown windows
+    behind known fits in that case; the caller sets it for a fallback tail once
+    the primary pool has shown the request is big.
     """
     if not candidates:
-        return candidates, []
+        return candidates, [], 0
     needed = _required_context_tokens(payload, config)
+    hard = _hard_context_tokens(payload, config)
     fits: list[tuple[str, dict, str]] = []
     unknown: list[tuple[str, dict, str]] = []
+    demoted: list[tuple[str, dict, str]] = []
     dropped: list[tuple[str, dict, str]] = []
     for c in candidates:
-        window = _model_context_window(c[0], c[2], ctx_map, discovered, inferred)
+        window, source = _model_context_window_source(
+            c[0], c[2], ctx_map, discovered, inferred)
         if window is None:
             unknown.append(c)
-        elif window < needed:
+        elif window < hard and _context_window_droppable(window, source):
             dropped.append(c)
+        elif window < needed or window < hard:
+            demoted.append(c)
         else:
             fits.append(c)
-    if not dropped:
-        return candidates, []
-    return fits + unknown, dropped
+    if not dropped and not demoted and not (prefer_known and fits and unknown):
+        return candidates, [], 0
+    dropped_ids = {id(c) for c in dropped}
+    kept = [c for c in candidates if id(c) not in dropped_ids]
+    return _context_band_order(kept, fits, unknown, config), dropped, len(demoted)
+
+
+def _context_band_order(
+    kept: list[tuple[str, dict, str]],
+    fits: list[tuple[str, dict, str]],
+    unknown: list[tuple[str, dict, str]],
+    config: dict | None,
+) -> list[tuple[str, dict, str]]:
+    """Fits, then unknown, then demoted, WITHIN each run of one cost tier.
+
+    Context confidence must never outrank cost: in the loadbalanced waterfall
+    (free, then local, then opt-in paid) a paid model known to fit must not jump
+    ahead of a free one whose window is merely unknown, because the paid one
+    would succeed and bill while the free one went untried. So *kept* (already
+    in ranking order) is cut into contiguous runs of the same ``_cost_tier`` and
+    only reordered inside each run.
+    """
+    cfg = config if config is not None else load_config()
+    fit_ids = {id(c) for c in fits}
+    unknown_ids = {id(c) for c in unknown}
+
+    def band(c) -> int:
+        if id(c) in fit_ids:
+            return 0
+        return 1 if id(c) in unknown_ids else 2
+
+    def tier(c) -> int:
+        try:
+            return _cost_tier(c[0], c[2], c[1], cfg)
+        except Exception as e:  # noqa: BLE001 - ordering must never fail a request
+            logger.debug("[server:_context_band_order] %s", e)
+            return _TIER_FREE
+
+    out: list[tuple[str, dict, str]] = []
+    run: list[tuple[str, dict, str]] = []
+    run_tier = None
+    for c in kept:
+        t = tier(c)
+        if run and t != run_tier:
+            out.extend(sorted(run, key=band))
+            run = []
+        run_tier = t
+        run.append(c)
+    out.extend(sorted(run, key=band))
+    return out
+
+
+def _context_overflows_any(
+    pools: list[list[tuple[str, dict, str]]],
+    payload: dict,
+    ctx_map: dict[str, int],
+    discovered: dict[str, int],
+    config: dict | None = None,
+) -> bool:
+    """Whether the request exceeds some known window anywhere in *pools*.
+
+    Decides once, for the primary pool and both fallback tails alike, whether
+    the request is big enough that an unknown window should go behind the
+    known fits in every band (``prefer_known``).
+    """
+    needed = _required_context_tokens(payload, config)
+    for pool in pools:
+        for pn, _pc, um in pool:
+            window = _model_context_window(pn, um, ctx_map, discovered)
+            if window is not None and window < needed:
+                return True
+    return False
+
+
+def _context_last_resort(
+    dropped: list[tuple[str, dict, str]],
+    payload: dict,
+    ctx_map: dict[str, int],
+    discovered: dict[str, int],
+    config: dict | None = None,
+) -> list[tuple[str, dict, str]]:
+    """Dropped candidates whose window still holds the raw prompt, largest first.
+
+    Used only when context fit has dropped every candidate. The drop threshold
+    adds an output reserve to the prompt, so a prompt that itself fits the
+    largest window may still have been dropped everywhere; it is better to try
+    the roomiest model than to refuse a prompt that fits. A context_length_exceeded
+    400 is therefore sent only when the raw prompt estimate exceeds every window.
+    """
+    raw = _estimate_context_tokens(payload)
+    sized = []
+    for c in dropped:
+        window = _model_context_window(c[0], c[2], ctx_map, discovered)
+        if window is not None and window >= raw:
+            sized.append((window, c))
+    sized.sort(key=lambda wc: -wc[0])
+    return [c for _w, c in sized]
 
 
 def _context_length_exceeded(model_full: str, needed: int, largest: int | None) -> Response:
@@ -7048,29 +7227,81 @@ def _context_length_exceeded(model_full: str, needed: int, largest: int | None) 
 def _virtual_context_length(
     candidates: list[tuple[str, dict, str]],
     config: dict | None = None,
+    model_id: str | None = None,
 ) -> int | None:
     """The context window to advertise for a virtual model's pool.
 
-    The LARGEST known window among the current candidates while context-aware
-    routing is on (the default): a request that needs more than a smaller
-    member holds is routed only to members that can take it, so the client can
-    use the pool's full capacity, and a request beyond even the largest gets a
-    clean ``context_length_exceeded``. With routing turned off a big request
-    may still land on the smallest member, so the SMALLEST known window is the
-    only honest answer then. None when no member's window is known.
+    The LARGEST known window among the pool's eligible members while
+    context-aware routing is on (the default): a request that needs more than a
+    smaller member holds is routed only to members that can take it, so the
+    client can use the pool's full capacity, and a request whose raw prompt is
+    beyond even the largest gets a clean ``context_length_exceeded``. With
+    routing turned off a big request may land on any member, the fallback tail
+    included, so the SMALLEST known window is the only honest answer then.
+    None when no member's window is known.
+
+    *model_id* (the virtual's id) makes the pool match what routing would
+    actually walk: paid members of ``loadbalanced`` are left out unless
+    ``server.allow_implicit_paid`` is on, and the fallback tail
+    (``_virtual_fallback_candidates``) counts toward the minimum when routing
+    is off. With routing on, the tail is left out of the maximum on purpose:
+    advertising less than the router can reach only makes a client compact a
+    little early, while advertising a window that only some last-resort tail
+    member has would invite prompts the endpoint's own pool cannot serve.
+
+    Only windows the operator configured or a provider reported (and that do
+    not look like a misreported output cap) count when any exist. A built-in
+    table or borrowed window is a best guess for a free variant that may be
+    capped lower, and one such member must not raise the figure a client
+    compacts against above what the rest of the pool really holds. When no
+    member has a reported window, the guesses are all there is, so they are
+    used.
     """
     cfg = config if config is not None else load_config()
     ctx_map = _get_model_context(cfg)
     discovered = _get_model_context_snapshot()
-    windows = [
-        w for w in (
-            _model_context_window(pn, um, ctx_map, discovered)
-            for pn, _cfg, um in candidates
-        ) if w is not None
-    ]
-    if not windows:
+    routing_on = _context_aware_routing_enabled(cfg)
+    primary = list(candidates)
+    tail: list[tuple[str, dict, str]] = []
+    if model_id:
+        try:
+            if _is_loadbalanced_model(model_id) and not _allow_implicit_paid(cfg):
+                primary = [c for c in primary
+                           if _cost_tier(c[0], c[2], c[1], cfg) != _TIER_PAID]
+            if not routing_on or not primary:
+                f_free, f_local = _virtual_fallback_candidates(model_id)
+                seen = {(pn, um) for pn, _pc, um in primary}
+                tail = [c for c in f_free + f_local if (c[0], c[2]) not in seen]
+        except Exception as e:  # noqa: BLE001 - metadata must never fail a listing
+            logger.debug("[server:_virtual_context_length] %s: %s", model_id, e)
+
+    def windows(pool) -> tuple[list[int], list[int]]:
+        reported: list[int] = []
+        guessed: list[int] = []
+        for pn, _cfg, um in pool:
+            window, source = _model_context_window_source(pn, um, ctx_map, discovered)
+            if window is None:
+                continue
+            if source == CONTEXT_SOURCE_CONFIG or (
+                source == CONTEXT_SOURCE_PROVIDER and window >= _SUSPECT_CONTEXT_WINDOW
+            ):
+                reported.append(window)
+            else:
+                guessed.append(window)
+        return reported, guessed
+
+    if not routing_on:
+        # Any member may receive any prompt: the smallest known window is the
+        # only safe figure, whatever its source.
+        reported, guessed = windows(primary + tail)
+        known = reported + guessed
+        return min(known) if known else None
+    reported, guessed = windows(primary)
+    if not reported and not guessed:
+        reported, guessed = windows(tail)
+    if not reported and not guessed:
         return None
-    return max(windows) if _context_aware_routing_enabled(cfg) else min(windows)
+    return max(reported or guessed)
 
 
 # Token thresholds for mapping a request's estimated input size to a reasoning
@@ -8213,7 +8444,13 @@ def _note_affinity_pin(affinity_key: str | None) -> None:
 
 
 def _affinity_outcome(selected: str | None) -> str | None:
-    """``hit``/``moved``/``miss``/``none`` for this request, or None when not tracked."""
+    """``hit``/``moved``/``miss``/``none`` for this request, or None when not tracked.
+
+    None as well when no model served the request: a pin cannot have been hit
+    or moved by a reply nobody produced.
+    """
+    if not selected:
+        return None
     state = g.get("llmproxy_affinity")
     if not isinstance(state, dict):
         return None
@@ -8247,7 +8484,10 @@ def _stamp_route_provenance(resp: "Response") -> "Response":
         served = resp.headers.get(ROUTE_HEADER_SELECTED_MODEL) or selected
         if served and ROUTE_HEADER_MODEL not in resp.headers:
             resp.headers[ROUTE_HEADER_MODEL] = served
-        outcome = _affinity_outcome(served)
+        # Only a successful reply says anything about the pin: a 400 from
+        # context fit or a 5xx after every candidate failed served nothing, and
+        # on_success (which moves the pin) never ran.
+        outcome = _affinity_outcome(served) if 200 <= resp.status_code < 300 else None
         if outcome and ROUTE_HEADER_AFFINITY not in resp.headers:
             resp.headers[ROUTE_HEADER_AFFINITY] = outcome
     except Exception as e:  # noqa: BLE001 — never fail a served response over a header
@@ -9109,8 +9349,11 @@ _AFFINITY_MIN_SYSTEM_CHARS = 200
 
 # Request headers a client may use to name its conversation. Checked in this
 # order after an explicit ``prompt_cache_key``. Werkzeug folds ``_`` and ``-``
-# together, so ``Session-Id`` also matches the ``session_id`` header Codex
-# sends. ``server.affinity_session_headers`` (a list) replaces the default set.
+# together, so on the development server ``Session-Id`` also matches the
+# ``session_id`` header Codex sends; Gunicorn 22+ (the stock entrypoint) drops
+# underscore headers before the app sees them, so there Codex is matched by the
+# ``prompt_cache_key`` it also sends. ``server.affinity_session_headers`` (a
+# list) replaces the default set.
 _DEFAULT_SESSION_HEADERS: tuple[str, ...] = (
     "X-Session-Id",
     "X-Conversation-Id",
@@ -9141,6 +9384,25 @@ def _session_affinity_header() -> str | None:
     except Exception as e:  # noqa: BLE001 - a routing hint must never fail a request
         logger.debug("[server:_session_affinity_header] %s", e)
     return None
+
+
+def _scoped_affinity_key(source: str, value: str, payload: dict) -> str:
+    """``<source>:<hash>`` of a client-named key, scoped by caller and model.
+
+    The hash covers the caller's ``Authorization`` header (so two API keys
+    never share a pin) and the requested model (so one client's session in two
+    pools keeps two pins). Opaque on purpose: the affinity store, which may be
+    SQLite on disk, never holds the raw session id or cache key.
+    """
+    auth = ""
+    if has_request_context():
+        try:
+            auth = request.headers.get("Authorization", "") or ""
+        except Exception:  # noqa: BLE001
+            auth = ""
+    model = payload.get("model") if isinstance(payload, dict) else None
+    raw = "\x00".join((auth, model if isinstance(model, str) else "", value))
+    return f"{source}:{hashlib.sha256(raw.encode('utf-8', 'ignore')).hexdigest()[:32]}"
 
 
 def _config_list(key: str, default, config: dict | None = None):
@@ -9193,15 +9455,23 @@ def _affinity_key(payload: dict) -> str | None:
     if not isinstance(explicit, str) or not explicit.strip():
         meta = payload.get("metadata")
         explicit = meta.get("prompt_cache_key") if isinstance(meta, dict) else None
+    # Client-named keys (an explicit prompt_cache_key or a session header) are
+    # short and often guessable ("default"), so each is stored as an opaque
+    # hash scoped by the caller's Authorization and the requested model: two
+    # clients, or one client in two pools, cannot share or overwrite each
+    # other's pin, and the raw value never reaches the affinity store. The
+    # "pck:"/"session:" source prefix keeps the two namespaces, and the derived
+    # "conv:" one, from ever colliding.
     if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()[:_AFFINITY_KEY_MAX_CHARS]
+        return _scoped_affinity_key(
+            "pck", explicit.strip()[:_AFFINITY_KEY_MAX_CHARS], payload)
 
     # Next, a session id the client sends as a header (X-Session-Id and the
     # like, see _DEFAULT_SESSION_HEADERS). It survives a rewritten system
     # prompt, which the derived root hash below does not.
     session = _session_affinity_header()
     if session:
-        return f"session:{session}"
+        return _scoped_affinity_key("session", session, payload)
 
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -12282,23 +12552,29 @@ def _proxy_endpoint(
         # only predicts a soft failure; a known-undersized window predicts a hard
         # one.
         #
-        # Candidates KNOWN to be too small are dropped here (and from the
-        # fallback tail below); unknown windows are kept behind the ones known
-        # to fit. If nothing at all can hold the request, the client gets one
+        # Candidates whose trusted window cannot hold even the unbuffered
+        # request are dropped here (and from the fallback tails below); ones
+        # that only miss the buffered estimate, or whose window is borrowed,
+        # are demoted, and unknown windows sit between the two. If the raw
+        # prompt exceeds every window, the client gets one
         # context_length_exceeded 400 instead of a walk through the pool.
         context_fit = _context_aware_routing_enabled(config)
         ctx_dropped: list[tuple[str, dict, str]] = []
+        ctx_demoted = 0
+        ctx_big = False
         if context_fit:
             _ctx_map = _get_model_context(config)
             _ctx_discovered = _get_model_context_snapshot()
-            ordered, ctx_dropped = _apply_context_fit(
+            # Decided once across every band, so "unknown windows go behind
+            # the known fits" holds in the primary pool and both tails alike
+            # whichever band holds the model that overflowed.
+            ctx_big = _context_overflows_any(
+                [ordered, fallback_free, fallback_local, gate_dropped],
+                payload, _ctx_map, _ctx_discovered, config)
+            ordered, ctx_dropped, ctx_demoted = _apply_context_fit(
                 ordered, payload, _ctx_map, _ctx_discovered, config,
+                prefer_known=ctx_big,
             )
-            if ctx_dropped:
-                decisions.append(
-                    f"{ROUTE_SOURCE_CONTEXT_FIT}=~{_required_context_tokens(payload, config)}tok"
-                    f",context_dropped={len(ctx_dropped)}"
-                )
         # Route around anything that has already refused a request this large.
         # Runs after every other model-level pass and before accounts are
         # expanded: a body limit is a hard fact about the endpoint, so it should
@@ -12327,29 +12603,53 @@ def _proxy_endpoint(
             )
             gate_dropped.extend(tail_dropped)
             if context_fit:
-                tail, _tail_ctx = _apply_context_fit(
-                    tail, payload, _ctx_map, _ctx_discovered, config)
+                tail, _tail_ctx, _tail_dem = _apply_context_fit(
+                    tail, payload, _ctx_map, _ctx_discovered, config,
+                    prefer_known=ctx_big)
                 ctx_dropped.extend(_tail_ctx)
+                ctx_demoted += _tail_dem
             ordered = ordered + _expand_accounts(tail, payload)
         if context_fit and gate_dropped:
-            gate_dropped, _gate_ctx = _apply_context_fit(
-                gate_dropped, payload, _ctx_map, _ctx_discovered, config)
+            gate_dropped, _gate_ctx, _gate_dem = _apply_context_fit(
+                gate_dropped, payload, _ctx_map, _ctx_discovered, config,
+                prefer_known=ctx_big)
             ctx_dropped.extend(_gate_ctx)
+            ctx_demoted += _gate_dem
         ordered = ordered + _expand_accounts(gate_dropped, payload)
+        ctx_last_resort = 0
         if not ordered and ctx_dropped:
-            needed_tokens = _required_context_tokens(payload, config)
-            windows = [
-                w for w in (
-                    _model_context_window(pn, um, _ctx_map, _ctx_discovered)
-                    for pn, _pc, um in ctx_dropped
-                ) if w is not None
-            ]
-            logger.info(
-                "  [%s] no candidate can hold ~%d tokens (%d dropped by context fit)",
-                model_full, needed_tokens, len(ctx_dropped),
+            # Every candidate was dropped. Refuse only when the raw prompt
+            # exceeds every window; otherwise try the roomiest ones.
+            last = _context_last_resort(
+                ctx_dropped, payload, _ctx_map, _ctx_discovered, config)
+            if not last:
+                needed_tokens = _hard_context_tokens(payload, config)
+                windows = [
+                    w for w in (
+                        _model_context_window(pn, um, _ctx_map, _ctx_discovered)
+                        for pn, _pc, um in ctx_dropped
+                    ) if w is not None
+                ]
+                logger.info(
+                    "  [%s] no candidate can hold ~%d tokens (%d dropped by context fit)",
+                    model_full, needed_tokens, len(ctx_dropped),
+                )
+                return _context_length_exceeded(
+                    model_full, needed_tokens, max(windows) if windows else None)
+            ctx_last_resort = len(last)
+            ordered = _expand_accounts(last, payload)
+        if ctx_dropped or ctx_demoted:
+            # Counted across the primary pool and both tails, after all of
+            # them were filtered, so the header reports every drop.
+            _fit = (
+                f"{ROUTE_SOURCE_CONTEXT_FIT}=~{_required_context_tokens(payload, config)}tok"
+                f",context_dropped={len(ctx_dropped) - ctx_last_resort}"
             )
-            return _context_length_exceeded(
-                model_full, needed_tokens, max(windows) if windows else None)
+            if ctx_demoted:
+                _fit += f",context_demoted={ctx_demoted}"
+            if ctx_last_resort:
+                _fit += f",context_last_resort={ctx_last_resort}"
+            decisions.append(_fit)
         if len(ordered) > primary_count:
             decisions.append(f"fallback={len(ordered) - primary_count}")
             logger.info(
