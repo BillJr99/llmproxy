@@ -871,3 +871,51 @@ def test_stream_dedup_sets_tool_calls_finish():
     out += rw.feed(_chunk(finish="stop"))[0]
     assert rw.duplicates_dropped == 1
     assert _finish(out) == ["tool_calls"]
+
+
+# ── review fix round 3 (PR #193): a truncated parameter never swallows the next ──
+
+GEO = {
+    "weather": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}, "country": {"type": "string"}},
+        "required": ["city"],
+    },
+}
+
+# The closing tag of the first parameter is missing; the second is complete.
+DSML_TRUNCATED_PARAM = (
+    '<｜DSML｜function_calls><｜DSML｜invoke name="weather">'
+    '<｜DSML｜parameter name="city" string="true">Oslo'
+    '<｜DSML｜parameter name="country" string="true">Norway</｜DSML｜parameter>'
+    "</｜DSML｜invoke></｜DSML｜function_calls>"
+)
+QWEN_TRUNCATED_PARAM = (
+    "<tool_call>\n<function=weather>\n<parameter=city>\nOslo\n"
+    "<parameter=country>\nNorway\n</parameter>\n</function>\n</tool_call>"
+)
+
+
+@pytest.mark.parametrize("text", [DSML_TRUNCATED_PARAM, QWEN_TRUNCATED_PARAM])
+def test_truncated_parameter_does_not_swallow_next(text):
+    out, calls, _fams = t.extract_tool_calls(text, GEO)
+    assert calls == []
+    assert out == text
+
+
+@pytest.mark.parametrize("text", [DSML_TRUNCATED_PARAM, QWEN_TRUNCATED_PARAM])
+@pytest.mark.parametrize("size", [1, 3, 7, 64, 10_000])
+def test_stream_truncated_parameter_keeps_text(text, size):
+    pieces = [text[i:i + size] for i in range(0, len(text), size)]
+    out, _rw = _run(pieces, tools=GEO)
+    assert _calls(out) == []
+    assert _content(out) == text
+
+
+@pytest.mark.parametrize("text", [
+    DSML_TRUNCATED_PARAM.replace("Oslo", "Oslo</｜DSML｜parameter>"),
+    QWEN_TRUNCATED_PARAM.replace("Oslo\n", "Oslo\n</parameter>\n"),
+])
+def test_complete_parameters_still_parse(text):
+    _out, calls, _fams = t.extract_tool_calls(text, GEO)
+    assert [_args(c) for c in calls] == [{"city": "Oslo", "country": "Norway"}]

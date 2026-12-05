@@ -8,8 +8,10 @@ reaches the client.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -1128,3 +1130,191 @@ def test_repair_body_normalizer_crash_still_validates(server, monkeypatch):
     monkeypatch.setattr(server._toolcall, "normalize_completion", boom)
     _out, _notes, problems = server._repair_completion_body(_completion(tool_args="{}"), _policy(server))
     assert problems == ["bash: missing required argument 'command'"]
+
+
+# ── review fix round 3 (PR #193): codex review3 findings ───────────────────
+
+
+
+def _choice_frame(index, delta, finish=None):
+    return _sse({"id": "s", "choices": [{"index": index, "delta": delta, "finish_reason": finish}]})
+
+
+class _SilentSSEServer:
+    """A real HTTP server on loopback: sends *frames* chunked, then stays silent."""
+
+    def __init__(self, frames):
+        self._frames = frames
+        self._sock = socket.socket()
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self.url = f"http://127.0.0.1:{self._sock.getsockname()[1]}/"
+        self.conns = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        try:
+            conn, _ = self._sock.accept()
+        except OSError:
+            return
+        self.conns.append(conn)
+        conn.recv(65536)
+        out = [b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+               b"Transfer-Encoding: chunked\r\n\r\n"]
+        for f in self._frames:
+            out.append(f"{len(f):x}\r\n".encode() + f + b"\r\n")
+        conn.sendall(b"".join(out))  # and then nothing: the connection stays open
+
+    def shutdown(self):
+        for c in self.conns:
+            with contextlib.suppress(OSError):
+                c.shutdown(socket.SHUT_RDWR)
+            c.close()
+        self._sock.close()
+
+
+
+
+# codex3 1: closing a held response never blocks on a reader stuck in a socket read
+
+def test_held_close_does_not_block_on_reading_socket(server):
+    upstream = _SilentSSEServer([ROLE])
+    try:
+        resp = requests.get(upstream.url, stream=True, timeout=30)
+        reader = server._PrefetchIter(resp.iter_content(chunk_size=None))
+        assert reader.get(5)[0] == "chunk"
+        time.sleep(0.3)  # the helper thread is now blocked in a socket read
+        held = server._HeldUpstream(resp, reader)
+        closed = threading.Event()
+        threading.Thread(target=lambda: (held.close(), closed.set()), daemon=True).start()
+        assert closed.wait(3), "close blocked on the reading socket"
+        reader._thread.join(3)
+        assert not reader._thread.is_alive(), "helper thread still blocked in its read"
+    finally:
+        upstream.shutdown()
+
+
+def test_stream_finish_then_silent_real_socket_request_ends(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+    frames = _tool_stream(['{"command": "ls"}'])[:-1]  # no [DONE], socket stays open
+    upstream = _SilentSSEServer(frames)
+    real_get = requests.Session.request
+
+    def fake_post(url, **kw):
+        session = requests.Session()
+        return real_get(session, "GET", upstream.url, stream=True, timeout=30)
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    result = {}
+
+    def run():
+        result["out"] = _run_stream(server, cands=CANDS[:1])
+
+    worker = threading.Thread(target=run, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    try:
+        worker.join(5)
+        assert not worker.is_alive(), "request hung on the open upstream socket"
+    finally:
+        upstream.shutdown()
+        worker.join(5)
+    assert time.monotonic() - started < 6
+    _resp, body, _reason = result["out"]
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+
+
+# codex3 3: grace is cancelled when another choice opens
+
+def test_hold_grace_cleared_when_another_choice_opens(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+
+    def upstream():
+        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+        yield _delta_frame({}, "tool_calls")
+        yield _choice_frame(1, {"role": "assistant", "tool_calls": [
+            {"index": 0, "id": "c2", "type": "function", "function": {"name": "bash", "arguments": ""}}]})
+        time.sleep(0.6)
+        yield _choice_frame(1, {"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "pwd"}'}}]})
+        yield _choice_frame(1, {}, "tool_calls")
+        yield DONE
+
+    buffered = _tool_opening()
+    decision, detail, rest = server._hold_tool_stream(
+        upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=5,
+    )
+    assert (decision, detail) == ("tool", "complete")
+    assert b"pwd" in b"".join(buffered) + b"".join(rest)
+
+
+# codex3 3: with n=2 requested, one finished choice does not start the grace
+
+def test_hold_waits_for_every_requested_choice(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+
+    def upstream():
+        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+        yield _delta_frame({}, "tool_calls")
+        time.sleep(0.6)
+        yield _choice_frame(1, {"role": "assistant", "tool_calls": [
+            {"index": 0, "id": "c2", "type": "function",
+             "function": {"name": "bash", "arguments": '{"command": "pwd"}'}}]})
+        yield _choice_frame(1, {}, "tool_calls")
+        yield DONE
+
+    buffered = _tool_opening()
+    decision, detail, rest = server._hold_tool_stream(
+        upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=5,
+        choices=2,
+    )
+    assert (decision, detail) == ("tool", "complete")
+    assert b"pwd" in b"".join(buffered) + b"".join(rest)
+
+
+# codex3 4: the post-grace drain honors the byte cap
+
+def test_hold_grace_drain_honors_byte_cap(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.0)
+    usage = _sse({"id": "s", "choices": [], "usage": USAGE})
+    n = 200
+
+    def upstream():
+        for _ in range(n):
+            yield usage
+
+    buffered = _tool_opening() + [
+        _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]}),
+        _delta_frame({}, "tool_calls"),
+    ]
+    start_bytes = sum(len(c) for c in buffered)
+    start_len = len(buffered)
+    cap = start_bytes + 3 * len(usage)
+    reader = server._PrefetchIter(upstream())
+    time.sleep(0.3)  # the helper has queued everything
+    decision, detail, rest = server._hold_tool_stream(
+        reader, buffered, get_outbound(None), max_bytes=cap, max_seconds=5,
+    )
+    assert decision == "tool"
+    assert detail == "partial"
+    assert sum(len(c) for c in buffered) <= cap + len(usage)
+    assert (len(buffered) - start_len) + len(list(rest)) == n
+
+
+def test_stream_n2_second_choice_reaches_client(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+
+    class Lazy(FakeStreamResp):
+        def iter_content(self, chunk_size=None):
+            yield from _tool_opening()
+            yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+            yield _delta_frame({}, "tool_calls")
+            time.sleep(0.6)
+            yield _choice_frame(1, {"role": "assistant", "tool_calls": [
+                {"index": 0, "id": "c2", "type": "function",
+                 "function": {"name": "bash", "arguments": '{"command": "pwd"}'}}]})
+            yield _choice_frame(1, {}, "tool_calls")
+            yield DONE
+
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: Lazy([]))
+    _resp, body, _reason = _run_stream(server, cands=CANDS[:1], payload=dict(PAYLOAD, n=2))
+    assert b"pwd" in body

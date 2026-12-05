@@ -288,6 +288,9 @@ _DSML_PARAM = re.compile(
     re.S,
 )
 _DSML_STRING_ATTR = re.compile(r"string\s*=\s*\"(true|false)\"")
+# A parameter opening inside a parameter value: the previous parameter lost its
+# closing tag, so the non-greedy match swallowed the next parameter.
+_DSML_PARAM_OPEN = re.compile(rf"<{_BAR}\s*DSML\s*{_BAR}\s*parameter\b")
 
 _DS_START = re.compile(rf"<{_BAR}tool{_SP}calls?{_SP}begin{_BAR}>")
 _DS_END = re.compile(rf"<{_BAR}tool{_SP}calls{_SP}end{_BAR}>")
@@ -302,6 +305,7 @@ _QWEN_START = re.compile(r"<tool_call>")
 _QWEN_END = re.compile(r"</tool_call>")
 _QWEN_FN = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.S)
 _QWEN_PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.S)
+_QWEN_PARAM_OPEN = re.compile(r"<parameter=")
 
 _MISTRAL_START = re.compile(r"\[TOOL_CALLS\]")
 _MISTRAL_NAMED = re.compile(r"([A-Za-z0-9_.\-]+)(?:\[CALL_ID\][A-Za-z0-9_\-]+)?\[ARGS\]")
@@ -374,6 +378,8 @@ def _parse_dsml(text: str, tools: dict, final: bool):
         params = list(_DSML_PARAM.finditer(body))
         if params:
             if _DSML_PARAM.sub("", body).strip():
+                return FAIL
+            if any(_DSML_PARAM_OPEN.search(p.group(3)) for p in params):
                 return FAIL
             args = {}
             for p in params:
@@ -458,6 +464,9 @@ def _parse_qwen(text: str, tools: dict, final: bool):
                 return FAIL
             inner = fn.group(2)
             if _QWEN_PARAM.sub("", inner).strip():
+                return FAIL
+            if any(_QWEN_PARAM_OPEN.search(p.group(2)) for p in _QWEN_PARAM.finditer(inner)):
+                # A truncated parameter swallowed the next one: not a clean call.
                 return FAIL
             args = {
                 p.group(1): _typed_value(p.group(2).strip("\n"), tools[name], p.group(1), None)
