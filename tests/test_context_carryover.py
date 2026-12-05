@@ -8,8 +8,9 @@ Three related fixes, each pinned here:
    plus windows borrowed from other providers listing the same weights), the
    pass is on by default, and it DROPS a candidate known to be too small
    instead of only demoting it.
-2. Virtual models advertise the largest window in their pool, and a request
-   no candidate can hold gets one ``context_length_exceeded`` 400 at once.
+2. Virtual models advertise the largest reported window in their pool, and a
+   request whose raw prompt no candidate can hold gets one
+   ``context_length_exceeded`` 400 at once.
 3. A client session header is an affinity key, and every reply says which
    model served it and whether the conversation stayed on its pinned model.
 """
@@ -29,7 +30,8 @@ def _make_server(monkeypatch, tmp_path: Path, server_extra: dict | None = None):
             "fakeprov": {"base_url": "http://upstream.example/v1", "api_key": "k",
                          "model_filter": None},
         },
-        "believed_free": ["fakeprov/free-model", "fakeprov/small", "fakeprov/big"],
+        "believed_free": ["fakeprov/free-model", "fakeprov/small", "fakeprov/big",
+                          "fakeprov/mystery", "fakeprov/mid", "fakeprov/small2"],
         "model_reasoning": {}, "model_capabilities": {}, "free_limits": {},
         "sync_believed_free_on_startup": False,
         "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR",
@@ -97,7 +99,7 @@ CFG = {"base_url": "http://upstream.example/v1", "api_key": "k"}
 SMALL = ("fakeprov", CFG, "small")
 BIG = ("fakeprov", CFG, "big")
 UNKNOWN = ("fakeprov", CFG, "mystery")
-WINDOWS = {"fakeprov/small": 8192, "fakeprov/big": 200000}
+WINDOWS = {"fakeprov/small": 32768, "fakeprov/big": 200000}
 
 
 def _long(tokens: int) -> dict:
@@ -165,10 +167,22 @@ def test_inference_borrows_the_most_common_sibling_window(server):
     assert out == {"tr/deepseek/foo-1-free": 1048576}
 
 
-def test_inference_tie_goes_to_the_smaller_window(server):
-    known = {"a/foo-1": 1000, "b/foo-1": 2000}
+def test_inference_takes_the_largest_sibling_window(server):
+    """agy finding 2: a tie (or a majority of capped gateways) must not pick the smaller."""
+    known = {"a/foo-1": 32768, "b/foo-1": 131072}
     out = server._infer_sibling_context({("c", "foo-1:free")}, known)
-    assert out == {"c/foo-1:free": 1000}
+    assert out == {"c/foo-1:free": 131072}
+    known = {"a/foo-1": 32768, "b/foo-1": 32768, "d/foo-1": 131072}
+    assert server._infer_sibling_context({("c", "foo-1:free")}, known) == {"c/foo-1:free": 131072}
+
+
+def test_inference_ignores_an_output_cap_when_a_real_window_exists(server):
+    known = {"capped_gw/foo-1": 8192, "x/foo-1": 8192, "full_gw/foo-1": 65536}
+    out = server._infer_sibling_context({("other", "foo-1-free")}, known)
+    assert out == {"other/foo-1-free": 65536}
+    # Only small values known: the largest of them is still the best guess.
+    out = server._infer_sibling_context({("other", "foo-1-free")}, {"a/foo-1": 4096, "b/foo-1": 8192})
+    assert out == {"other/foo-1-free": 8192}
 
 
 def test_rebuild_fills_the_inferred_map(server, monkeypatch):
@@ -194,15 +208,15 @@ def test_context_aware_routing_defaults_on_and_off_is_honoured(server):
 
 def test_fit_is_identity_when_nothing_overflows(server):
     cands = [SMALL, BIG, UNKNOWN]
-    kept, dropped = server._apply_context_fit(cands, {"messages": []}, {}, WINDOWS, {}, {})
-    assert kept is cands and dropped == []
+    kept, dropped, demoted = server._apply_context_fit(cands, {"messages": []}, {}, WINDOWS, {}, {})
+    assert kept is cands and dropped == [] and demoted == 0
 
 
 def test_fit_drops_the_known_too_small_and_keeps_unknown_last(server):
     cands = [UNKNOWN, SMALL, BIG]
-    kept, dropped = server._apply_context_fit(cands, _long(100_000), {}, WINDOWS, {}, {})
+    kept, dropped, demoted = server._apply_context_fit(cands, _long(100_000), {}, WINDOWS, {}, {})
     assert kept == [BIG, UNKNOWN]
-    assert dropped == [SMALL]
+    assert dropped == [SMALL] and demoted == 0
 
 
 def test_routing_skips_a_too_small_model(server, monkeypatch):
@@ -258,7 +272,7 @@ def test_virtual_window_is_the_pool_maximum(server, monkeypatch):
 def test_virtual_window_is_the_minimum_when_routing_is_off(monkeypatch, tmp_path):
     server = _make_server(monkeypatch, tmp_path, {"context_aware_routing": False})
     monkeypatch.setattr(server, "_get_model_context_snapshot", lambda: dict(WINDOWS))
-    assert server._virtual_context_length([SMALL, BIG, UNKNOWN]) == 8192
+    assert server._virtual_context_length([SMALL, BIG, UNKNOWN]) == 32768
 
 
 def test_virtual_window_is_absent_when_nothing_is_known(server, monkeypatch):
@@ -301,19 +315,21 @@ def test_listing_never_fetches_for_a_virtual_window(server, monkeypatch):
 ])
 def test_a_session_header_is_the_affinity_key(server, header):
     with server.app.test_request_context(headers={header: "sess-42"}):
-        assert server._affinity_key({"messages": [{"role": "user", "content": "hi"}]}) \
-            == "session:sess-42"
+        payload = {"messages": [{"role": "user", "content": "hi"}]}
+        assert server._affinity_key(payload) \
+            == server._scoped_affinity_key("session", "sess-42", payload)
 
 
 def test_prompt_cache_key_still_wins_over_a_header(server):
     with server.app.test_request_context(headers={"X-Session-Id": "sess-42"}):
-        assert server._affinity_key({"prompt_cache_key": "pck", "messages": []}) == "pck"
+        assert server._affinity_key({"prompt_cache_key": "mine", "messages": []}).startswith("pck:")
 
 
 def test_session_header_list_is_configurable(monkeypatch, tmp_path):
     server = _make_server(monkeypatch, tmp_path, {"affinity_session_headers": ["X-My-Run"]})
     with server.app.test_request_context(headers={"X-Session-Id": "a", "X-My-Run": "b"}):
-        assert server._affinity_key({"messages": []}) == "session:b"
+        assert server._affinity_key({"messages": []}) \
+            == server._scoped_affinity_key("session", "b", {"messages": []})
 
 
 def test_no_header_outside_a_request(server):
@@ -359,7 +375,9 @@ def test_affinity_header_moved_when_the_pin_is_elsewhere(monkeypatch, tmp_path):
     _record_upstream(monkeypatch, server, factory)
     # Pin the conversation to "big", which is listed second; make it fail
     # once so the turn is served by the other model.
-    server._record_affinity_success("session:s2", "fakeprov", "big")
+    with server.app.test_request_context(headers={"X-Session-Id": "s2"}):
+        key = server._affinity_key({"model": "llmproxy__free", "messages": []})
+    server._record_affinity_success(key, "fakeprov", "big")
     r = _chat(server, {"X-Session-Id": "s2"})
     assert r.status_code == 200
     assert r.headers["X-LLMProxy-Model"] == "fakeprov/free-model"
@@ -393,3 +411,241 @@ def test_no_affinity_header_when_pinning_is_off(server, monkeypatch):
     assert r.status_code == 200
     assert "X-LLMProxy-Affinity" not in r.headers
     assert r.headers["X-LLMProxy-Model"] == "fakeprov/free-model"
+
+
+# ── fix round 1 (agy and codex reviews of PR #194) ─────────────────────────────────────
+
+MID = ("fakeprov", CFG, "mid")
+POOL_128K = {"fakeprov/mid": 128000}
+
+
+def _sized(tokens: int, max_tokens: int | None = None) -> dict:
+    body = {"model": "llmproxy__free", **_long(tokens)}
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    return body
+
+
+@pytest.mark.parametrize("tokens,max_tokens", [(96_000, 4096), (50_000, 65536)])
+def test_agy1_prompt_that_fits_is_never_refused(server, monkeypatch, tokens, max_tokens):
+    """agy finding 1: the buffered estimate must not 400 a prompt the window holds."""
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [MID], windows=POOL_128K)
+    r = server.app.test_client().post("/v1/chat/completions", json=_sized(tokens, max_tokens))
+    assert r.status_code == 200, r.data
+    assert called == ["mid"]
+
+
+def test_agy1_buffered_overflow_only_demotes(server):
+    """Over the 1.3x estimate but under the raw one: tried last, not dropped."""
+    cands = [MID, BIG]
+    windows = {"fakeprov/mid": 128000, "fakeprov/big": 200000}
+    kept, dropped, demoted = server._apply_context_fit(cands, _long(96_000), {}, windows, {}, {})
+    assert kept == [BIG, MID]
+    assert dropped == [] and demoted == 1
+
+
+def test_agy1_unbuffered_need_uses_a_modest_reserve(server):
+    payload = {**_long(50_000), "max_tokens": 65536}
+    assert server._hard_context_tokens(payload, {}) == 50_000 + server._CONTEXT_OUTPUT_RESERVE
+    assert server._hard_context_tokens({**_long(1000), "max_tokens": 100}, {}) == 1100
+    assert server._required_context_tokens(payload, {}) > 100_000
+
+
+def test_agy1_an_output_cap_reported_as_context_is_only_demoted(server):
+    """A gateway reporting 8192 as context_length stays as a fallback."""
+    cands = [SMALL, BIG]
+    windows = {"fakeprov/small": 8192, "fakeprov/big": 200000}
+    kept, dropped, demoted = server._apply_context_fit(cands, _long(20_000), {}, windows, {}, {})
+    assert kept == [BIG, SMALL]
+    assert dropped == [] and demoted == 1
+
+
+def test_agy1_config_window_is_trusted_even_when_small(server):
+    kept, dropped, _d = server._apply_context_fit(
+        [SMALL, BIG], _long(20_000), {"fakeprov/small": 8192}, {"fakeprov/big": 200000}, {}, {})
+    assert kept == [BIG] and dropped == [SMALL]
+
+
+def test_agy1_last_resort_when_only_the_reserve_overflows(server, monkeypatch):
+    """Raw prompt fits the largest window, prompt plus reserve does not: try it, no 400."""
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [MID], windows={"fakeprov/mid": 100_000})
+    r = server.app.test_client().post("/v1/chat/completions", json=_sized(98_000))
+    assert r.status_code == 200, r.data
+    assert called == ["mid"]
+    assert "context_last_resort=1" in r.headers["X-LLMProxy-Route-Reason"]
+
+
+def test_agy1_400_only_when_raw_prompt_exceeds_every_window(server, monkeypatch):
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [MID], windows={"fakeprov/mid": 100_000})
+    r = server.app.test_client().post("/v1/chat/completions", json=_sized(100_500))
+    assert r.status_code == 400
+    assert r.get_json()["error"]["code"] == "context_length_exceeded"
+    assert called == []
+
+
+def test_agy2_borrowed_window_never_drops(server):
+    inferred = {"fakeprov/mystery": 8192 * 4}
+    kept, dropped, demoted = server._apply_context_fit(
+        [UNKNOWN, BIG], _long(100_000), {}, {"fakeprov/big": 200000}, {}, inferred)
+    assert dropped == [] and demoted == 1
+    assert kept == [BIG, UNKNOWN]
+
+
+def test_agy2_borrowed_window_never_causes_a_400(server, monkeypatch):
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [UNKNOWN], windows={})
+    monkeypatch.setattr(server, "_model_context_inferred", {"fakeprov/mystery": 32768})
+    r = server.app.test_client().post("/v1/chat/completions", json=_sized(100_000))
+    assert r.status_code == 200, r.data
+    assert called == ["mystery"]
+
+
+def _affinity_pool(monkeypatch, tmp_path, windows):
+    server = _make_server(monkeypatch, tmp_path, {"free_tier_cache_affinity": True})
+    _pool(monkeypatch, server, [("fakeprov", CFG, "free-model"), ("fakeprov", CFG, "big")],
+          windows=windows)
+    return server
+
+
+def test_agy3_no_affinity_header_on_context_length_exceeded(monkeypatch, tmp_path):
+    server = _affinity_pool(monkeypatch, tmp_path,
+                            {"fakeprov/free-model": 32768, "fakeprov/big": 32768})
+    _record_upstream(monkeypatch, server)
+    with server.app.test_request_context(headers={"X-Session-Id": "s5"}):
+        key = server._affinity_key({"model": "llmproxy__free", "messages": []})
+    server._record_affinity_success(key, "fakeprov", "big")
+    r = server.app.test_client().post("/v1/chat/completions", json=_sized(100_000),
+                                      headers={"X-Session-Id": "s5"})
+    assert r.status_code == 400
+    assert "X-LLMProxy-Affinity" not in r.headers
+
+
+def test_agy3_no_affinity_header_when_every_candidate_failed(monkeypatch, tmp_path):
+    server = _affinity_pool(monkeypatch, tmp_path, {})
+    _record_upstream(monkeypatch, server,
+                     lambda: _FakeResp(status=503, body=b'{"error":{"message":"down"}}'))
+    r = _chat(server, {"X-Session-Id": "s6"})
+    assert r.status_code >= 500
+    assert "X-LLMProxy-Affinity" not in r.headers
+
+
+def test_agy3_outcome_is_none_without_a_served_model(server):
+    with server.app.test_request_context():
+        server.g.llmproxy_affinity = {"keyed": True, "pin": "fakeprov/big"}
+        assert server._affinity_outcome(None) is None
+        assert server._affinity_outcome("fakeprov/big") == "hit"
+
+
+def test_agy4_route_reason_counts_drops_in_the_fallback_tail(server, monkeypatch):
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [BIG])
+    monkeypatch.setattr(server, "_virtual_fallback_candidates",
+                        lambda _mid: ([SMALL, ("fakeprov", CFG, "small2")], []))
+    windows = {**WINDOWS, "fakeprov/small2": 32768}
+    monkeypatch.setattr(server, "_get_model_context_snapshot", lambda: dict(windows))
+    r = server.app.test_client().post(
+        "/v1/chat/completions", json={"model": "llmproxy/flagship__free", **_long(100_000)})
+    assert r.status_code == 200, r.data
+    assert called == ["big"]
+    assert "context_dropped=2" in r.headers["X-LLMProxy-Route-Reason"]
+
+
+def test_agy4_prefer_known_moves_unknown_behind_known_fits(server):
+    cands = [UNKNOWN, BIG]
+    kept, dropped, demoted = server._apply_context_fit(
+        cands, _long(10), {}, WINDOWS, {}, {}, prefer_known=True)
+    assert kept == [BIG, UNKNOWN] and dropped == [] and demoted == 0
+    same, _dr, _de = server._apply_context_fit(cands, _long(10), {}, WINDOWS, {}, {})
+    assert same is cands
+
+
+def test_agy5_session_keys_are_scoped_by_caller_and_model(server):
+    payload = {"model": "llmproxy__free", "messages": []}
+    keys = set()
+    for auth in ("Bearer a", "Bearer b"):
+        with server.app.test_request_context(
+                headers={"X-Session-Id": "default", "Authorization": auth}):
+            keys.add(server._affinity_key(payload))
+            keys.add(server._affinity_key({**payload, "model": "llmproxy__local"}))
+    assert len(keys) == 4
+    assert all(k.startswith("session:") for k in keys)
+    assert not any("Bearer" in k or "default" in k for k in keys), "keys are opaque"
+
+
+def test_agy5_prompt_cache_key_cannot_collide_with_a_session_key(server):
+    with server.app.test_request_context(headers={"X-Session-Id": "x"}):
+        session_key = server._affinity_key({"messages": []})
+    with server.app.test_request_context():
+        explicit = server._affinity_key({"prompt_cache_key": session_key, "messages": []})
+    assert explicit.startswith("pck:") and explicit != session_key
+
+
+def test_agy6_virtual_window_ignores_guessed_windows_when_reported_ones_exist(server, monkeypatch):
+    monkeypatch.setattr(server, "_get_model_context_snapshot", lambda: {"fakeprov/mid": 128000})
+    monkeypatch.setattr(server, "_model_context_inferred", {"fakeprov/mystery": 1048576})
+    table = ("aihubmix", CFG, "coding-glm-5.3-free")
+    assert server._virtual_context_length([MID, table, UNKNOWN]) == 128000
+    # A pool with only guessed windows still advertises one.
+    assert server._virtual_context_length([table, UNKNOWN]) == 1048576
+
+
+def test_agy6_virtual_window_ignores_a_reported_output_cap(server, monkeypatch):
+    monkeypatch.setattr(server, "_get_model_context_snapshot",
+                        lambda: {"fakeprov/small": 8192, "fakeprov/mid": 128000})
+    assert server._virtual_context_length([SMALL, MID]) == 128000
+
+
+# codex review
+
+def test_codex1_explicit_small_output_cap_is_honoured(server, monkeypatch):
+    """codex 1: a tiny prompt with max_tokens 1 fits a 4096 window."""
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [MID], windows={"fakeprov/mid": 4096})
+    r = server.app.test_client().post(
+        "/v1/chat/completions",
+        json={"model": "llmproxy__free", "max_tokens": 1,
+              "messages": [{"role": "user", "content": "abcd"}]})
+    assert r.status_code == 200, r.data
+    assert called == ["mid"]
+
+
+def test_codex3_context_order_never_crosses_a_cost_tier(server):
+    """A paid model known to fit must not jump ahead of a free unknown one."""
+    paid = ("fakeprov", CFG, "paidmodel")       # not believed_free: paid tier
+    cands = [UNKNOWN, SMALL, paid]
+    windows = {"fakeprov/small": 32768, "fakeprov/paidmodel": 200000}
+    assert server._cost_tier("fakeprov", "paidmodel", CFG, server.load_config()) \
+        == server._TIER_PAID
+    kept, dropped, _d = server._apply_context_fit(
+        cands, _long(100_000), {}, windows, server.load_config(), {})
+    assert dropped == [SMALL]
+    assert kept == [UNKNOWN, paid]
+
+
+def test_codex4_unknown_goes_behind_fits_in_every_band(server, monkeypatch):
+    """The overflow decision is pool-wide: a drop in the gated tail still demotes an unknown primary."""
+    windows = {"fakeprov/small": 32768, "fakeprov/big": 200000}
+    assert server._context_overflows_any(
+        [[UNKNOWN, BIG], [], [], [SMALL]], _long(100_000), {}, windows, {})
+    kept, _dr, _de = server._apply_context_fit(
+        [UNKNOWN, BIG], _long(100_000), {}, windows, {}, {}, prefer_known=True)
+    assert kept == [BIG, UNKNOWN]
+
+
+def test_codex5_loadbalanced_window_ignores_paid_when_implicit_paid_is_off(server, monkeypatch):
+    paid = ("fakeprov", CFG, "paidmodel")
+    monkeypatch.setattr(server, "_get_model_context_snapshot",
+                        lambda: {"fakeprov/mid": 65536, "fakeprov/paidmodel": 131072})
+    assert server._virtual_context_length([MID, paid], model_id="llmproxy__loadbalanced") == 65536
+    assert server._virtual_context_length([MID, paid]) == 131072
+
+
+def test_codex5_routing_off_minimum_includes_the_fallback_tail(monkeypatch, tmp_path):
+    server = _make_server(monkeypatch, tmp_path, {"context_aware_routing": False})
+    monkeypatch.setattr(server, "_get_model_context_snapshot",
+                        lambda: {"fakeprov/big": 131072, "fakeprov/small": 32768})
+    monkeypatch.setattr(server, "_virtual_fallback_candidates", lambda _mid: ([SMALL], []))
+    assert server._virtual_context_length([BIG], model_id="llmproxy/flagship__free") == 32768
