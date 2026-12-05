@@ -792,3 +792,82 @@ def test_validator_rejects_nonstandard_constants(args):
 def test_validator_rejects_nonfinite_dict_values():
     assert t.validate_call("read", {"path": "a", "limit": float("nan")}, TOOLS) == (
         "read: arguments are not valid JSON")
+
+
+# ── review fix round 2 (PR #193): codex findings 6 to 8 ────────────────────
+
+SCHEMA_TEXT = '{"type": ["string", "null"], "description": "an optional name"}'
+
+
+def test_call_envelope_ignores_unhashable_type():
+    # codex2 6: a list-valued "type" (JSON Schema) is data, never a TypeError.
+    assert t._call_from_obj({"type": ["string", "null"]}, TOOLS) is None
+    assert t.extract_tool_calls(SCHEMA_TEXT, TOOLS) == (SCHEMA_TEXT, [], [])
+
+
+@pytest.mark.parametrize("size", [1, 7, 200])
+def test_stream_json_schema_answer_preserved(size):
+    pieces = [SCHEMA_TEXT[i:i + size] for i in range(0, len(SCHEMA_TEXT), size)]
+    out, _rw = _run(pieces)
+    assert _content(out) == SCHEMA_TEXT
+    assert _calls(out) == []
+
+
+def test_stream_parser_error_keeps_held_text(monkeypatch):
+    # codex2 6: a parser that raises must not lose text already held back.
+    def boom(*a, **k):
+        raise TypeError("parser bug")
+
+    monkeypatch.setattr(t, "extract_tool_calls", boom)
+    monkeypatch.setattr(t, "_scan", boom)
+    text = '{"name": "bash", "arguments": {"command": "ls"}}'
+    out, _rw = _run([text[:10], text[10:]])
+    assert _content(out) == text
+
+
+def test_normalize_malformed_native_name_does_not_raise():
+    # codex2 7: a non-string native name is reported, not a crash.
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": None,
+                                                 "tool_calls": [{"id": "a", "type": "function",
+                                                                 "function": {"name": [], "arguments": "{}"}}]},
+                         "finish_reason": "tool_calls"}]}
+    t.normalize_completion(data, TOOLS)
+    assert t.validate_completion(data, TOOLS) == ["tool call has no function name"]
+
+
+OPTIONAL_ONLY = {"opt": {"type": "object", "properties": {"x": {"type": "string"}}}}
+
+
+@pytest.mark.parametrize("raw", [[1, 2], 5, True, 1.5])
+def test_validate_rejects_non_object_raw_arguments(raw):
+    # codex2 7: a raw array, number or Boolean is malformed, not "no arguments".
+    assert t.validate_call("opt", raw, OPTIONAL_ONLY) == "opt: arguments are not a JSON object"
+
+
+@pytest.mark.parametrize("raw", [None, "", "  "])
+def test_validate_absent_arguments_still_empty_object(raw):
+    assert t.validate_call("opt", raw, OPTIONAL_ONLY) is None
+
+
+def test_normalize_dedup_sets_tool_calls_finish():
+    # codex2 8: native call + exact textual echo, upstream said "stop".
+    native = {"id": "n1", "type": "function",
+              "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
+    text = '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": text,
+                                                 "tool_calls": [native]},
+                         "finish_reason": "stop"}]}
+    t.normalize_completion(data, TOOLS)
+    assert len(data["choices"][0]["message"]["tool_calls"]) == 1
+    assert data["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_stream_dedup_sets_tool_calls_finish():
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    out = []
+    out += rw.feed(_chunk(tool_calls=[{"index": 0, "id": "n1", "type": "function",
+                                       "function": {"name": "bash", "arguments": '{"command": "ls"}'}}]))[0]
+    out += rw.feed(_chunk('<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'))[0]
+    out += rw.feed(_chunk(finish="stop"))[0]
+    assert rw.duplicates_dropped == 1
+    assert _finish(out) == ["tool_calls"]

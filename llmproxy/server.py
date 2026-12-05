@@ -122,6 +122,7 @@ from .config import (
 from .dialects import get_inbound, get_outbound
 from .dialects import typesafe as typesafe_dialect
 from .dialects.anthropic import ANTHROPIC_VERSION
+from .dialects.base import iter_sse_events
 from .dialects.responses import UnknownPreviousResponse
 from .providers import (
     OVERLAY_REASONING_LEVELS,
@@ -6606,8 +6607,8 @@ def _capability_state(
     if cap in _learned_capability_gaps(provider_name, upstream_id):
         return _CAP_KNOWN_INCAPABLE
     # A target that keeps producing invalid tool calls is treated as unable to
-    # do tools for its cooldown (see _note_toolcall_result): sorted behind every
-    # other candidate on tool requests, still tried last.
+    # do tools for its cooldown (see _note_toolcall_result): dropped from the
+    # ranked pool on tool requests and walked last by the virtual dispatcher.
     if cap == "tools" and _toolcall_demoted(provider_name, upstream_id):
         return _CAP_KNOWN_INCAPABLE
     caps = _lookup_capabilities(cap_map, provider_name, upstream_id)
@@ -7291,8 +7292,11 @@ def _note_toolcall_result(
     Returns True when this call demoted the target. The demotion rides the
     shared saturation registry under ``_toolcall_key``, so every worker sees
     it, and ``_capability_state`` reads it as "known not to do tools" for the
-    cooldown: the target sinks behind every other candidate on tool requests
-    but is still tried last, never dropped.
+    cooldown. On tool requests ``_drop_known_incapable`` then removes it from
+    the ranked pool (``capability_dropped``) whenever another candidate
+    remains; the virtual-model dispatcher walks such dropped candidates last,
+    after the pool and its fallback tail. A pool of only demoted targets is
+    left unchanged, so the demotion never by itself turns a request into a 503.
     """
     if not problems:
         return False
@@ -7337,16 +7341,25 @@ def _repair_completion_body(body: bytes, policy: _ToolcallPolicy | None) -> tupl
         data = json.loads(body)
     except (ValueError, TypeError):
         return body, [], []
-    try:
-        notes = (
-            _toolcall.normalize_completion(data, policy.tools, policy.recover)
-            if policy.repair else []
-        )
-        problems = _toolcall.validate_completion(data, policy.tools) if policy.validate else []
-    except Exception as e:  # noqa: BLE001 - a repair bug must never fail a reply
-        print(f"[server:_repair_completion_body] {e}")
-        traceback.print_exc()
-        return body, [], []
+    notes: list[str] = []
+    if policy.repair:
+        try:
+            notes = _toolcall.normalize_completion(data, policy.tools, policy.recover)
+        except Exception as e:  # noqa: BLE001 - a repair bug must never fail a reply
+            print(f"[server:_repair_completion_body] {e}")
+            traceback.print_exc()
+            # Serve the original body, but still validate it: a repair error
+            # must not wave an invalid call through retry and failover.
+            notes = []
+            data = json.loads(body)
+    problems: list[str] = []
+    if policy.validate:
+        try:
+            problems = _toolcall.validate_completion(data, policy.tools)
+        except Exception as e:  # noqa: BLE001
+            print(f"[server:_repair_completion_body] {e}")
+            traceback.print_exc()
+            problems = ["tool call could not be validated"]
     if notes:
         logger.info("  [toolcall] repaired completion: %s", ",".join(sorted(set(notes))))
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -7498,31 +7511,31 @@ class _StreamEndWatch:
     ``terminal`` once the stream's own end marker arrived: ``[DONE]`` on an
     OpenAI-shaped stream, or a native completion event (Anthropic
     ``message_stop``, Responses ``response.completed``). ``finished`` once
-    every choice seen has a ``finish_reason``; a usage chunk and ``[DONE]``
-    may still follow, so the hold then waits only a short grace period.
-    Fed incrementally, so watching a long stream costs one parse per event.
+    every choice seen has really finished (an OpenAI ``finish_reason``, an
+    Anthropic ``message_delta`` with a ``stop_reason``, a Gemini
+    ``finishReason``); a usage chunk and the end marker may still follow, so
+    the hold then waits only a short grace period.
+
+    Both are decided from complete, parsed SSE events only: an end-marker
+    name inside argument text is data, and an ``event:`` line whose data line
+    has not arrived yet ends nothing. A native adapter's ``parse_stream`` is
+    not used for this, because it synthesizes a finish when its input runs
+    out, which for a partial copy is not the end of the stream. Fed
+    incrementally, so watching a long stream costs one parse per event.
     """
 
-    _NATIVE_END = (b"message_stop", b"response.completed", b"response.incomplete",
-                   b"response.failed", b"response.done")
-    _HINTS = (b"stop", b"finish", b"Reason", b"complete", b"failed", b"done")
+    _NATIVE_END = frozenset({"message_stop", "response.completed", "response.incomplete",
+                             "response.failed", "response.done"})
 
     def __init__(self, outbound, buffered: list[bytes]) -> None:
         self._outbound = outbound
         self._identity = bool(getattr(outbound, "is_identity", False))
         self._buf = bytearray()
-        self._buffered = buffered
         self._seen: set = set()
         self._finished: set = set()
         self.terminal = False
-        self._tail = b""
-        if self._identity:
-            for chunk in buffered:
-                self._feed_identity(chunk)
-        else:
-            joined = b"".join(buffered)
-            self._tail = joined[-64:]
-            self._reparse(joined)
+        for chunk in buffered:
+            self.feed(chunk)
 
     @property
     def finished(self) -> bool:
@@ -7539,40 +7552,63 @@ class _StreamEndWatch:
             if choice.get("finish_reason"):
                 self._finished.add(index)
 
-    def _feed_identity(self, chunk: bytes) -> None:
-        self._buf += chunk
-        for event in _stream_normalize._split_events(self._buf):
-            try:
-                for parsed in self._outbound.parse_stream(iter([event])):
-                    if parsed is None:
-                        self.terminal = True
-                    else:
-                        self._note(parsed)
-            except Exception:  # noqa: BLE001 - an odd event is not an end
-                continue
-
-    def _reparse(self, joined: bytes) -> None:
-        if any(marker in joined for marker in self._NATIVE_END):
-            self.terminal = True
-        self._seen.clear()
-        self._finished.clear()
+    def _identity_event(self, event: bytes) -> None:
         try:
-            for parsed in self._outbound.parse_stream(iter([joined])):
-                # A native parser yields None only once its input runs out,
-                # which here is the end of the copy, not of the stream.
-                if parsed is not None:
+            for parsed in self._outbound.parse_stream(iter([event])):
+                if parsed is None:
+                    self.terminal = True
+                else:
                     self._note(parsed)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - an odd event is not an end
+            return
+
+    def _native_event(self, event: bytes) -> None:
+        for name, data in iter_sse_events([event]):
+            if data.strip() == "[DONE]":
+                self.terminal = True
+                continue
+            try:
+                obj = json.loads(data)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            otype = obj.get("type") if isinstance(obj.get("type"), str) else None
+            kinds = {name, otype}
+            if kinds & self._NATIVE_END:
+                self.terminal = True
+                continue
+            if "message_delta" in kinds:
+                delta = obj.get("delta")
+                if isinstance(delta, dict) and delta.get("stop_reason"):
+                    self._seen.add(0)
+                    self._finished.add(0)
+                continue
+            cands = obj.get("candidates")
+            if isinstance(cands, list):
+                for i, cand in enumerate(cands):
+                    if not isinstance(cand, dict):
+                        continue
+                    index = cand.get("index") if isinstance(cand.get("index"), int) else i
+                    self._seen.add(index)
+                    if cand.get("finishReason"):
+                        self._finished.add(index)
+            feedback = obj.get("promptFeedback")
+            if isinstance(feedback, dict) and feedback.get("blockReason"):
+                self._seen.add(0)
+                self._finished.add(0)
 
     def feed(self, chunk: bytes) -> None:
-        if self._identity:
-            self._feed_identity(chunk)
+        if self.terminal or not chunk:
             return
-        window = self._tail + chunk
-        self._tail = window[-64:]
-        if any(h in window for h in self._HINTS):
-            self._reparse(b"".join(self._buffered))
+        self._buf += chunk
+        for event in _stream_normalize._split_events(self._buf):
+            if self._identity:
+                self._identity_event(event)
+            else:
+                self._native_event(event)
+            if self.terminal:
+                return
 
 
 class _PrefetchIter:
@@ -7586,10 +7622,15 @@ class _PrefetchIter:
     ``_HeldUpstream.close``) lets the helper thread exit.
     """
 
-    def __init__(self, source, maxsize: int = 256) -> None:
+    def __init__(self, source, end_watch: "_StreamEndWatch | None" = None,
+                 maxsize: int = 256) -> None:
         self._q: queue.Queue = queue.Queue(maxsize=maxsize)
         self._stop = threading.Event()
         self._done = False
+        # The helper's own end watch (never shared with the consumer): once a
+        # chunk completes the stream's end marker, nothing valid follows, so
+        # the helper ends instead of starting another socket read.
+        self._watch = end_watch
         self._thread = threading.Thread(
             target=self._run, args=(source,), name="llmproxy-toolcall-hold", daemon=True,
         )
@@ -7609,6 +7650,14 @@ class _PrefetchIter:
             for chunk in source:
                 if not self._put(("chunk", chunk)):
                     return
+                if self._watch is not None and chunk:
+                    try:
+                        self._watch.feed(chunk)
+                    except Exception:  # noqa: BLE001 - watching must not break the read
+                        self._watch = None
+                    else:
+                        if self._watch.terminal:
+                            break
             self._put(("end", None))
         except BaseException as e:  # noqa: BLE001 - handed to the reader
             self._put(("error", e))
@@ -7717,12 +7766,26 @@ def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
         return _as(decision), "partial", rest
     deadline = started + max_seconds
     grace_until = time.monotonic() + _TOOLCALL_FINISH_GRACE_S if watch.finished else None
-    reader = _PrefetchIter(rest)
+    if isinstance(rest, _PrefetchIter):
+        reader = rest
+    else:
+        reader = _PrefetchIter(rest, _StreamEndWatch(outbound, buffered))
     try:
         while True:
             now = time.monotonic()
             if grace_until is not None and now >= grace_until:
-                return _as(decision), "complete", reader
+                # Every choice finished and the grace for a trailing usage
+                # chunk ran out: the stream is over even though the upstream
+                # left the connection open. Keep anything that just arrived,
+                # stop reading and give the relay nothing to wait on.
+                while True:
+                    kind, chunk = reader.get(0)
+                    if kind != "chunk":
+                        break
+                    if chunk:
+                        buffered.append(chunk)
+                reader.stop()
+                return _as(decision), "complete", iter(())
             if now >= deadline:
                 return _as(decision), "partial", reader
             wait = deadline - now
@@ -8208,6 +8271,7 @@ def _open_stream_window(
     *,
     max_bytes: int,
     max_seconds: float,
+    bounded: bool = False,
 ) -> tuple[bytes | None, list[bytes], "Iterator[bytes]", str]:
     """Buffer the opening of a streamed response until it is safe to commit.
 
@@ -8227,8 +8291,15 @@ def _open_stream_window(
     counterpart of ``_response_unusable``'s empty-completion check, and it is
     precisely the case a first-chunk peek cannot see: a provider that accepts the
     request, emits a role preamble, and then closes.
+
+    With *bounded* (tool-carrying requests) reads run on a ``_PrefetchIter``,
+    so once the first chunk is in, ``max_seconds`` is a wall-clock bound even
+    while the upstream is silent; ``rest`` is then that reader, and the caller
+    must relay through it (``_HeldUpstream``).
     """
     chunks = resp.iter_content(chunk_size=None)
+    if bounded:
+        return _open_stream_window_bounded(chunks, outbound, max_bytes, max_seconds)
     buffered: list[bytes] = []
     total = 0
     started = time.monotonic()
@@ -8253,6 +8324,51 @@ def _open_stream_window(
     if _sse_window_has_output(buffered, outbound):
         return None, buffered, chunks, "content"
     return None, buffered, chunks, "empty"
+
+
+def _window_verdict(buffered: list[bytes], outbound, rest, ended: bool):
+    """The window's verdict for *buffered*: an error, output, or (at EOF) empty."""
+    if not buffered:
+        return (None, buffered, rest, "empty") if ended else None
+    joined = b"".join(buffered)
+    if _sse_prefix_is_error(joined):
+        return joined, buffered, rest, "error"
+    if _sse_window_has_output(buffered, outbound):
+        return None, buffered, rest, "content"
+    return (None, buffered, rest, "empty") if ended else None
+
+
+def _open_stream_window_bounded(chunks, outbound, max_bytes: int, max_seconds: float):
+    """``_open_stream_window`` with a wall-clock budget (see its *bounded*)."""
+    reader = _PrefetchIter(chunks, _StreamEndWatch(outbound, []))
+    buffered: list[bytes] = []
+    total = 0
+    started = time.monotonic()
+    while True:
+        if buffered:
+            wait = max_seconds - (time.monotonic() - started)
+            if wait <= 0:
+                return None, buffered, reader, "budget"
+        else:
+            # Before the first chunk the window waits as an unbounded one
+            # would (the connect/read timeouts govern that wait).
+            wait = 1.0
+        kind, chunk = reader.get(wait)
+        if kind == "timeout":
+            continue
+        if kind == "error":
+            raise chunk
+        if kind == "end":
+            return _window_verdict(buffered, outbound, reader, True)
+        if not chunk:
+            continue
+        buffered.append(chunk)
+        total += len(chunk)
+        verdict = _window_verdict(buffered, outbound, reader, False)
+        if verdict is not None:
+            return verdict
+        if total >= max_bytes or (time.monotonic() - started) >= max_seconds:
+            return None, buffered, reader, "budget"
 
 
 class _ReplayUpstream:
@@ -9211,7 +9327,12 @@ def _proxy_cycling_streaming(
                         "stream_precommit_max_bytes", _DEFAULT_PRECOMMIT_MAX_BYTES, config
                     ),
                     max_seconds=_window_seconds,
+                    bounded=validate_tools,
                 )
+                if isinstance(rest, _PrefetchIter):
+                    # The helper thread may already hold chunks: from here the
+                    # upstream is read through ``rest`` only.
+                    resp = _HeldUpstream(resp, rest)
             else:
                 error_body, prefix, rest = _peek_stream(resp)
                 buffered = [prefix] if prefix else []
@@ -9392,9 +9513,16 @@ def _proxy_cycling_streaming(
             # single replay source: both relay paths replay it as their prefix,
             # so the replay object itself yields nothing (a non-empty one made
             # the translated relay send every buffered byte twice).
-            resp.close()
-            resp = _ReplayUpstream(200, [])
-            rest = iter(())
+            if detail == "truncated":
+                # The byte cap stopped the read before the end: commit the
+                # buffer as the prefix and relay the live remainder after it
+                # (never drop the rest of a call and its finish).
+                if not isinstance(resp, _HeldUpstream):
+                    resp = _HeldUpstream(resp, rest)
+            else:
+                resp.close()
+                resp = _ReplayUpstream(200, [])
+                rest = iter(())
             window_reason = f"buffered:{detail}"
 
         if _tc_problems:

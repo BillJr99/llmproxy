@@ -471,6 +471,10 @@ def _anthropic_to_openai_request(body: dict) -> dict:
                 payload["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
             elif tc.get("type") in ("any", "auto"):
                 payload["tool_choice"] = "required" if tc["type"] == "any" else "auto"
+            elif tc.get("type") == "none":
+                # Tools are declared but must not be called: keep that, so the
+                # proxy never turns text into a call for this request.
+                payload["tool_choice"] = "none"
     return payload
 
 

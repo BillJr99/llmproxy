@@ -2871,7 +2871,9 @@ Streaming works the same way where it can. A tool-carrying request waits for
 the first output before committing. If that output is a tool call (native, or a
 recognised marker), the rest of the stream is read before anything is sent, until
 the stream ends (`[DONE]`, a native completion event, or every choice finished
-plus a two-second grace for a trailing usage chunk), for at most
+plus a two-second grace for a trailing usage chunk, after which an upstream
+that leaves the connection open is no longer waited on; end markers are read
+from parsed events, so a marker name inside tool arguments ends nothing), for at most
 `toolcall_hold_max_seconds` (default `60`, clamped to the cycle deadline; a
 wall-clock bound, enforced even while the upstream is silent) and
 `stream_buffer_max_bytes`, and then validated. A held stream whose native
@@ -2880,7 +2882,10 @@ each call's arguments repaired in one piece. Past either bound, or when the
 reply opens with prose, the stream commits as usual; a bad call after that
 point cannot be taken back, so it is only counted. With
 `server.stream_buffer_full` on, the fully buffered reply is validated the same
-way before it is committed. A discarded attempt is charged to the spend
+way before it is committed; a reply larger than `stream_buffer_max_bytes` is
+committed with the buffer as its opening and the rest streamed after it. A
+`tool_choice` of `none` (any dialect, Anthropic's `{"type": "none"}` included)
+turns off text recovery. A discarded attempt is charged to the spend
 accounting once, like a discarded non-streaming reply, and each response is
 counted toward the health below once.
 
@@ -2889,8 +2894,10 @@ After `toolcall_demote_threshold` (default `3`) within
 `toolcall_demote_window_seconds` (default `600`), the model is demoted from
 tool-carrying requests for `toolcall_demote_cooldown_seconds` (default `900`):
 the [capability gate](#capability-enforcement)
-treats it as unable to do tools, so it sorts behind every other candidate (and
-`route_reason` shows `capability_dropped=N`) but is still tried last. Requests
+treats it as unable to do tools, so it is removed from the ranked pool (and
+`route_reason` shows `capability_dropped=N`); a virtual model still tries it
+last, after the rest of the pool, and a pool made only of demoted targets is
+left as it is. Requests
 without tools are unaffected. The demotion uses the shared saturation registry,
 so every worker sees it; the failure count itself is kept per worker process.
 Set the threshold to `0` to turn demotion off.
