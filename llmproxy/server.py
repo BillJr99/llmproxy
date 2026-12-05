@@ -8491,7 +8491,14 @@ def _proxy_cycling_non_streaming(
                 if _tc_problems:
                     _note_toolcall_result(provider_name, upstream_model, _tc_problems, config)
                 if _tc_problems and validate_tools:
-                    retry_same = toolcall_tries < _toolcall_same_route_retries(config)
+                    # The same-route retry is for the ranked pick only: once any
+                    # candidate has failed in this request (a forced-capability
+                    # miss, an error, an invalid call) the walk is already a
+                    # failover, and retrying would try one upstream twice.
+                    retry_same = (
+                        last is None
+                        and toolcall_tries < _toolcall_same_route_retries(config)
+                    )
                     if retry_same or qpos < len(queue):
                         _record_outcome(provider_name, upstream_model, True,
                                         latency_ms=_elapsed_ms, account_id=account_id)
@@ -8959,7 +8966,12 @@ def _proxy_cycling_streaming(
                 _tc_problems = _stream_toolcall_problems(buffered, outbound, tools)
                 if _tc_problems:
                     _note_toolcall_result(provider_name, upstream_model, _tc_problems, config)
-                    retry_same = toolcall_tries < _toolcall_same_route_retries(config)
+                    # As on the non-streaming path: only the ranked pick, before
+                    # any candidate has failed, gets the same-route retry.
+                    retry_same = (
+                        not _attempted and last_error is None
+                        and toolcall_tries < _toolcall_same_route_retries(config)
+                    )
                     if retry_same or qpos < len(queue):
                         resp.close()
                         last_error = (b"".join(buffered), 502, "text/event-stream")
