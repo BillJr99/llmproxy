@@ -184,32 +184,66 @@ def _make_call(name: str, args) -> dict:
     }
 
 
+_CALL_TYPES = frozenset({"function", "tool_use", "tool_call"})
+_ARG_KEYS = ("arguments", "parameters", "args", "input")
+
+
 def _call_from_obj(obj, tools: dict) -> dict | None:
-    """Build a call from a JSON object that names a declared tool, else None."""
+    """Build a call from a JSON object that is an unambiguous call envelope, else None.
+
+    Accepted envelopes:
+
+    * ``{"name": N, <one argument key>: {...}}``, optionally with a string
+      ``id`` and an outer ``type`` of function, tool_use or tool_call;
+    * ``{"type": "function", "function": {"name": N, ...}}`` (the OpenAI call
+      object), where the inner object may omit its arguments only when the
+      outer ``type`` names a call; without a ``type`` the inner object must
+      carry an argument key.
+
+    Anything else, such as an object with extra keys, a non-object
+    ``function``, an outer ``type`` like "record", or a bare ``{"name": N}``,
+    is treated as data and left alone.
+    """
     if not isinstance(obj, dict):
         return None
-    if isinstance(obj.get("function"), dict):
-        obj = obj["function"]
-    name = obj.get("name")
+    if "type" in obj and obj["type"] not in _CALL_TYPES:
+        return None
+    if "id" in obj and not isinstance(obj["id"], str):
+        return None
+    if "function" in obj:
+        inner = obj["function"]
+        if not isinstance(inner, dict):
+            return None
+        if set(obj) - {"function", "type", "id", "index"}:
+            return None
+        if set(inner) - {"name", *_ARG_KEYS}:
+            return None
+        if not any(k in inner for k in _ARG_KEYS) and "type" not in obj:
+            return None
+    else:
+        inner = obj
+        if set(obj) - {"name", "type", "id", *_ARG_KEYS}:
+            # An object with other keys is probably data, not a call.
+            return None
+        if not any(k in obj for k in _ARG_KEYS):
+            return None
+    name = inner.get("name")
     if not isinstance(name, str) or name not in tools:
         return None
-    args = None
-    for key in ("arguments", "parameters", "args", "input"):
-        if key in obj:
-            args = obj[key]
-            break
-    if args is not None and not isinstance(args, (dict, str)):
+    present = [k for k in _ARG_KEYS if k in inner]
+    if len(present) > 1:
+        return None
+    args = inner[present[0]] if present else {}
+    if args is None:
+        args = {}
+    if not isinstance(args, (dict, str)):
         return None
     if isinstance(args, str):
         decoded = _decode_object(args)
         if decoded is None and args.strip():
             return None
         args = decoded or {}
-    extra = set(obj) - {"name", "arguments", "parameters", "args", "input", "type", "id"}
-    if extra:
-        # An object with other keys is probably data, not a call.
-        return None
-    return _make_call(name, args if args is not None else {})
+    return _make_call(name, args)
 
 
 def _calls_from_json_value(value, tools: dict) -> list[dict] | None:
@@ -261,6 +295,8 @@ _DS_CALL = re.compile(
 )
 _DS_SEP = re.compile(rf"<{_BAR}tool{_SP}sep{_BAR}>")
 
+_DSML_OPEN = re.compile(rf"<{_BAR}\s*DSML\s*{_BAR}\s*function_calls\s*>")
+
 _QWEN_START = re.compile(r"<tool_call>")
 _QWEN_END = re.compile(r"</tool_call>")
 _QWEN_FN = re.compile(r"<function=([^>\s]+)>(.*?)(?:</function>|$)", re.S)
@@ -272,8 +308,13 @@ _MISTRAL_NAMED = re.compile(r"([A-Za-z0-9_.\-]+)(?:\[CALL_ID\][A-Za-z0-9_\-]+)?\
 _LLAMA_START = re.compile(r"<\|python_tag\|>")
 _LLAMA_STOP = re.compile(r"<\|(?:eom_id|eot_id)\|>")
 
-_FENCE_START = re.compile(r"```(?:json|tool_call|tool_code)?[ \t]*\n")
-_FENCE_END = re.compile(r"\n?```")
+# A fenced JSON block counts as a call only when it is the whole message: a
+# fence that follows prose ("Example:", "Here is the config:") is an example,
+# not a call, and is left alone.
+_FENCE_LANGS = ("json", "tool_call", "tool_code")
+_FENCE_OPEN = re.compile(r"```(?:json|tool_call|tool_code)?[ \t]*\n")
+_WHOLE_FENCE = re.compile(r"\A```(?:json|tool_call|tool_code)?[ \t]*\n(.*?)\n?```\Z", re.S)
+_FENCE_PARTIAL = re.compile(r"(`{1,3})([A-Za-z_]*)[ \t]*")
 
 # Literal marker spellings used to hold back a partial marker at the end of a
 # streamed chunk (e.g. a chunk that ends in "<｜DS").
@@ -281,7 +322,6 @@ _PARTIAL_MARKERS = (
     "<｜DSML｜", "<|DSML|",
     "<｜tool▁calls▁begin｜>", "<|tool_calls_begin|>", "<｜tool▁call▁begin｜>", "<|tool_call_begin|>",
     "<tool_call>", "[TOOL_CALLS]", "<|python_tag|>",
-    "```json\n", "```\n", "```tool_call\n", "```tool_code\n",
 )
 
 
@@ -311,19 +351,29 @@ def _parse_dsml(text: str, tools: dict, final: bool):
     if end_m is None:
         if not final:
             return NEED_MORE
-        region, end = text, len(text)
+        region = text
     else:
-        region, end = text[:end_m.start()], end_m.end()
+        region = text[:end_m.start()]
     invokes = list(_DSML_INVOKE.finditer(region))
     if not invokes:
         return FAIL
+    # Full structural coverage: between the opener, the invokes and the closer
+    # there may only be whitespace. Anything else (a truncated parameter, stray
+    # text) means the markup is not a clean call, so it stays text.
+    opener = _DSML_OPEN.match(region)
+    pos = opener.end() if opener else 0
     calls = []
     for inv in invokes:
+        if region[pos:inv.start()].strip():
+            return FAIL
+        pos = inv.end()
         name, body = inv.group(1), inv.group(2)
         if name not in tools:
             return FAIL
         params = list(_DSML_PARAM.finditer(body))
         if params:
+            if _DSML_PARAM.sub("", body).strip():
+                return FAIL
             args = {}
             for p in params:
                 attr = _DSML_STRING_ATTR.search(p.group(2) or "")
@@ -336,7 +386,13 @@ def _parse_dsml(text: str, tools: dict, final: bool):
             if args is None:
                 return FAIL
         calls.append(_make_call(name, args))
-    return calls, end
+    if end_m is not None:
+        if region[pos:].strip():
+            return FAIL
+        return calls, end_m.end()
+    # No closing function_calls tag: the markup ends with the last invoke, and
+    # whatever follows it is ordinary text again.
+    return calls, pos
 
 
 def _parse_deepseek_tokens(text: str, tools: dict, final: bool):
@@ -388,15 +444,28 @@ def _parse_qwen(text: str, tools: dict, final: bool):
         body, end = text[start.end():end_m.start()], end_m.end()
     stripped = body.strip()
     if stripped.startswith("<function="):
-        fn = _QWEN_FN.match(stripped)
-        if fn is None or fn.group(1) not in tools:
+        # One or more <function=...> blocks, each fully made of parameters:
+        # unmatched text (a truncated parameter) leaves the whole tag as text.
+        calls = []
+        pos = 0
+        for fn in _QWEN_FN.finditer(stripped):
+            if stripped[pos:fn.start()].strip():
+                return FAIL
+            pos = fn.end()
+            name = fn.group(1)
+            if name not in tools:
+                return FAIL
+            inner = fn.group(2)
+            if _QWEN_PARAM.sub("", inner).strip():
+                return FAIL
+            args = {
+                p.group(1): _typed_value(p.group(2).strip("\n"), tools[name], p.group(1), None)
+                for p in _QWEN_PARAM.finditer(inner)
+            }
+            calls.append(_make_call(name, args))
+        if not calls or stripped[pos:].strip():
             return FAIL
-        name = fn.group(1)
-        args = {
-            p.group(1): _typed_value(p.group(2).strip("\n"), tools[name], p.group(1), None)
-            for p in _QWEN_PARAM.finditer(fn.group(2))
-        }
-        return [_make_call(name, args)], end
+        return calls, end
     obj = _decode_object(stripped)
     calls = _calls_from_json_value(obj, tools) if obj is not None else None
     if calls is None:
@@ -493,30 +562,109 @@ def _parse_llama(text: str, tools: dict, final: bool):
     return calls, (stop.end() if stop else len(text))
 
 
-def _parse_fence(text: str, tools: dict, final: bool):
-    start = _FENCE_START.match(text)
-    if start is None:
-        return FAIL
-    end_m = _FENCE_END.search(text, start.end())
-    if end_m is None:
-        return FAIL if final else NEED_MORE
-    body = text[start.end():end_m.start()].strip()
-    try:
-        value = json.loads(body)
-    except (ValueError, TypeError):
-        return FAIL
-    calls = _calls_from_json_value(value, tools)
-    return (calls, end_m.end()) if calls else FAIL
-
-
 _ADAPTERS = (
     ("dsml", _DSML_START, _parse_dsml),
     ("deepseek", _DS_START, _parse_deepseek_tokens),
     ("qwen", _QWEN_START, _parse_qwen),
     ("mistral", _MISTRAL_START, _parse_mistral),
     ("llama", _LLAMA_START, _parse_llama),
-    ("fence", _FENCE_START, _parse_fence),
 )
+
+
+def opening_kind(text: str) -> str:
+    """Classify how a message opens, for whole-message JSON recognition.
+
+    ``"json"`` when it opens with a JSON object, a JSON array of objects, or a
+    fenced JSON block (each may be a whole-message call, so a stream holds it
+    to the end); ``"undecided"`` while only whitespace or a possible prefix of
+    one of those has arrived; ``"other"`` otherwise. Streaming and
+    non-streaming recognise the same shapes (see ``_whole_message_calls``).
+    """
+    s = text.lstrip()
+    if not s:
+        return "undecided"
+    if s[0] == "{":
+        return "json"
+    if s[0] == "[":
+        rest = s[1:].lstrip()
+        if not rest:
+            return "undecided"
+        return "json" if rest[0] == "{" else "other"
+    if s[0] == "`":
+        m = _FENCE_OPEN.match(s)
+        if m is not None:
+            rest = s[m.end():].lstrip()
+            if not rest:
+                return "undecided"
+            return "json" if rest[0] in "{[" else "other"
+        p = _FENCE_PARTIAL.fullmatch(s)
+        if p is not None:
+            ticks, lang = p.group(1), p.group(2)
+            if len(ticks) < 3 and not lang:
+                return "undecided"
+            if len(ticks) == 3 and any(full.startswith(lang) for full in _FENCE_LANGS):
+                return "undecided"
+        return "other"
+    return "other"
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _whole_message_calls(text: str, tools: dict):
+    """``(calls, family)`` when the whole *text* is a call in JSON, else None.
+
+    The message must be nothing but a JSON object or list of call envelopes,
+    or one fenced JSON block holding them.
+    """
+    stripped = text.strip()
+    family = "json"
+    m = _WHOLE_FENCE.match(stripped)
+    if m is not None:
+        stripped = m.group(1).strip()
+        family = "fence"
+    if stripped[:1] not in ("{", "["):
+        return None
+    try:
+        value = json.loads(stripped, parse_constant=_reject_constant)
+    except (ValueError, TypeError):
+        return None
+    calls = _calls_from_json_value(value, tools)
+    return (calls, family) if calls else None
+
+
+def recovery_tools(payload, tools: dict) -> dict:
+    """The declared tools that text-markup recovery may turn into calls.
+
+    Honors the request's ``tool_choice``: ``"none"`` allows no recovery, a
+    named choice (OpenAI ``{"type": "function", "function": {"name": N}}``,
+    the flat Responses and Anthropic spellings ``{"type": "function"|"tool",
+    "name": N}``) allows only that function, anything else allows every
+    declared tool.
+    """
+    if not tools:
+        return {}
+    choice = payload.get("tool_choice") if isinstance(payload, dict) else None
+    if choice == "none":
+        return {}
+    if isinstance(choice, dict):
+        if choice.get("type") == "none":
+            return {}
+        name = None
+        fn = choice.get("function")
+        if isinstance(fn, dict):
+            name = fn.get("name")
+        elif choice.get("type") in ("function", "tool"):
+            name = choice.get("name")
+        if isinstance(name, str) and name:
+            return {name: tools[name]} if name in tools else {}
+    return dict(tools)
+
+
+# Closing markers of the block-shaped families, used to skip a whole block
+# that failed to parse.
+_BLOCK_ENDS = {"dsml": _DSML_END, "deepseek": _DS_END, "qwen": _QWEN_END}
 
 
 def _earliest_marker(text: str, pos: int = 0):
@@ -574,6 +722,17 @@ def _scan(text: str, tools: dict, final: bool) -> tuple[str, list[dict], str, li
                 continue
             return "".join(out), calls, seg, families
         if res == FAIL:
+            # A block that failed to parse stays text as a whole: no call is
+            # salvaged from inside it (an invoke of a declared tool next to one
+            # that is not, say). Without a closing marker the rest is text.
+            end_re = _BLOCK_ENDS.get(family)
+            if end_re is not None:
+                end_m = end_re.search(seg, m.end() - m.start())
+                skip = end_m.end() if end_m is not None else (len(seg) if final else 0)
+                if skip:
+                    out.append(seg[:skip])
+                    buf = seg[skip:]
+                    continue
             marker_len = max(1, m.end() - m.start())
             out.append(seg[:marker_len])
             buf = seg[marker_len:]
@@ -590,20 +749,14 @@ def extract_tool_calls(text: str, tools: dict) -> tuple[str, list[dict], list[st
 
     Returns ``(remaining_text, calls, families)``. When nothing is recognised
     the text is returned unchanged with an empty list. A whole message that is
-    a bare JSON object (or list) naming declared tools also counts.
+    a bare JSON object (or list), or a single fenced JSON block, holding call
+    envelopes for declared tools also counts.
     """
     if not tools or not isinstance(text, str) or not text:
         return text, [], []
-    stripped = text.strip()
-    if stripped[:1] in ("{", "["):
-        try:
-            value = json.loads(stripped)
-        except (ValueError, TypeError):
-            value = None
-        if value is not None:
-            calls = _calls_from_json_value(value, tools)
-            if calls:
-                return "", calls, ["json"]
+    whole = _whole_message_calls(text, tools)
+    if whole is not None:
+        return "", whole[0], [whole[1]]
     emit, calls, _held, families = _scan(text, tools, final=True)
     if not calls:
         return text, [], []
@@ -615,15 +768,37 @@ def extract_tool_calls(text: str, tools: dict) -> tuple[str, list[dict], list[st
 # ---------------------------------------------------------------------------
 
 
-def normalize_completion(data, tools: dict) -> list[str]:
+def _call_signature(name, arguments) -> tuple:
+    """A comparable form of one call, to spot a textual echo of a native call."""
+    if isinstance(arguments, str):
+        try:
+            value = json.loads(arguments)
+        except (ValueError, TypeError):
+            value = arguments
+    else:
+        value = arguments
+    try:
+        canon = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        canon = repr(value)
+    return (name, canon)
+
+
+def normalize_completion(data, tools: dict, recover_tools: dict | None = None) -> list[str]:
     """Repair one canonical (OpenAI) chat completion dict in place.
 
     Returns a list of short notes describing what changed (empty when nothing
-    did). Only acts when *tools* is non-empty.
+    did). Only acts when *tools* is non-empty. *recover_tools* limits which
+    tools text markup may become (see ``recovery_tools``; default: all).
+
+    A recovered call that repeats a native call of the same message (same
+    name and arguments) is a textual echo: the markup is removed and the call
+    is not added twice.
     """
     notes: list[str] = []
     if not tools or not isinstance(data, dict):
         return notes
+    recover = tools if recover_tools is None else recover_tools
     choices = data.get("choices")
     if not isinstance(choices, list):
         return notes
@@ -634,6 +809,7 @@ def normalize_completion(data, tools: dict) -> list[str]:
         if not isinstance(msg, dict):
             continue
         existing = msg.get("tool_calls")
+        native_sigs = set()
         if isinstance(existing, list):
             for call in existing:
                 fn = call.get("function") if isinstance(call, dict) else None
@@ -643,18 +819,29 @@ def normalize_completion(data, tools: dict) -> list[str]:
                 if changed:
                     fn["arguments"] = fixed
                     notes.append("arguments_repaired")
-                if isinstance(call, dict) and not call.get("id"):
+                if not call.get("id"):
                     call["id"] = _new_call_id()
-                if isinstance(call, dict) and not call.get("type"):
+                    notes.append("id_filled")
+                if not call.get("type"):
                     call["type"] = "function"
+                    notes.append("type_filled")
+                native_sigs.add(_call_signature(fn.get("name"), fn.get("arguments")))
         content = msg.get("content")
-        if isinstance(content, str) and content:
-            remaining, calls, families = extract_tool_calls(content, tools)
+        if recover and isinstance(content, str) and content:
+            remaining, calls, families = extract_tool_calls(content, recover)
             if calls:
-                msg["tool_calls"] = (existing if isinstance(existing, list) else []) + calls
+                fresh = [
+                    c for c in calls
+                    if _call_signature(c["function"]["name"], c["function"]["arguments"])
+                    not in native_sigs
+                ]
+                if len(fresh) < len(calls):
+                    notes.append("markup_duplicate_dropped")
+                if fresh:
+                    msg["tool_calls"] = (existing if isinstance(existing, list) else []) + fresh
+                    if choice.get("finish_reason") in (None, "stop"):
+                        choice["finish_reason"] = "tool_calls"
                 msg["content"] = remaining.strip() or None
-                if choice.get("finish_reason") in (None, "stop"):
-                    choice["finish_reason"] = "tool_calls"
                 notes.extend(f"markup:{f}" for f in families)
     return notes
 
@@ -682,12 +869,18 @@ def validate_call(name, arguments, tools: dict) -> str | None:
         return f"tool '{name}' was not declared in the request"
     if isinstance(arguments, dict):
         args = arguments
+        try:
+            json.dumps(args, allow_nan=False)
+        except (ValueError, TypeError):
+            return f"{name}: arguments are not valid JSON"
     else:
         if not isinstance(arguments, str) or not arguments.strip():
             args = {}
         else:
             try:
-                args = json.loads(arguments)
+                # Strict JSON: NaN, Infinity and -Infinity are not JSON and a
+                # strict client rejects them.
+                args = json.loads(arguments, parse_constant=_reject_constant)
             except (ValueError, TypeError):
                 return f"{name}: arguments are not valid JSON"
     if not isinstance(args, dict):
@@ -727,7 +920,10 @@ def validate_completion(data, tools: dict) -> list[str]:
             if not isinstance(call, dict):
                 problems.append("tool call is not an object")
                 continue
-            fn = call.get("function") or {}
+            fn = call.get("function")
+            if not isinstance(fn, dict):
+                problems.append("tool call has no function object")
+                continue
             problem = validate_call(fn.get("name"), fn.get("arguments"), tools)
             if problem:
                 problems.append(problem)
@@ -740,16 +936,26 @@ def validate_completion(data, tools: dict) -> list[str]:
 
 
 class _ChoiceState:
-    __slots__ = ("held", "started", "bare", "native", "next_index", "synthesized")
+    __slots__ = ("held", "started", "bare", "native", "native_slots", "slot_map", "next_index",
+                 "synthesized", "pending", "consolidated", "bad")
 
     def __init__(self) -> None:
         self.held = ""
         self.started = False
         self.bare = False
-        # tool call index -> [name, arguments text]
+        # wire tool-call index -> [name, arguments text], native and emitted synthesized calls
         self.native: dict[int, list] = {}
+        # the wire indexes that belong to native (upstream) calls
+        self.native_slots: set[int] = set()
+        # upstream tool-call index -> wire index
+        self.slot_map: dict[int, int] = {}
         self.next_index = 0
         self.synthesized = False
+        # calls recovered from text, emitted when the choice finishes
+        self.pending: list[dict] = []
+        self.consolidated = False
+        # structural problems seen in native deltas (a non-object function)
+        self.bad: list[str] = []
 
 
 class ToolCallStreamRewriter:
@@ -757,21 +963,49 @@ class ToolCallStreamRewriter:
 
     ``feed(chunk)`` returns ``(chunks_out, changed)``. Text is released as soon
     as it cannot be the start of a recognised marker; from a marker onward it
-    is held until the markup is complete, then replaced by ``tool_calls``
-    deltas (or released unchanged if it does not parse). ``None`` (the
-    ``[DONE]`` sentinel) and a choice's ``finish_reason`` flush anything held.
-    ``close()`` flushes at the end of a stream that had no ``[DONE]``.
+    is held until the markup is complete, then removed (or released unchanged
+    if it does not parse). The calls recovered from markup are emitted as
+    ``tool_calls`` deltas when the choice finishes (its ``finish_reason``, the
+    ``[DONE]`` sentinel ``None``, or ``close()``), after every native call of
+    the choice is known. That lets the rewriter:
+
+    * drop a recovered call that merely echoes a native call (same name and
+      arguments), and
+    * give recovered calls wire indexes after the native ones, so no index is
+      ever used for two different calls (a native index that would collide is
+      remapped).
+
+    Options:
+
+    * ``recover_tools``: the tools markup may become (see ``recovery_tools``);
+      default every declared tool.
+    * ``repair=False``: validate only. Nothing is rewritten: no markup
+      recovery, no argument re-encoding, no index remapping.
+    * ``consolidate_native=True``: for a stream that is already fully
+      buffered. Native argument fragments are withheld and each native call's
+      arguments are sent once, repaired (``repair_arguments``), just before the
+      finish. Use it only when ``native_needs_repair()`` said so on a first
+      pass, so a sound stream keeps its original bytes.
 
     ``calls()`` returns every tool call the stream carried, native and
-    synthesized, as ``(name, arguments)`` pairs for validation.
+    synthesized, as ``(name, arguments)`` pairs, and ``problems()`` validates
+    them against the declared tools.
     """
 
-    def __init__(self, tools: dict) -> None:
+    def __init__(self, tools: dict, *, recover_tools: dict | None = None, repair: bool = True,
+                 consolidate_native: bool = False) -> None:
         self.tools = tools or {}
+        self.repair = bool(repair)
+        if not self.repair:
+            self.recover: dict = {}
+        else:
+            self.recover = self.tools if recover_tools is None else (recover_tools or {})
+        self.consolidate = bool(consolidate_native) and self.repair
         self._choices: dict[int, _ChoiceState] = {}
         self._template: dict = {}
         self._closed = False
         self.families: list[str] = []
+        self.duplicates_dropped = 0
 
     # -- helpers --
     def _state(self, index: int) -> _ChoiceState:
@@ -787,53 +1021,120 @@ class ToolCallStreamRewriter:
         return out
 
     def _push(self, st: _ChoiceState, text: str, final: bool) -> tuple[str, list[dict]]:
+        if not self.recover:
+            return text, []
         buf = st.held + text
         st.held = ""
         if not buf:
             return "", []
         if not st.started:
-            if not buf.strip():
-                if final:
+            kind = opening_kind(buf)
+            if kind == "undecided":
+                if not buf.strip():
                     return buf, []
-                return buf, []
-            st.started = True
-            if buf.lstrip()[:1] == "{":
-                st.bare = True
-        if st.bare:
-            if not final:
-                if len(buf) > MAX_HELD_CHARS:
-                    st.bare = False
-                else:
+                if not final:
                     st.held = buf
                     return "", []
+                kind = "other"
+            st.started = True
+            st.bare = kind == "json"
+        if st.bare:
+            if not final:
+                if len(buf) <= MAX_HELD_CHARS:
+                    st.held = buf
+                    return "", []
+                st.bare = False
             else:
-                remaining, calls, families = extract_tool_calls(buf, self.tools)
-                self.families.extend(families)
+                remaining, calls, families = extract_tool_calls(buf, self.recover)
                 if calls:
+                    self.families.extend(families)
                     return remaining, calls
                 return buf, []
-        emit, calls, held, families = _scan(buf, self.tools, final)
+        emit, calls, held, families = _scan(buf, self.recover, final)
         self.families.extend(families)
         st.held = held
         return emit, calls
 
-    def _call_chunks(self, index: int, st: _ChoiceState, calls: list[dict]) -> list[dict]:
-        out = []
-        for call in calls:
-            slot = st.next_index
-            st.next_index += 1
-            st.native[slot] = [call["function"]["name"], call["function"]["arguments"]]
-            st.synthesized = True
-            out.append(self._chunk(index, {"tool_calls": [{"index": slot, **call}]}))
+    def _free_slot(self, st: _ChoiceState, wanted: int | None = None) -> int:
+        slot = wanted if wanted is not None and wanted not in st.native else st.next_index
+        while slot in st.native:
+            slot += 1
+        st.next_index = max(st.next_index, slot + 1)
+        return slot
+
+    def _native_delta(self, st: _ChoiceState, tc: dict) -> bool:
+        """Track one native tool-call delta; True when it was rewritten."""
+        changed = False
+        up = tc.get("index") if isinstance(tc.get("index"), int) else 0
+        wire = st.slot_map.get(up)
+        if wire is None:
+            wire = self._free_slot(st, up)
+            st.slot_map[up] = wire
+            st.native[wire] = ["", ""]
+            st.native_slots.add(wire)
+        if wire != up and self.repair:
+            tc["index"] = wire
+            changed = True
+        entry = st.native[wire]
+        fn = tc.get("function")
+        if fn is None:
+            return changed
+        if not isinstance(fn, dict):
+            st.bad.append("tool call has no function object")
+            return changed
+        if isinstance(fn.get("name"), str) and fn["name"]:
+            entry[0] = fn["name"]
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            entry[1] += args
+            if self.consolidate and args:
+                fn["arguments"] = ""
+                changed = True
+        elif args is not None:
+            # An object where the wire format wants a JSON string: serialize it
+            # in place so the client receives a string too.
+            text = json.dumps(args, ensure_ascii=False)
+            entry[1] += text
+            if self.repair:
+                fn["arguments"] = "" if self.consolidate else text
+                changed = True
+        return changed
+
+    def _finish_calls(self, index: int, st: _ChoiceState) -> list[dict]:
+        out: list[dict] = []
+        if self.consolidate and not st.consolidated:
+            st.consolidated = True
+            for wire in sorted(st.native_slots):
+                fixed, _ = repair_arguments(st.native[wire][1])
+                st.native[wire][1] = fixed
+                out.append(self._chunk(
+                    index, {"tool_calls": [{"index": wire, "function": {"arguments": fixed}}]}
+                ))
+        if st.pending:
+            native_sigs = {
+                _call_signature(st.native[w][0], repair_arguments(st.native[w][1])[0])
+                for w in st.native_slots
+            }
+            for call in st.pending:
+                fn = call["function"]
+                if _call_signature(fn["name"], fn["arguments"]) in native_sigs:
+                    self.duplicates_dropped += 1
+                    continue
+                slot = self._free_slot(st)
+                st.native[slot] = [fn["name"], fn["arguments"]]
+                st.synthesized = True
+                out.append(self._chunk(index, {"tool_calls": [{"index": slot, **call}]}))
+            st.pending = []
         return out
 
     def _flush_all(self) -> list[dict]:
         out = []
         for index, st in sorted(self._choices.items()):
             emit, calls = self._push(st, "", final=True)
+            st.pending.extend(calls)
             if emit:
                 out.append(self._chunk(index, {"content": emit}))
-            out.extend(self._call_chunks(index, st, calls))
+            out.extend(self._finish_calls(index, st))
         return out
 
     # -- public --
@@ -858,38 +1159,29 @@ class ToolCallStreamRewriter:
             if isinstance(delta, dict):
                 for tc in delta.get("tool_calls") or []:
                     if not isinstance(tc, dict):
+                        st.bad.append("tool call is not an object")
                         continue
-                    slot = tc.get("index") if isinstance(tc.get("index"), int) else 0
-                    entry = st.native.setdefault(slot, ["", ""])
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                    if isinstance(fn.get("name"), str) and fn["name"]:
-                        entry[0] = fn["name"]
-                    args = fn.get("arguments")
-                    if isinstance(args, str):
-                        entry[1] += args
-                    elif args is not None:
-                        entry[1] += json.dumps(args, ensure_ascii=False)
-                    st.next_index = max(st.next_index, slot + 1)
+                    if self._native_delta(st, tc):
+                        changed = True
                 content = delta.get("content")
                 if isinstance(content, str) and content:
                     emit, calls = self._push(st, content, final=False)
+                    st.pending.extend(calls)
                     if emit != content:
                         changed = True
                         if emit:
                             delta["content"] = emit
                         else:
                             delta.pop("content", None)
-                    if calls:
-                        changed = True
-                        extra.extend(self._call_chunks(index, st, calls))
             finish = choice.get("finish_reason")
             if finish:
                 emit, calls = self._push(st, "", final=True)
+                st.pending.extend(calls)
                 tail = []
                 if emit:
                     tail.append(self._chunk(index, {"content": emit}))
-                tail.extend(self._call_chunks(index, st, calls))
-                if tail or extra:
+                tail.extend(self._finish_calls(index, st))
+                if tail:
                     changed = True
                     choice["finish_reason"] = None
                     final_finish = "tool_calls" if st.synthesized and finish == "stop" else finish
@@ -919,16 +1211,31 @@ class ToolCallStreamRewriter:
         self._closed = True
         return self._flush_all()
 
-    def calls(self) -> list[tuple[str, str]]:
+    def calls(self, repaired: bool = False) -> list[tuple[str, str]]:
+        """Every call as ``(name, arguments)``; *repaired* applies ``repair_arguments``.
+
+        Pass ``repaired=True`` for a fully buffered stream that will be sent
+        consolidated (see ``consolidate_native``), so validation sees what the
+        client will receive.
+        """
         out = []
         for _index, st in sorted(self._choices.items()):
             for _slot, (name, args) in sorted(st.native.items()):
-                out.append((name, args))
+                out.append((name, repair_arguments(args)[0] if repaired else args))
         return out
 
-    def problems(self) -> list[str]:
+    def native_needs_repair(self) -> bool:
+        """True when some native call's arguments would change under ``repair_arguments``."""
+        return any(
+            repair_arguments(st.native[w][1])[1]
+            for st in self._choices.values() for w in st.native_slots
+        )
+
+    def problems(self, repaired: bool = False) -> list[str]:
         out = []
-        for name, args in self.calls():
+        for _index, st in sorted(self._choices.items()):
+            out.extend(st.bad)
+        for name, args in self.calls(repaired):
             problem = validate_call(name, args, self.tools)
             if problem:
                 out.append(problem)

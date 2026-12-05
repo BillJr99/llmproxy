@@ -2822,7 +2822,7 @@ missing)`. The cases llmproxy recognises:
 | Qwen, Hermes | `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, or the Qwen3-Coder body `<function=name><parameter=k>v</parameter></function>` |
 | Mistral | `[TOOL_CALLS][{"name": ..., "arguments": {...}}]` or `[TOOL_CALLS]name[ARGS]{...}` |
 | Llama 3 | `<\|python_tag\|>{"name": ..., "parameters": {...}}` |
-| Any | a fenced (```` ```json ````) or whole-message bare JSON object naming a declared tool |
+| Any | a whole message that is a JSON call object, a JSON array of them, or one fenced (```` ```json ````) block of them |
 | Any | `function.arguments` as an object, a double-encoded string, an object followed by junk, or empty |
 
 **Repair** (`server.toolcall_repair`, default `true`). When the request
@@ -2830,20 +2830,37 @@ declares tools, recognised markup in the assistant text is turned into proper
 `tool_calls` (with fresh `call_...` ids, and `finish_reason` set to
 `tool_calls`), and argument encoding is repaired. It is strict: only names of
 tools declared in the request are accepted, a block that does not parse cleanly
-is left exactly as it was, and prose that merely mentions a marker is never
-changed. On a stream, text is held back only from the start of a recognised
+(including markup with text its parameters do not account for, such as a
+truncated parameter) is left exactly as it was, and prose that merely mentions
+a marker is never changed. JSON counts only as an unambiguous call envelope
+(`{"name": ..., "arguments": {...}}` with one argument key, or an OpenAI call
+object `{"type": "function", "function": {...}}`): an object with other keys, a
+non-call `type`, or no argument key is data. A fenced JSON block is a call only
+when it is the whole message; one that follows prose ("Example:") is left
+alone. The request's `tool_choice` is honoured: `"none"` turns markup recovery
+off, and a named function lets only that function be recovered. A recovered
+call that repeats a native call of the same reply (same name and arguments) is
+dropped as an echo, and on a stream recovered calls are sent when the choice
+finishes, at indexes after the native ones, so no index carries two calls. A
+native call missing its `id` or `type` gets one. On a stream, text is held back only from the start of a recognised
 marker (or a possible partial marker at the very end of a chunk), so ordinary
 text streams as before; an untouched chunk is relayed as the upstream's own
 bytes. This runs on every `chat/completions` route, pinned models included,
 and before the inbound dialect renders the reply, so `/v1/messages` clients get
 real `tool_use` blocks.
 
+The two switches are independent: with repair off, calls are still validated
+(nothing is rewritten); with validation off, markup is still repaired but
+nothing is validated, retried or counted.
+
 **Validation** (`server.toolcall_validate`, default `true`). Each call is
 checked against the request's JSON schema: the name is declared, the arguments
-are a JSON object, every `required` property is present, and top-level
-properties match their declared `type`. On a virtual model (which has a
-candidate list), an invalid call that the client has not yet seen is retried
-once on the same candidate (`toolcall_same_route_retries`, default `1`) and then
+are strict JSON (`NaN` and `Infinity` are rejected) and a JSON object, every
+`required` property is present, and top-level properties match their declared
+`type`. On a virtual model (which has a candidate list), an invalid call that
+the client has not yet seen is retried on the same candidate up to
+`toolcall_same_route_retries` times (default `1`; only the ranked pick of a
+request in which no other candidate has failed is retried in place) and then
 failed over to the next candidate, exactly like a 500. The request record shows
 it: `route_reason` gains `toolcall_invalid=<provider>/<model>`, and a move to
 another candidate sets `failed_over` as usual. When the last candidate also
@@ -2852,11 +2869,20 @@ none.
 
 Streaming works the same way where it can. A tool-carrying request waits for
 the first output before committing. If that output is a tool call (native, or a
-recognised marker), the rest of the stream is read before anything is sent, for
-at most `toolcall_hold_max_seconds` (default `60`, clamped to the cycle
-deadline) and `stream_buffer_max_bytes`, and then validated. Past either bound,
-or when the reply opens with prose, the stream commits as usual; a bad call
-after that point cannot be taken back, so it is only counted.
+recognised marker), the rest of the stream is read before anything is sent, until
+the stream ends (`[DONE]`, a native completion event, or every choice finished
+plus a two-second grace for a trailing usage chunk), for at most
+`toolcall_hold_max_seconds` (default `60`, clamped to the cycle deadline; a
+wall-clock bound, enforced even while the upstream is silent) and
+`stream_buffer_max_bytes`, and then validated. A held stream whose native
+arguments need repair (double-encoded, trailing text, an object) is sent with
+each call's arguments repaired in one piece. Past either bound, or when the
+reply opens with prose, the stream commits as usual; a bad call after that
+point cannot be taken back, so it is only counted. With
+`server.stream_buffer_full` on, the fully buffered reply is validated the same
+way before it is committed. A discarded attempt is charged to the spend
+accounting once, like a discarded non-streaming reply, and each response is
+counted toward the health below once.
 
 **Health** (`toolcall_demote_*`). Invalid calls are counted per upstream model.
 After `toolcall_demote_threshold` (default `3`) within
