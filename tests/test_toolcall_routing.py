@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import importlib
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
+import requests
 from flask import Response
+
+from llmproxy.dialects import get_inbound, get_outbound
 
 TOOLS = [{
     "type": "function",
@@ -460,8 +465,6 @@ def test_stream_last_candidate_invalid_still_served(server, monkeypatch):
 
 
 def test_stream_anthropic_inbound_gets_tool_use(server, monkeypatch):
-    from llmproxy.dialects import get_inbound
-
     monkeypatch.setattr(server.requests, "post", lambda url, **kw: FakeStreamResp(_dsml_stream()))
     with server.app.test_request_context():
         resp = server._proxy_cycling_streaming(
@@ -472,3 +475,416 @@ def test_stream_anthropic_inbound_gets_tool_use(server, monkeypatch):
     assert "tool_use" in body
     assert "DSML" not in body
     assert '\\"command\\"' in body or '"command"' in body
+
+
+# ── review fix round 1 (PR #193): codex and agy findings ───────────────────
+
+
+class HangingStreamResp(FakeStreamResp):
+    """Sends its frames, then keeps the connection open until *release*."""
+
+    def __init__(self, chunks, release: threading.Event):
+        super().__init__(chunks)
+        self._release = release
+
+    def iter_content(self, chunk_size=None):
+        yield from self._chunks
+        self._release.wait(10)
+        raise requests.exceptions.ReadTimeout("read timed out after the stream ended")
+
+
+class OneShotStreamResp(FakeStreamResp):
+    """Like requests.Response: a second iter_content on a consumed body fails."""
+
+    def __init__(self, chunks):
+        super().__init__(chunks)
+        self._gen = None
+
+    def iter_content(self, chunk_size=None):
+        if self._gen is not None:
+            raise requests.exceptions.StreamConsumedError()
+        self._gen = iter(list(self._chunks))
+        return self._gen
+
+
+def _tool_opening():
+    return [ROLE, _delta_frame({"tool_calls": [{"index": 0, "id": "c", "type": "function",
+                                                "function": {"name": "bash", "arguments": ""}}]})]
+
+
+USAGE = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+
+
+def _tool_stream_with_usage(args_fragments):
+    frames = _tool_stream(args_fragments)
+    return frames[:-1] + [_sse({"id": "s", "choices": [], "usage": USAGE}), DONE]
+
+
+# codex 4 / agy 1: the hold honors semantic completion and a wall-clock bound
+
+def test_stream_hold_stops_at_done_without_eof(server, monkeypatch):
+    release = threading.Event()
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        return HangingStreamResp(_tool_stream(['{"command": "ls"}']), release)
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    started = time.monotonic()
+    try:
+        resp, body, _reason = _run_stream(server)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 3
+    assert len(posts) == 1
+    assert resp.status_code == 200
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+    assert b"error" not in body
+    assert body.rstrip().endswith(b"data: [DONE]")
+
+
+def test_hold_wall_clock_bound_on_silent_upstream(server):
+    release = threading.Event()
+
+    def silent():
+        release.wait(10)
+        yield DONE
+
+    buffered = _tool_opening()
+    started = time.monotonic()
+    decision, detail, rest = server._hold_tool_stream(
+        silent(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.3,
+    )
+    elapsed = time.monotonic() - started
+    release.set()
+    assert (decision, detail) == ("tool", "partial")
+    assert elapsed < 2
+    # Nothing read by the helper thread is lost: the relay continues from rest.
+    assert list(rest) == [DONE]
+
+
+def test_hold_zero_seconds_reads_nothing(server):
+    reads = []
+
+    def upstream():
+        reads.append(1)
+        yield DONE
+
+    buffered = _tool_opening()
+    decision, detail, rest = server._hold_tool_stream(
+        upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0,
+    )
+    assert (decision, detail) == ("tool", "partial")
+    assert reads == []
+    assert list(rest) == [DONE]
+
+
+def test_hold_finish_then_silence_completes_after_grace(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.2)
+    release = threading.Event()
+
+    def upstream():
+        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
+        yield _delta_frame({}, "tool_calls")
+        release.wait(10)
+
+    buffered = _tool_opening()
+    started = time.monotonic()
+    decision, detail, _rest = server._hold_tool_stream(
+        upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=30,
+    )
+    release.set()
+    assert (decision, detail) == ("tool", "complete")
+    assert time.monotonic() - started < 2
+    assert server._stream_toolcall_problems(
+        buffered, get_outbound(None), server._toolcall_policy(PAYLOAD, "chat/completions")
+    ) == ([], False)
+
+
+# codex 7 / agy 2: one invalid response is counted once
+
+def test_stream_invalid_response_counted_once(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_same_route_retries": 0,
+                                                   "toolcall_demote_threshold": 2})
+    monkeypatch.setattr(server.requests, "post",
+                        lambda url, **kw: FakeStreamResp(_tool_stream(["{}"])))
+    _resp, body, _reason = _run_stream(server, cands=CANDS[:1])
+    assert _stream_calls(body) == [("bash", "{}")]
+    assert server._TOOLCALL_HEALTH.count(server._toolcall_key("p1", "m1"), 600) == 1
+    assert not server._toolcall_demoted("p1", "m1")
+
+
+def test_stream_translated_invalid_response_counted_once(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_same_route_retries": 0,
+                                                   "toolcall_demote_threshold": 2})
+    monkeypatch.setattr(server.requests, "post",
+                        lambda url, **kw: FakeStreamResp(_tool_stream(["{}"])))
+    with server.app.test_request_context():
+        resp = server._proxy_cycling_streaming(
+            "chat/completions", "t", CANDS[:1], PAYLOAD, 5, inbound=get_inbound("anthropic"),
+        )
+        b"".join(resp.response)
+    assert server._TOOLCALL_HEALTH.count(server._toolcall_key("p1", "m1"), 600) == 1
+    assert not server._toolcall_demoted("p1", "m1")
+
+
+# agy 2: a fully read response is never re-read from the exhausted upstream
+
+@pytest.mark.parametrize("frames", [
+    [ROLE, _delta_frame({"content": "\n"}), _delta_frame({}, "stop"), DONE],
+    [ROLE, _delta_frame({"content": "Hello there"}), _delta_frame({}, "stop"), DONE],
+    _tool_stream(['{"command": "ls"}']),
+])
+def test_stream_translated_relay_after_hold_reads_upstream_once(server, monkeypatch, frames):
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        return OneShotStreamResp(frames)
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    with server.app.test_request_context():
+        resp = server._proxy_cycling_streaming(
+            "chat/completions", "t", CANDS, PAYLOAD, 5, inbound=get_inbound("anthropic"),
+        )
+        body = b"".join(resp.response).decode()
+    assert len(posts) == 1
+    assert "StreamConsumed" not in body and "Upstream error" not in body
+    assert "message_stop" in body
+
+
+# agy 4: repair and validation are independent switches
+
+def test_nonstream_validation_works_with_repair_off(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_repair": False})
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(pn)
+        if pn == "p1":
+            return Response(_completion(tool_args="{}"), status=200, content_type="application/json")
+        return Response(_completion(tool_args='{"command": "ls"}'), status=200,
+                        content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, PAYLOAD, 5)
+    assert calls == ["p1", "p1", "p2"]
+
+
+def test_stream_validation_works_with_repair_off(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_repair": False})
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        if "p1" in url:
+            return FakeStreamResp(_tool_stream(["{}"]))
+        return FakeStreamResp(_dsml_stream())
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, _reason = _run_stream(server)
+    assert [("p1" in u) for u in posts] == [True, True, False]
+    # Repair is off: the DSML text reaches the client as it was.
+    assert "DSML" in body.decode()
+
+
+def test_validate_off_repairs_but_never_counts(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_validate": False})
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(pn)
+        return Response(_completion(tool_args="{}"), status=200, content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, PAYLOAD, 5)
+    assert calls == ["p1"]
+    monkeypatch.setattr(server.requests, "post",
+                        lambda url, **kw: FakeStreamResp(_tool_stream(["{}"])))
+    _resp, _body, _reason = _run_stream(server)
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: FakeStreamResp(_dsml_stream()))
+    _resp, body, _reason = _run_stream(server)
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+    assert server._TOOLCALL_HEALTH.count(server._toolcall_key("p1", "m1"), 600) == 0
+
+
+# codex 5 / agy 6: stream_buffer_full validates, and replays once
+
+def test_stream_buffer_full_validates_tool_calls(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"stream_buffer_full": True})
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        if "p1" in url:
+            return FakeStreamResp(_tool_stream(["{}"]))
+        return FakeStreamResp(_tool_stream(['{"command": "ls"}']))
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, reason = _run_stream(server)
+    assert [("p1" in u) for u in posts] == [True, True, False]
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+    assert "toolcall_invalid=p1/m1" in reason
+
+
+def test_stream_buffer_full_translated_replays_once(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"stream_buffer_full": True})
+    frames = [ROLE, _delta_frame({"content": "Hello"}), _delta_frame({"content": " world"}),
+              _delta_frame({}, "stop"), DONE]
+    monkeypatch.setattr(server.requests, "post", lambda url, **kw: FakeStreamResp(frames))
+    with server.app.test_request_context():
+        resp = server._proxy_cycling_streaming(
+            "chat/completions", "t", CANDS, {"messages": []}, 5, inbound=get_inbound("anthropic"),
+        )
+        body = b"".join(resp.response).decode()
+    assert body.count('"Hello"') == 1
+    assert body.count("event: message_stop") == 1
+
+
+# codex 6: a discarded held attempt is charged exactly once
+
+def test_stream_discarded_attempt_charged_once(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_same_route_retries": 0})
+    charged = []
+    real = server._record_usage
+
+    def spy(provider_name, upstream_model, **kw):
+        charged.append((provider_name, upstream_model, kw.get("usage")))
+        return real(provider_name, upstream_model, **kw)
+
+    monkeypatch.setattr(server, "_record_usage", spy)
+
+    def fake_post(url, **kw):
+        if "p1" in url:
+            return FakeStreamResp(_tool_stream_with_usage(["{}"]))
+        return FakeStreamResp(_tool_stream(['{"command": "ls"}']))
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, _reason = _run_stream(server)
+    assert _stream_calls(body) == [("bash", '{"command": "ls"}')]
+    p1 = [c for c in charged if c[0] == "p1"]
+    assert len(p1) == 1
+    assert p1[0][2]["completion_tokens"] == 7
+
+
+# codex 11 / agy 5: same-route retries above one are honoured
+
+def test_nonstream_two_same_route_retries(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_same_route_retries": 2})
+    seq = iter([_completion(tool_args="{}"), _completion(tool_args=""),
+                _completion(tool_args='{"command": "ls"}')])
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(pn)
+        return Response(next(seq), status=200, content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    with server.app.test_request_context():
+        server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, PAYLOAD, 5,
+                                            route_reason="flagship_scored")
+        reason = server.g.llmproxy_route_reason
+    assert calls == ["p1", "p1", "p1"]
+    assert "failover" not in reason
+
+
+def test_stream_two_same_route_retries(monkeypatch, tmp_path):
+    server = _load_server(monkeypatch, tmp_path, {"toolcall_same_route_retries": 2})
+    seq = iter([_tool_stream(["{}"]), _tool_stream([""]), _tool_stream(['{"command": "pwd"}'])])
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        return FakeStreamResp(next(seq))
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, reason = _run_stream(server)
+    assert len(posts) == 3 and all("p1" in u for u in posts)
+    assert _stream_calls(body) == [("bash", '{"command": "pwd"}')]
+    assert "failover" not in reason
+
+
+# codex 1: tool_choice limits recovery on the server paths
+
+def test_nonstream_tool_choice_none_keeps_markup_as_text(server, monkeypatch):
+    monkeypatch.setattr(server, "_proxy_request", lambda *a, **k: Response(
+        _completion(DSML), status=200, content_type="application/json"))
+    resp = server._proxy_cycling_non_streaming(
+        "chat/completions", "t", CANDS, {**PAYLOAD, "tool_choice": "none"}, 5)
+    msg = json.loads(resp.get_data())["choices"][0]["message"]
+    assert "DSML" in msg["content"] and "tool_calls" not in msg
+
+
+def test_nonstream_named_tool_choice_recovers_only_that_tool(server, monkeypatch):
+    tools = TOOLS + [{"type": "function", "function": {"name": "read", "parameters": {}}}]
+    payload = {**PAYLOAD, "tools": tools,
+               "tool_choice": {"type": "function", "function": {"name": "read"}}}
+    monkeypatch.setattr(server, "_proxy_request", lambda *a, **k: Response(
+        _completion(DSML), status=200, content_type="application/json"))
+    resp = server._proxy_cycling_non_streaming("chat/completions", "t", CANDS[1:], payload, 5)
+    msg = json.loads(resp.get_data())["choices"][0]["message"]
+    assert "tool_calls" not in msg and "DSML" in msg["content"]
+
+
+def test_stream_tool_choice_none_keeps_markup_as_text(server, monkeypatch):
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        return FakeStreamResp(_dsml_stream())
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, _reason = _run_stream(server, payload={**PAYLOAD, "tool_choice": "none"})
+    assert len(posts) == 1
+    assert "DSML" in body.decode()
+    assert _stream_calls(body) == []
+
+
+# codex 8: malformed native envelopes are invalid; id/type fills reach the client
+
+def test_nonstream_non_object_function_is_invalid(server, monkeypatch):
+    bad = json.dumps({"id": "x", "object": "chat.completion", "choices": [{
+        "index": 0, "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": None,
+                    "tool_calls": [{"id": "c", "type": "function", "function": "bash"}]}}]}).encode()
+    calls = []
+
+    def fake(endpoint, pn, cfg, payload, timeout, **kw):
+        calls.append(pn)
+        if pn == "p1":
+            return Response(bad, status=200, content_type="application/json")
+        return Response(_completion(tool_args='{"command": "ls"}'), status=200,
+                        content_type="application/json")
+
+    monkeypatch.setattr(server, "_proxy_request", fake)
+    server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, PAYLOAD, 5)
+    assert calls == ["p1", "p1", "p2"]
+
+
+def test_nonstream_missing_id_is_filled_in_the_body(server, monkeypatch):
+    body = json.dumps({"id": "x", "object": "chat.completion", "choices": [{
+        "index": 0, "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": None,
+                    "tool_calls": [{"function": {"name": "bash",
+                                                 "arguments": '{"command": "ls"}'}}]}}]}).encode()
+    monkeypatch.setattr(server, "_proxy_request", lambda *a, **k: Response(
+        body, status=200, content_type="application/json"))
+    resp = server._proxy_cycling_non_streaming("chat/completions", "t", CANDS, PAYLOAD, 5)
+    call = json.loads(resp.get_data())["choices"][0]["message"]["tool_calls"][0]
+    assert call["id"].startswith("call_") and call["type"] == "function"
+
+
+def test_stream_double_encoded_native_args_repaired_when_held(server, monkeypatch):
+    frames = _tool_stream(['"{\\"command\\": ', '\\"ls\\"}"'])
+    posts = []
+
+    def fake_post(url, **kw):
+        posts.append(url)
+        return FakeStreamResp(frames)
+
+    monkeypatch.setattr(server.requests, "post", fake_post)
+    _resp, body, _reason = _run_stream(server)
+    assert len(posts) == 1
+    calls = _stream_calls(body)
+    assert len(calls) == 1 and json.loads(calls[0][1]) == {"command": "ls"}

@@ -171,11 +171,19 @@ def test_llama_python_tag_code_is_not_a_call():
     assert calls == [] and out == text
 
 
-def test_fenced_json_naming_declared_tool():
-    text = 'Running:\n```json\n{"name": "bash", "arguments": {"command": "make"}}\n```\n'
+def test_fenced_json_whole_message_is_a_call():
+    text = '```json\n{"name": "bash", "arguments": {"command": "make"}}\n```\n'
     out, calls, fams = t.extract_tool_calls(text, TOOLS)
-    assert fams == ["fence"] and out.strip() == "Running:"
+    assert fams == ["fence"] and out == ""
     assert _args(calls[0]) == {"command": "make"}
+
+
+def test_fenced_json_after_prose_is_an_example():
+    # Review finding (codex 2): a fence after prose is an example, not a call.
+    for prefix in ("Running:\n", "Example:\n", "You could call:\n"):
+        text = prefix + '```json\n{"name": "bash", "arguments": {"command": "make"}}\n```\n'
+        out, calls, _ = t.extract_tool_calls(text, TOOLS)
+        assert calls == [] and out == text
 
 
 def test_bare_json_whole_message():
@@ -243,7 +251,7 @@ def test_normalize_completion_dsml_and_args():
     data2 = {"choices": [{"message": {"tool_calls": [
         {"function": {"name": "bash", "arguments": {"command": "ls"}}},
     ]}}]}
-    assert t.normalize_completion(data2, TOOLS) == ["arguments_repaired"]
+    assert t.normalize_completion(data2, TOOLS) == ["arguments_repaired", "id_filled", "type_filled"]
     call = data2["choices"][0]["message"]["tool_calls"][0]
     assert call["function"]["arguments"] == '{"command": "ls"}'
     assert call["id"] and call["type"] == "function"
@@ -457,3 +465,330 @@ def test_health_threshold_in_window():
     # Old failures age out of the window.
     h.note_invalid("j", 2, 60, now=0)
     assert h.note_invalid("j", 2, 60, now=100) is False
+
+
+# ── review fix round 1 (PR #193): codex and agy findings ───────────────────
+
+TOOLS_STATUS = {**TOOLS, "status": {"type": "object", "properties": {}}}
+
+
+@pytest.mark.parametrize("text", [
+    # codex 2: an object with a "function" object and other keys is data
+    '{"description": "example", "function": {"name": "bash", "arguments": {}}}',
+    # codex 2: outer type that is not a call type, no argument key
+    '{"name": "bash", "id": "42", "type": "record"}',
+    # agy 3: ordinary data objects naming a declared tool
+    '{"id": 1, "name": "read", "type": "permission"}',
+    '{"name": "status"}',
+    '[{"id": 1, "name": "status"}, {"id": 2, "name": "read"}]',
+    # a non-object function is never unwrapped
+    '{"function": "bash", "arguments": {}}',
+    # two argument keys is ambiguous
+    '{"name": "bash", "arguments": {}, "input": {}}',
+])
+def test_call_envelope_is_strict(text):
+    out, calls, _ = t.extract_tool_calls(text, TOOLS_STATUS)
+    assert calls == [] and out == text
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                         "finish_reason": "stop"}]}
+    assert t.normalize_completion(data, TOOLS_STATUS) == []
+    assert data["choices"][0]["message"]["content"] == text
+
+
+@pytest.mark.parametrize("text, name, args", [
+    ('{"type": "function", "function": {"name": "bash", "arguments": "{\\"command\\": \\"ls\\"}"}}',
+     "bash", {"command": "ls"}),
+    ('{"type": "function", "function": {"name": "status"}}', "status", {}),
+    ('{"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls"}}',
+     "bash", {"command": "ls"}),
+    ('{"name": "status", "arguments": {}}', "status", {}),
+])
+def test_call_envelope_accepts_real_calls(text, name, args):
+    _out, calls, _ = t.extract_tool_calls(text, TOOLS_STATUS)
+    assert [c["function"]["name"] for c in calls] == [name]
+    assert _args(calls[0]) == args
+
+
+def test_stream_fenced_example_after_prose_passes_through():
+    text = 'Example:\n```json\n{"name": "bash", "arguments": {"command": "ls"}}\n```\n'
+    for size in (1, 5, 1000):
+        out, rw = _run([text[i:i + size] for i in range(0, len(text), size)])
+        assert _content(out) == text
+        assert _calls(out) == [] and rw.calls() == []
+
+
+def test_stream_fenced_whole_message_is_a_call():
+    text = '```json\n{"name": "bash", "arguments": {"command": "ls"}}\n```'
+    for size in (1, 4, 1000):
+        out, _rw = _run([text[i:i + size] for i in range(0, len(text), size)])
+        assert _content(out) == ""
+        assert [c["function"]["name"] for c in _calls(out)] == ["bash"]
+        assert _finish(out) == ["tool_calls"]
+
+
+# codex 1: tool_choice
+
+def test_recovery_tools_honors_tool_choice():
+    assert t.recovery_tools({"tool_choice": "none"}, TOOLS) == {}
+    assert t.recovery_tools({"tool_choice": {"type": "none"}}, TOOLS) == {}
+    assert set(t.recovery_tools({}, TOOLS)) == {"bash", "read"}
+    assert set(t.recovery_tools({"tool_choice": "auto"}, TOOLS)) == {"bash", "read"}
+    assert set(t.recovery_tools({"tool_choice": "required"}, TOOLS)) == {"bash", "read"}
+    named = {"tool_choice": {"type": "function", "function": {"name": "read"}}}
+    assert set(t.recovery_tools(named, TOOLS)) == {"read"}
+    assert set(t.recovery_tools({"tool_choice": {"type": "tool", "name": "bash"}}, TOOLS)) == {"bash"}
+    assert set(t.recovery_tools({"tool_choice": {"type": "function", "name": "bash"}}, TOOLS)) == {"bash"}
+    assert t.recovery_tools({"tool_choice": {"type": "function", "function": {"name": "nope"}}}, TOOLS) == {}
+
+
+def test_recovery_tools_on_dialect_canonical_requests():
+    from llmproxy.dialects import get_inbound
+
+    anth = get_inbound("anthropic").to_canonical_request({
+        "model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "bash", "input_schema": TOOLS["bash"]},
+                  {"name": "read", "input_schema": TOOLS["read"]}],
+        "tool_choice": {"type": "tool", "name": "read"},
+    })
+    declared = t.declared_tools(anth)
+    assert set(t.recovery_tools(anth, declared)) == {"read"}
+    resp = get_inbound("responses").to_canonical_request({
+        "model": "m", "input": "hi",
+        "tools": [{"type": "function", "name": "bash", "parameters": TOOLS["bash"]}],
+        "tool_choice": "none",
+    })
+    assert t.recovery_tools(resp, t.declared_tools(resp)) == {}
+
+
+def test_normalize_respects_recovery_tools():
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": DSML_CAPTURE},
+                         "finish_reason": "stop"}]}
+    assert t.normalize_completion(data, TOOLS, {}) == []
+    assert data["choices"][0]["message"]["content"] == DSML_CAPTURE
+    # A named choice of "read" recovers nothing from markup that also calls bash.
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": DSML_CAPTURE},
+                         "finish_reason": "stop"}]}
+    t.normalize_completion(data, TOOLS, {"read": TOOLS["read"]})
+    assert "tool_calls" not in data["choices"][0]["message"]
+
+
+def test_stream_respects_recovery_tools():
+    rw = t.ToolCallStreamRewriter(TOOLS, recover_tools={})
+    got, changed = rw.feed(_chunk(DSML_CAPTURE))
+    assert not changed and got[0]["choices"][0]["delta"]["content"] == DSML_CAPTURE
+    rw.feed(_chunk(finish="stop"))
+    assert rw.calls() == []
+
+
+# codex 3: native versus textual copies, stable indexes
+
+def test_normalize_drops_textual_echo_of_native_call():
+    native = {"id": "n1", "type": "function",
+              "function": {"name": "bash", "arguments": '{"command": "ls"}'}}
+    text = '<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "content": text,
+                                                 "tool_calls": [native]},
+                         "finish_reason": "tool_calls"}]}
+    notes = t.normalize_completion(data, TOOLS)
+    msg = data["choices"][0]["message"]
+    assert "markup_duplicate_dropped" in notes
+    assert [c["id"] for c in msg["tool_calls"]] == ["n1"]
+    assert msg["content"] is None
+
+
+def test_stream_textual_echo_of_native_call_dropped():
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    out = []
+    out += rw.feed(_chunk(tool_calls=[{"index": 0, "id": "n1", "type": "function",
+                                       "function": {"name": "bash", "arguments": '{"command": "ls"}'}}]))[0]
+    out += rw.feed(_chunk('<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'))[0]
+    out += rw.feed(_chunk(finish="tool_calls"))[0]
+    calls = _calls(out)
+    assert [c.get("id") for c in calls if c.get("id")] == ["n1"]
+    assert rw.duplicates_dropped == 1
+    assert rw.problems() == []
+
+
+def test_stream_markup_then_native_get_distinct_indexes():
+    # codex 3: a markup call first, then a native delta at its own index 0.
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    out = []
+    out += rw.feed(_chunk('<tool_call>{"name": "bash", "arguments": {"command": "ls"}}</tool_call>'))[0]
+    out += rw.feed(_chunk(tool_calls=[{"index": 0, "id": "n1", "type": "function",
+                                       "function": {"name": "read", "arguments": ""}}]))[0]
+    out += rw.feed(_chunk(tool_calls=[{"index": 0, "function": {"arguments": '{"path": "a"}'}}]))[0]
+    out += rw.feed(_chunk(finish="tool_calls"))[0]
+    by_index: dict = {}
+    for c in _calls(out):
+        entry = by_index.setdefault(c["index"], {"ids": set(), "name": "", "args": ""})
+        if c.get("id"):
+            entry["ids"].add(c["id"])
+        fn = c.get("function") or {}
+        entry["name"] = fn.get("name") or entry["name"]
+        entry["args"] += fn.get("arguments") or ""
+    assert sorted(by_index) == [0, 1]
+    assert all(len(e["ids"]) == 1 for e in by_index.values())
+    assert {e["name"]: json.loads(e["args"]) for e in by_index.values()} == {
+        "read": {"path": "a"}, "bash": {"command": "ls"}}
+    assert rw.problems() == []
+
+
+def test_stream_native_index_remapped_after_synthesized_slot():
+    # A synthesized call is emitted at finish; a native call arriving later
+    # (another choice finish ordering) must never share its index.
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    st = rw._state(0)
+    st.native[0] = ["bash", "{}"]  # a slot already used on the wire
+    tc = {"index": 0, "id": "n", "function": {"name": "read", "arguments": '{"path": "a"}'}}
+    assert rw._native_delta(st, tc) is True
+    assert tc["index"] == 1
+
+
+# codex 8: malformed native envelopes, id/type fill, streamed fragments
+
+def test_validate_non_object_function():
+    data = {"choices": [{"index": 0, "message": {"role": "assistant",
+                                                 "tool_calls": [{"id": "c", "function": "bash"}]}}]}
+    assert t.validate_completion(data, TOOLS) == ["tool call has no function object"]
+    assert t.normalize_completion(data, TOOLS) == []
+
+
+def test_normalize_counts_id_and_type_fill():
+    data = {"choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [
+        {"function": {"name": "bash", "arguments": '{"command": "ls"}'}}]}}]}
+    notes = t.normalize_completion(data, TOOLS)
+    call = data["choices"][0]["message"]["tool_calls"][0]
+    assert notes == ["id_filled", "type_filled"]
+    assert call["id"].startswith("call_") and call["type"] == "function"
+
+
+def test_stream_non_object_function_is_a_problem():
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    rw.feed(_chunk(tool_calls=[{"index": 0, "id": "c", "function": "bash"}]))
+    assert "tool call has no function object" in rw.problems()
+
+
+@pytest.mark.parametrize("fragments, expected", [
+    (['"{\\"command\\": ', '\\"ls\\"}"'], {"command": "ls"}),        # double-encoded
+    (['{"command": "ls"}', ' trailing words'], {"command": "ls"}),     # trailing junk
+])
+def test_stream_native_fragments_repaired_when_consolidated(fragments, expected):
+    frames = [_chunk(tool_calls=[{"index": 0, "id": "c", "type": "function",
+                                  "function": {"name": "bash", "arguments": ""}}])]
+    frames += [_chunk(tool_calls=[{"index": 0, "function": {"arguments": f}}]) for f in fragments]
+    frames += [_chunk(finish="tool_calls")]
+    first = t.ToolCallStreamRewriter(TOOLS)
+    for f in json.loads(json.dumps(frames)):
+        first.feed(f)
+    first.feed(None)
+    assert first.problems() != []          # raw fragments are invalid
+    assert first.native_needs_repair()
+    assert first.problems(repaired=True) == []
+    rw = t.ToolCallStreamRewriter(TOOLS, consolidate_native=True)
+    out = []
+    for f in json.loads(json.dumps(frames)):
+        out += rw.feed(f)[0]
+    out += rw.feed(None)[0]
+    args = "".join((c.get("function") or {}).get("arguments") or "" for c in _calls(out))
+    assert json.loads(args) == expected
+    assert _finish(out) == ["tool_calls"]
+    assert rw.problems(repaired=True) == []
+
+
+def test_stream_dict_arguments_serialized_in_place():
+    # agy 7: a dict argument is serialized in the delta itself.
+    rw = t.ToolCallStreamRewriter(TOOLS)
+    frame = _chunk(tool_calls=[{"index": 0, "id": "c", "type": "function",
+                                "function": {"name": "bash", "arguments": {"command": "ls"}}}])
+    got, changed = rw.feed(frame)
+    assert changed
+    fn = got[0]["choices"][0]["delta"]["tool_calls"][0]["function"]
+    assert isinstance(fn["arguments"], str) and json.loads(fn["arguments"]) == {"command": "ls"}
+    assert rw.problems() == []
+
+
+def test_validate_only_rewriter_changes_nothing():
+    rw = t.ToolCallStreamRewriter(TOOLS, repair=False)
+    frame = _chunk(DSML_CAPTURE)
+    got, changed = rw.feed(frame)
+    assert not changed and got == [frame]
+    frame = _chunk(tool_calls=[{"index": 0, "id": "c", "function": {"name": "bash", "arguments": {}}}])
+    got, changed = rw.feed(frame)
+    assert not changed and got[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == {}
+    assert rw.problems() == ["bash: missing required argument 'command'"]
+
+
+# codex 9 / agy 7: structural coverage of markup
+
+def test_qwen_truncated_parameter_left_as_text():
+    text = "<tool_call><function=read><parameter=path>a</parameter><parameter=limit>10</function></tool_call>"
+    out, calls, _ = t.extract_tool_calls(text, TOOLS)
+    assert calls == [] and out == text
+
+
+def test_qwen_multiple_functions_in_one_tag():
+    text = ("<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n"
+            "<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>")
+    _out, calls, _ = t.extract_tool_calls(text, TOOLS)
+    assert [(c["function"]["name"], _args(c)) for c in calls] == [
+        ("read", {"path": "a"}), ("bash", {"command": "ls"})]
+
+
+def test_dsml_unmatched_content_beside_parameter_left_as_text():
+    text = (
+        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read\">\n"
+        "<｜DSML｜parameter name=\"path\" string=\"true\">a</｜DSML｜parameter>\n"
+        "<｜DSML｜parameter name=\"limit\" string=\"false\">10\n"
+        "</｜DSML｜invoke>\n</｜DSML｜function_calls>"
+    )
+    out, calls, _ = t.extract_tool_calls(text, TOOLS)
+    assert calls == [] and out == text
+
+
+def test_dsml_without_closing_tag_keeps_trailing_prose():
+    text = (
+        "<｜DSML｜invoke name=\"bash\">\n"
+        "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n"
+        "</｜DSML｜invoke>\nThat lists the files."
+    )
+    out, calls, _ = t.extract_tool_calls(text, TOOLS)
+    assert _args(calls[0]) == {"command": "ls"}
+    assert out.strip() == "That lists the files."
+
+
+# codex 10: bare arrays behave the same streamed and not
+
+@pytest.mark.parametrize("body", [
+    '[{"name": "bash", "arguments": {"command": "ls"}}]',
+    '  {"name": "bash", "arguments": {"command": "ls"}}',
+])
+def test_stream_and_nonstream_agree_on_bare_json(body):
+    _out, calls, _ = t.extract_tool_calls(body, TOOLS)
+    assert [c["function"]["name"] for c in calls] == ["bash"]
+    for size in (1, 3, 1000):
+        out, _rw = _run([body[i:i + size] for i in range(0, len(body), size)])
+        assert [c["function"]["name"] for c in _calls(out)] == ["bash"]
+        assert _content(out).strip() == ""
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("{", "json"), ('[{"a"', "json"), ("[", "undecided"), ("[1, 2]", "other"),
+    ("[TOOL_CALLS]", "other"), ("`", "undecided"), ("```js", "undecided"),
+    ("```json\n", "undecided"), ("```json\n{", "json"), ("```python\n", "other"),
+    ("```\ndef f", "other"), ("  ", "undecided"), ("Hello", "other"),
+])
+def test_opening_kind(text, kind):
+    assert t.opening_kind(text) == kind
+
+
+# codex 12: non-standard JSON numbers
+
+@pytest.mark.parametrize("args", ['{"path": "a", "limit": NaN}', '{"path": "a", "limit": Infinity}',
+                                  '{"path": "a", "limit": -Infinity}'])
+def test_validator_rejects_nonstandard_constants(args):
+    assert t.validate_call("read", args, TOOLS) == "read: arguments are not valid JSON"
+
+
+def test_validator_rejects_nonfinite_dict_values():
+    assert t.validate_call("read", {"path": "a", "limit": float("nan")}, TOOLS) == (
+        "read: arguments are not valid JSON")
