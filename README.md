@@ -1469,7 +1469,14 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
     "budget_escalation_factor": 16,
     "budget_escalation_ceiling": 65535,
     "budget_escalation_max_retries": 4,
-    "free_tier_cache_affinity": false
+    "free_tier_cache_affinity": false,
+    "toolcall_repair": true,
+    "toolcall_validate": true,
+    "toolcall_same_route_retries": 1,
+    "toolcall_hold_max_seconds": 60,
+    "toolcall_demote_threshold": 3,
+    "toolcall_demote_window_seconds": 600,
+    "toolcall_demote_cooldown_seconds": 900
   }
 }
 ```
@@ -2799,6 +2806,68 @@ Content text is never changed, and a chunk that needs no repair is relayed as th
 exact bytes the upstream sent, so a well-behaved provider's stream is unchanged.
 Other endpoints (the generic passthrough, native legacy `completions`) are never
 touched. Set it to `false` to relay upstream chunks verbatim.
+
+<a name="toolcall_repair"></a>
+### `server.toolcall_repair` and `server.toolcall_validate` - recover, check and route around broken tool calls
+
+Some models answer a request that carries `tools` with their tool calls in the
+wrong place or the wrong shape. The client then rejects every call; omp, for
+example, reports `Validation failed for tool bash: command must be a string (was
+missing)`. The cases llmproxy recognises:
+
+| Family | What arrives instead of `tool_calls` |
+|---|---|
+| DeepSeek V3.2 (DSML) | `<｜DSML｜function_calls>` with `<｜DSML｜invoke name="...">` and `<｜DSML｜parameter name="..." string="true">` blocks in the text (fullwidth bars; the ASCII `\|` spelling is accepted too) |
+| DeepSeek V3 / V3.1 | `<｜tool▁calls▁begin｜>` ... `<｜tool▁call▁begin｜>` name `<｜tool▁sep｜>` arguments ... |
+| Qwen, Hermes | `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, or the Qwen3-Coder body `<function=name><parameter=k>v</parameter></function>` |
+| Mistral | `[TOOL_CALLS][{"name": ..., "arguments": {...}}]` or `[TOOL_CALLS]name[ARGS]{...}` |
+| Llama 3 | `<\|python_tag\|>{"name": ..., "parameters": {...}}` |
+| Any | a fenced (```` ```json ````) or whole-message bare JSON object naming a declared tool |
+| Any | `function.arguments` as an object, a double-encoded string, an object followed by junk, or empty |
+
+**Repair** (`server.toolcall_repair`, default `true`). When the request
+declares tools, recognised markup in the assistant text is turned into proper
+`tool_calls` (with fresh `call_...` ids, and `finish_reason` set to
+`tool_calls`), and argument encoding is repaired. It is strict: only names of
+tools declared in the request are accepted, a block that does not parse cleanly
+is left exactly as it was, and prose that merely mentions a marker is never
+changed. On a stream, text is held back only from the start of a recognised
+marker (or a possible partial marker at the very end of a chunk), so ordinary
+text streams as before; an untouched chunk is relayed as the upstream's own
+bytes. This runs on every `chat/completions` route, pinned models included,
+and before the inbound dialect renders the reply, so `/v1/messages` clients get
+real `tool_use` blocks.
+
+**Validation** (`server.toolcall_validate`, default `true`). Each call is
+checked against the request's JSON schema: the name is declared, the arguments
+are a JSON object, every `required` property is present, and top-level
+properties match their declared `type`. On a virtual model (which has a
+candidate list), an invalid call that the client has not yet seen is retried
+once on the same candidate (`toolcall_same_route_retries`, default `1`) and then
+failed over to the next candidate, exactly like a 500. The request record shows
+it: `route_reason` gains `toolcall_invalid=<provider>/<model>`, and a move to
+another candidate sets `failed_over` as usual. When the last candidate also
+fails validation its reply is returned anyway, since an imperfect answer beats
+none.
+
+Streaming works the same way where it can. A tool-carrying request waits for
+the first output before committing. If that output is a tool call (native, or a
+recognised marker), the rest of the stream is read before anything is sent, for
+at most `toolcall_hold_max_seconds` (default `60`, clamped to the cycle
+deadline) and `stream_buffer_max_bytes`, and then validated. Past either bound,
+or when the reply opens with prose, the stream commits as usual; a bad call
+after that point cannot be taken back, so it is only counted.
+
+**Health** (`toolcall_demote_*`). Invalid calls are counted per upstream model.
+After `toolcall_demote_threshold` (default `3`) within
+`toolcall_demote_window_seconds` (default `600`), the model is demoted from
+tool-carrying requests for `toolcall_demote_cooldown_seconds` (default `900`):
+the [capability gate](#capability-enforcement)
+treats it as unable to do tools, so it sorts behind every other candidate (and
+`route_reason` shows `capability_dropped=N`) but is still tried last. Requests
+without tools are unaffected. The demotion uses the shared saturation registry,
+so every worker sees it; the failure count itself is kept per worker process.
+Set the threshold to `0` to turn demotion off.
 
 <a name="free_tier_cache_affinity"></a>
 ### `server.free_tier_cache_affinity` — keep one conversation on one free model

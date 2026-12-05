@@ -88,6 +88,7 @@ from . import billing as _billing
 from . import fusion as _fusion
 from . import route_report as _route_report
 from . import stream_normalize as _stream_normalize
+from . import toolcall_repair as _toolcall
 from .config import (
     DEFAULT_FREE_TIER_CONFIG,
     RESERVED_PROVIDER_NAMES,
@@ -5907,6 +5908,7 @@ def _translated_stream_response(
     request_payload: dict | None = None,
     usage_model: str | None = None,
     charge_missing_usage: bool = True,
+    tools: dict | None = None,
 ) -> Response:
     """Pipe a *non-identity* upstream SSE stream through the dialect adapters.
 
@@ -5970,7 +5972,14 @@ def _translated_stream_response(
                             meter.feed_chunk_safe(c)
                         yield c
 
-                yield from inbound.render_stream(teed(outbound.parse_stream(raw())))
+                canon = outbound.parse_stream(raw())
+                if tools:
+                    # Recover tool calls written as text markup before the
+                    # inbound dialect renders them (see toolcall_repair).
+                    canon = _toolcall_relay_canonical(
+                        canon, tools, provider_name, upstream_model, config,
+                    )
+                yield from inbound.render_stream(teed(canon))
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
             logger.error("[server:_translated_stream] provider=%s timed out", provider_name)
             _demote_on_mid_stream_failure(provider_name, upstream_model, e, account_id)
@@ -6176,6 +6185,7 @@ def _proxy_streaming(
         stream=True, forwarded_headers=_forwarded_client_headers(),
     )
     upstream_model = payload.get("model", "")
+    tools = _request_tools(payload, config) if endpoint.strip("/") == "chat/completions" else {}
     # The key usage and spend are recorded under: the model, or (for a
     # passthrough routed by ?provider= with no model) a label for the endpoint.
     record_model = upstream_model or usage_model or ""
@@ -6203,7 +6213,7 @@ def _proxy_streaming(
         return _translated_stream_response(
             upstream_resp, outbound, inbound, provider_name, upstream_model, config,
             request_payload=payload, usage_model=record_model,
-            charge_missing_usage=charge_missing_usage,
+            charge_missing_usage=charge_missing_usage, tools=tools,
         )
 
     # Identity fast path: raw passthrough. The upstream is opened *eagerly*, as
@@ -6248,8 +6258,11 @@ def _proxy_streaming(
         try:
             with r:
                 first = True
-                for chunk in _normalized_relay(
-                    r.iter_content(chunk_size=None), endpoint, upstream_model, config,
+                for chunk in _maybe_toolcall_relay(
+                    _normalized_relay(
+                        r.iter_content(chunk_size=None), endpoint, upstream_model, config,
+                    ),
+                    endpoint, tools, provider_name, upstream_model, config,
                 ):
                     if chunk:
                         meter.feed_bytes(chunk)
@@ -6585,6 +6598,11 @@ def _capability_state(
     # tools and then refusing to route one is not ambiguous evidence: the
     # request already failed against this exact target.
     if cap in _learned_capability_gaps(provider_name, upstream_id):
+        return _CAP_KNOWN_INCAPABLE
+    # A target that keeps producing invalid tool calls is treated as unable to
+    # do tools for its cooldown (see _note_toolcall_result): sorted behind every
+    # other candidate on tool requests, still tried last.
+    if cap == "tools" and _toolcall_demoted(provider_name, upstream_id):
         return _CAP_KNOWN_INCAPABLE
     caps = _lookup_capabilities(cap_map, provider_name, upstream_id)
     if not caps:
@@ -7149,6 +7167,270 @@ def _normalized_relay(chunks, endpoint: str, model: str, config: dict | None):
     if endpoint.strip("/") != "chat/completions" or not _stream_normalize_enabled(config):
         return chunks
     return _stream_normalize.normalize_sse_stream(chunks, model=model)
+
+
+# ---------------------------------------------------------------------------
+# Tool-call repair, validation and health (see llmproxy/toolcall_repair.py)
+# ---------------------------------------------------------------------------
+# A model that writes its tool calls as text markup (DeepSeek DSML, Qwen
+# <tool_call>, Mistral [TOOL_CALLS], Llama <|python_tag|>) or sends empty or
+# mis-encoded arguments makes a strict agent client fail every call. The
+# normalizer turns recognised markup into real tool_calls; the validator checks
+# each call against the request's schema so an invalid one can be retried or
+# failed over before the client sees it; the health counter demotes a model
+# that keeps producing invalid calls from tool-carrying requests for a while.
+
+ROUTE_SOURCE_TOOLCALL = "toolcall_invalid"
+_TOOLCALL_HEALTH = _toolcall.ToolCallHealth()
+_DEFAULT_TOOLCALL_DEMOTE_THRESHOLD: int = 3
+_DEFAULT_TOOLCALL_DEMOTE_WINDOW_S: float = 600.0
+_DEFAULT_TOOLCALL_DEMOTE_COOLDOWN_S: float = 900.0
+_DEFAULT_TOOLCALL_HOLD_MAX_SECONDS: float = 60.0
+_DEFAULT_TOOLCALL_SAME_ROUTE_RETRIES: int = 1
+
+
+def _toolcall_repair_enabled(config: dict | None = None) -> bool:
+    """Whether in-text tool-call markup and argument encoding are repaired (default on)."""
+    return _config_bool("toolcall_repair", True, config)
+
+
+def _toolcall_validate_enabled(config: dict | None = None) -> bool:
+    """Whether tool calls are validated (and retried or failed over) before commit (default on)."""
+    return _config_bool("toolcall_validate", True, config)
+
+
+def _request_tools(payload: dict, config: dict | None = None) -> dict:
+    """Declared function tools of *payload* (name -> schema), or {} when repair is off."""
+    if not _toolcall_repair_enabled(config):
+        return {}
+    try:
+        return _toolcall.declared_tools(payload)
+    except Exception as e:  # noqa: BLE001 - never fail a request over this
+        print(f"[server:_request_tools] {e}")
+        traceback.print_exc()
+        return {}
+
+
+def _toolcall_key(provider_name: str, upstream_model: str) -> str:
+    """Saturation-registry key for a target's tool-call demotion.
+
+    Prefixed so it can never collide with (or be mistaken for) the usage key
+    that general cooling uses: a model demoted for bad tool calls still serves
+    every request that carries no tools.
+    """
+    return "toolcall:" + _oversize_key(provider_name, upstream_model)
+
+
+def _toolcall_demoted(provider_name: str, upstream_model: str) -> bool:
+    """True while this target is demoted from tool-carrying requests."""
+    try:
+        return _is_saturated(_toolcall_key(provider_name, upstream_model))
+    except Exception as e:  # noqa: BLE001
+        print(f"[server:_toolcall_demoted] {e}")
+        return False
+
+
+def _toolcall_hold_seconds(deadline: float | None, config: dict | None = None) -> float:
+    """Seconds a streamed tool call may be held for validation, clamped to the cycle budget."""
+    configured = _config_float(
+        "toolcall_hold_max_seconds", _DEFAULT_TOOLCALL_HOLD_MAX_SECONDS, config
+    )
+    remaining = _remaining_budget(deadline)
+    if remaining is None:
+        return max(0.0, configured)
+    return max(0.0, min(configured, remaining))
+
+
+def _toolcall_same_route_retries(config: dict | None = None) -> int:
+    return max(0, _config_int("toolcall_same_route_retries", _DEFAULT_TOOLCALL_SAME_ROUTE_RETRIES, config))
+
+
+def _note_toolcall_result(
+    provider_name: str, upstream_model: str, problems: list[str], config: dict | None = None
+) -> bool:
+    """Count invalid tool calls; demote the target after repeated failures.
+
+    Returns True when this call demoted the target. The demotion rides the
+    shared saturation registry under ``_toolcall_key``, so every worker sees
+    it, and ``_capability_state`` reads it as "known not to do tools" for the
+    cooldown: the target sinks behind every other candidate on tool requests
+    but is still tried last, never dropped.
+    """
+    if not problems:
+        return False
+    logger.warning(
+        "  [toolcall] %s/%s produced invalid tool call(s): %s",
+        provider_name, upstream_model, "; ".join(problems[:3]),
+    )
+    threshold = _config_int("toolcall_demote_threshold", _DEFAULT_TOOLCALL_DEMOTE_THRESHOLD, config)
+    if threshold <= 0:
+        return False
+    window = _config_float("toolcall_demote_window_seconds", _DEFAULT_TOOLCALL_DEMOTE_WINDOW_S, config)
+    key = _toolcall_key(provider_name, upstream_model)
+    if not _TOOLCALL_HEALTH.note_invalid(key, threshold, window):
+        return False
+    cooldown = _config_float("toolcall_demote_cooldown_seconds", _DEFAULT_TOOLCALL_DEMOTE_COOLDOWN_S, config)
+    if cooldown <= 0:
+        return False
+    get_backend().mark_saturated(key, min(cooldown, _MAX_SATURATION_COOLDOWN_S))
+    _invalidate_snapshot()
+    logger.warning(
+        "  [toolcall] %s/%s demoted from tool requests for %.0fs after %d invalid tool call(s) in %.0fs",
+        provider_name, upstream_model, cooldown, threshold, window,
+    )
+    return True
+
+
+def _reset_toolcall_health() -> None:
+    """Forget invalid-tool-call counts. For tests."""
+    _TOOLCALL_HEALTH.reset()
+
+
+def _repair_completion_body(body: bytes, tools: dict) -> tuple[bytes, list[str], list[str]]:
+    """Normalize and validate a canonical non-streaming completion.
+
+    Returns ``(body, notes, problems)``: the (possibly rewritten) body, what the
+    normalizer changed, and what the validator found wrong.
+    """
+    if not tools:
+        return body, [], []
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return body, [], []
+    try:
+        notes = _toolcall.normalize_completion(data, tools)
+        problems = _toolcall.validate_completion(data, tools)
+    except Exception as e:  # noqa: BLE001 - a repair bug must never fail a reply
+        print(f"[server:_repair_completion_body] {e}")
+        traceback.print_exc()
+        return body, [], []
+    if notes:
+        logger.info("  [toolcall] repaired completion: %s", ",".join(sorted(set(notes))))
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return body, notes, problems
+
+
+def _toolcall_relay_bytes(chunks, tools: dict, provider_name: str, upstream_model: str,
+                          config: dict | None):
+    """Wrap an identity SSE byte relay in the tool-call rewriter.
+
+    Invalid calls seen by the end of a completed stream are only counted: the
+    bytes already belong to the client.
+    """
+    rewriter = _toolcall.ToolCallStreamRewriter(tools)
+    yield from _toolcall.rewrite_sse_stream(chunks, rewriter)
+    _note_toolcall_result(provider_name, upstream_model, rewriter.problems(), config)
+
+
+def _toolcall_relay_canonical(chunks, tools: dict, provider_name: str, upstream_model: str,
+                              config: dict | None):
+    """Wrap a canonical chunk iterator (translated relay) in the tool-call rewriter."""
+    rewriter = _toolcall.ToolCallStreamRewriter(tools)
+    yield from _toolcall.rewrite_canonical_stream(chunks, rewriter)
+    _note_toolcall_result(provider_name, upstream_model, rewriter.problems(), config)
+
+
+def _maybe_toolcall_relay(chunks, endpoint: str, tools: dict, provider_name: str,
+                          upstream_model: str, config: dict | None):
+    if not tools or endpoint.strip("/") != "chat/completions":
+        return chunks
+    return _toolcall_relay_bytes(chunks, tools, provider_name, upstream_model, config)
+
+
+def _window_tool_decision(buffered: list[bytes], outbound) -> str:
+    """Classify the opening of a buffered stream for the tool-call hold.
+
+    ``"tool"`` when the first output is a native tool call, a recognised
+    tool-call marker, or a bare JSON object; ``"text"`` when it is ordinary
+    prose; ``"undecided"`` while it is only whitespace or a possible partial
+    marker.
+    """
+    text = ""
+    try:
+        for chunk in outbound.parse_stream(iter(list(buffered))):
+            if not isinstance(chunk, dict):
+                continue
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if not isinstance(delta, dict):
+                    continue
+                if delta.get("tool_calls") or delta.get("function_call"):
+                    if not text.strip():
+                        return "tool"
+                content = delta.get("content")
+                if isinstance(content, str):
+                    text += content
+    except Exception as e:  # noqa: BLE001
+        print(f"[server:_window_tool_decision] {e}")
+        return "text"
+    s = text.lstrip()
+    if not s:
+        return "undecided"
+    if s[0] == "{":
+        return "tool"
+    found = _toolcall._earliest_marker(s)
+    if found is not None and found[0].start() == 0:
+        return "tool"
+    if _toolcall._partial_marker_len(s) == len(s):
+        return "undecided"
+    return "text"
+
+
+def _stream_toolcall_problems(buffered: list[bytes], outbound, tools: dict) -> list[str]:
+    """Validate every tool call in a fully buffered stream."""
+    rewriter = _toolcall.ToolCallStreamRewriter(tools)
+    try:
+        for chunk in outbound.parse_stream(iter(list(buffered))):
+            rewriter.feed(chunk)
+        rewriter.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"[server:_stream_toolcall_problems] {e}")
+        return []
+    return rewriter.problems()
+
+
+def _hold_tool_stream(rest, buffered: list[bytes], outbound, *, max_bytes: int,
+                      max_seconds: float) -> tuple[str, str]:
+    """Read on while the stream opens with a tool call, so it can be validated.
+
+    Returns ``(decision, detail)``. ``decision`` is ``"text"`` (commit now;
+    prose streams as usual) or ``"tool"``. ``detail`` is ``"complete"`` when the
+    whole stream is now in *buffered*, ``"partial"`` when a byte or time budget
+    stopped the read (commit what we have and stream the rest), or ``"error"``
+    when the upstream died while being read.
+    """
+    started = time.monotonic()
+    total = sum(len(c) for c in buffered)
+    decision = _window_tool_decision(buffered, outbound)
+    try:
+        while decision == "undecided":
+            chunk = next(rest, None)
+            if chunk is None:
+                decision = _window_tool_decision(buffered, outbound)
+                return ("tool" if decision == "tool" else "text"), "complete"
+            if chunk:
+                buffered.append(chunk)
+                total += len(chunk)
+                decision = _window_tool_decision(buffered, outbound)
+            if total >= max_bytes or (time.monotonic() - started) >= max_seconds:
+                return ("tool" if decision == "tool" else "text"), "partial"
+        if decision != "tool":
+            return "text", "partial"
+        for chunk in rest:
+            if not chunk:
+                continue
+            buffered.append(chunk)
+            total += len(chunk)
+            if total >= max_bytes or (time.monotonic() - started) >= max_seconds:
+                return "tool", "partial"
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        return "tool", f"error:{type(e).__name__}"
+    except Exception as e:  # noqa: BLE001
+        print(f"[server:_hold_tool_stream] {e}")
+        traceback.print_exc()
+        return "tool", f"error:{type(e).__name__}"
+    return "tool", "complete"
 
 
 def _target_reasoning_tier_explained(payload: dict) -> tuple[str, str]:
@@ -8123,7 +8405,18 @@ def _proxy_cycling_non_streaming(
     budget_blocked: list[dict] = []
     cfg_for_budget = config if config is not None else load_config()
     tried_idx = 0
-    for idx, (provider_name, provider_cfg, upstream_model) in enumerate(candidates):
+    tools = _request_tools(payload, config) if endpoint.strip("/") == "chat/completions" else {}
+    validate_tools = bool(tools) and _toolcall_validate_enabled(config)
+    # A work queue rather than a plain enumerate, so a candidate whose tool
+    # calls fail validation can be retried in place (same rank, so the retry
+    # is not reported as a failover) before the loop moves on.
+    queue: list[tuple[int, tuple[str, dict, str], int]] = [
+        (i, c, 0) for i, c in enumerate(candidates)
+    ]
+    qpos = 0
+    while qpos < len(queue):
+        idx, (provider_name, provider_cfg, upstream_model), toolcall_tries = queue[qpos]
+        qpos += 1
         if _is_paid_call(provider_name, provider_cfg, upstream_model, cfg_for_budget):
             b_status = _check_provider_budget(provider_name, provider_cfg)
             if b_status is not None and b_status["exceeded"]:
@@ -8191,6 +8484,40 @@ def _proxy_cycling_non_streaming(
             )
         if resp.status_code < 400:
             body = resp.get_data()
+            if tools:
+                body, _tc_notes, _tc_problems = _repair_completion_body(body, tools)
+                if _tc_notes:
+                    resp.set_data(body)
+                if _tc_problems:
+                    _note_toolcall_result(provider_name, upstream_model, _tc_problems, config)
+                if _tc_problems and validate_tools:
+                    retry_same = toolcall_tries < _toolcall_same_route_retries(config)
+                    if retry_same or qpos < len(queue):
+                        _record_outcome(provider_name, upstream_model, True,
+                                        latency_ms=_elapsed_ms, account_id=account_id)
+                        _charge_discarded_response(provider_name, upstream_model, resp, config,
+                                                   account_id=account_id,
+                                                   request_payload=upstream_payload)
+                        _note_candidate_failure(
+                            _attempted, provider_name, upstream_model,
+                            status=resp.status_code, kind="toolcall",
+                            detail="; ".join(_tc_problems), virtual_model=virtual_model,
+                            duration_ms=_elapsed_ms,
+                        )
+                        if route_reason is not None:
+                            route_reason = (
+                                f"{route_reason},{ROUTE_SOURCE_TOOLCALL}="
+                                f"{provider_name}/{upstream_model}"
+                            )
+                        if retry_same:
+                            queue.insert(qpos, (idx, candidates[idx], toolcall_tries + 1))
+                        logger.warning(
+                            "  [%s] %s/%s returned invalid tool call(s) (%s), %s",
+                            label, provider_name, upstream_model, _tc_problems[0],
+                            "retrying it once" if retry_same else "trying next",
+                        )
+                        last = resp
+                        continue
             if _capability_failed(payload, body):
                 # Not a provider fault: the model answered, it just lacks the
                 # capability this request forced. Ordering by capability is what
@@ -8350,8 +8677,18 @@ def _proxy_cycling_streaming(
     budget_blocked: list[dict] = []
     cfg_for_budget = config if config is not None else load_config()
     tried_idx = 0
+    tools = _request_tools(payload, config) if endpoint.strip("/") == "chat/completions" else {}
+    validate_tools = bool(tools) and _toolcall_validate_enabled(config)
+    # See _proxy_cycling_non_streaming: a queue so a candidate whose opening
+    # tool calls fail validation can be retried in place before failing over.
+    queue: list[tuple[int, tuple[str, dict, str], int]] = [
+        (i, c, 0) for i, c in enumerate(candidates)
+    ]
+    qpos = 0
 
-    for idx, (provider_name, provider_cfg, upstream_model) in enumerate(candidates):
+    while qpos < len(queue):
+        idx, (provider_name, provider_cfg, upstream_model), toolcall_tries = queue[qpos]
+        qpos += 1
         if _is_paid_call(provider_name, provider_cfg, upstream_model, cfg_for_budget):
             b_status = _check_provider_budget(provider_name, provider_cfg)
             if b_status is not None and b_status["exceeded"]:
@@ -8512,13 +8849,18 @@ def _proxy_cycling_streaming(
             # (see ``_open_stream_window``): many providers emit a role preamble
             # before anything else, so surviving a one-chunk peek does not mean
             # the generation works.
-            if _precommit_window_enabled(config):
+            if _precommit_window_enabled(config) or validate_tools:
+                # A tool-carrying request always waits for the first output, so
+                # the tool-call hold below can see whether it is a call.
+                _window_seconds = _precommit_max_seconds(deadline, config)
+                if validate_tools:
+                    _window_seconds = max(_window_seconds, _toolcall_hold_seconds(deadline, config))
                 error_body, buffered, rest, window_reason = _open_stream_window(
                     resp, outbound,
                     max_bytes=_config_int(
                         "stream_precommit_max_bytes", _DEFAULT_PRECOMMIT_MAX_BYTES, config
                     ),
-                    max_seconds=_precommit_max_seconds(deadline, config),
+                    max_seconds=_window_seconds,
                 )
             else:
                 error_body, prefix, rest = _peek_stream(resp)
@@ -8578,6 +8920,75 @@ def _proxy_cycling_streaming(
             logger.warning("  [%s] %s/%s error mid-peek: %s, trying next", label, provider_name, upstream_model, e)
             resp.close()
             continue
+
+        # Tool-call hold. When a tool-carrying request's stream opens with a tool
+        # call (native, or recognised markup such as DeepSeek DSML), read the
+        # rest of it before committing, so an invalid or empty call can be
+        # retried on this candidate once and then failed over, exactly like a
+        # 500. A stream that opens with prose commits at once and streams as
+        # usual; its calls are still repaired in the relay and only counted.
+        if validate_tools and window_reason == "content" and not _stream_buffer_full_enabled(config):
+            _decision, _hold_detail = _hold_tool_stream(
+                rest, buffered, outbound,
+                max_bytes=_config_int(
+                    "stream_buffer_max_bytes", _DEFAULT_STREAM_BUFFER_MAX_BYTES, config
+                ),
+                max_seconds=_toolcall_hold_seconds(deadline, config),
+            )
+            if _decision == "tool" and _hold_detail.startswith("error"):
+                resp.close()
+                last_error = (
+                    b'data: {"error":{"message":"Upstream stream failed before completion."}}\n\n',
+                    502,
+                    "text/event-stream",
+                )
+                _record_outcome(provider_name, upstream_model, False, account_id=account_id)
+                _last_detail = _note_candidate_failure(
+                    _attempted, provider_name, upstream_model,
+                    status=200, kind="stream",
+                    detail=f"Upstream stream failed while holding a tool call ({_hold_detail}).",
+                    virtual_model=virtual_model,
+                    duration_ms=(time.monotonic() - _open_started) * 1000.0,
+                )
+                logger.warning(
+                    "  [%s] %s/%s died while its tool call was held (%s), trying next",
+                    label, provider_name, upstream_model, _hold_detail,
+                )
+                continue
+            if _decision == "tool" and _hold_detail == "complete":
+                _tc_problems = _stream_toolcall_problems(buffered, outbound, tools)
+                if _tc_problems:
+                    _note_toolcall_result(provider_name, upstream_model, _tc_problems, config)
+                    retry_same = toolcall_tries < _toolcall_same_route_retries(config)
+                    if retry_same or qpos < len(queue):
+                        resp.close()
+                        last_error = (b"".join(buffered), 502, "text/event-stream")
+                        _last_detail = _note_candidate_failure(
+                            _attempted, provider_name, upstream_model,
+                            status=200, kind="toolcall",
+                            detail="; ".join(_tc_problems), virtual_model=virtual_model,
+                            duration_ms=(time.monotonic() - _open_started) * 1000.0,
+                        )
+                        if route_reason is not None:
+                            route_reason = (
+                                f"{route_reason},{ROUTE_SOURCE_TOOLCALL}="
+                                f"{provider_name}/{upstream_model}"
+                            )
+                        if retry_same:
+                            queue.insert(qpos, (idx, candidates[idx], toolcall_tries + 1))
+                        logger.warning(
+                            "  [%s] %s/%s streamed invalid tool call(s) (%s), %s",
+                            label, provider_name, upstream_model, _tc_problems[0],
+                            "retrying it once" if retry_same else "trying next",
+                        )
+                        continue
+                # The upstream is fully read: serve it from the buffer. The
+                # replay object yields nothing itself, because both relay paths
+                # already replay ``buffered`` as their prefix.
+                resp.close()
+                resp = _ReplayUpstream(200, [])
+                rest = iter(())
+                window_reason = "toolcall_held"
 
         # Optional whole-response buffering. This is the only configuration in
         # which a streamed request gets *genuine* end-to-end failover: a provider
@@ -8668,7 +9079,7 @@ def _proxy_cycling_streaming(
                 _translated_stream_response(
                     resp, outbound, inbound, provider_name, upstream_model, config,
                     prefix=b"".join(buffered), account_id=account_id,
-                    request_payload=upstream_payload,
+                    request_payload=upstream_payload, tools=tools,
                 ),
                 route_reason, provider_name, upstream_model, idx,
             )
@@ -8717,8 +9128,9 @@ def _proxy_cycling_streaming(
                     yield lead
                 with r:
                     first = True
-                    for chunk in _normalized_relay(
-                        itertools.chain(pfx, rst), endpoint, um, config,
+                    for chunk in _maybe_toolcall_relay(
+                        _normalized_relay(itertools.chain(pfx, rst), endpoint, um, config),
+                        endpoint, tools, pn, um, config,
                     ):
                         if chunk:
                             meter.feed_bytes(chunk)
@@ -12027,6 +12439,14 @@ def _proxy_endpoint(
                                     timeout, config=config, inbound=inbound_adapter)
         timeout = server_cfg.get("request_timeout", 120)
         resp = _proxy_request(endpoint, provider_name, provider_cfg, upstream_payload, timeout)
+        # A pinned model has no failover, but its tool-call markup is still
+        # repaired and invalid calls still count toward its tool health.
+        _pinned_tools = _request_tools(payload, config) if endpoint.strip("/") == "chat/completions" else {}
+        if _pinned_tools and 200 <= resp.status_code < 300:
+            _fixed, _notes, _problems = _repair_completion_body(resp.get_data(), _pinned_tools)
+            if _notes:
+                resp.set_data(_fixed)
+            _note_toolcall_result(provider_name, upstream_model, _problems, config)
         # Account pinned (non-virtual) non-streaming requests too. Usage is read
         # from the canonical (OpenAI-shaped) body before any inbound rendering.
         if 200 <= resp.status_code < 300:
