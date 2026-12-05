@@ -308,6 +308,9 @@ _QWEN_PARAM = re.compile(r"<parameter=([^>\s]+)>(.*?)</parameter>", re.S)
 # A sibling parameter opening on its own line inside a value (the previous
 # parameter lost its closing tag); a value merely mentioning the tag is fine.
 _QWEN_PARAM_OPEN = re.compile(r"(?:^|\n)[ \t]*<parameter=[^>\s]+>")
+# Any full parameter opening inside a value, for the compact (one line) form.
+_QWEN_PARAM_TAG = re.compile(r"<parameter=([^>\s]+)>")
+_QWEN_QUOTES = "'\"`"
 
 _MISTRAL_START = re.compile(r"\[TOOL_CALLS\]")
 _MISTRAL_NAMED = re.compile(r"([A-Za-z0-9_.\-]+)(?:\[CALL_ID\][A-Za-z0-9_\-]+)?\[ARGS\]")
@@ -440,6 +443,35 @@ def _parse_deepseek_tokens(text: str, tools: dict, final: bool):
     return calls, end
 
 
+def _qwen_swallowed_sibling(value: str, schema, params) -> bool:
+    """True when *value* holds the opening of a sibling parameter.
+
+    That happens when the parameter before it lost its closing tag, so the
+    non-greedy match ran on into the next parameter. An opening on its own
+    line always counts. In the compact one-line form an opening counts when
+    it is unquoted, names a parameter the tool declares (or the tool declares
+    none, so any name could be one), and that parameter is not also given on
+    its own; anything else is a literal mention of the tag inside the value.
+    """
+    if _QWEN_PARAM_OPEN.search(value):
+        return True
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    declared = set(props) if isinstance(props, dict) and props else None
+    given = {p.group(1) for p in params}
+    for m in _QWEN_PARAM_TAG.finditer(value):
+        before = value[m.start() - 1] if m.start() else ""
+        after = value[m.end()] if m.end() < len(value) else ""
+        if before and before in _QWEN_QUOTES and after == before:
+            continue  # quoted: a literal mention
+        key = m.group(1)
+        if declared is not None and key not in declared:
+            continue
+        if key in given:
+            continue
+        return True
+    return False
+
+
 def _parse_qwen(text: str, tools: dict, final: bool):
     start = _QWEN_START.match(text)
     if start is None:
@@ -467,7 +499,8 @@ def _parse_qwen(text: str, tools: dict, final: bool):
             inner = fn.group(2)
             if _QWEN_PARAM.sub("", inner).strip():
                 return FAIL
-            if any(_QWEN_PARAM_OPEN.search(p.group(2)) for p in _QWEN_PARAM.finditer(inner)):
+            params = list(_QWEN_PARAM.finditer(inner))
+            if any(_qwen_swallowed_sibling(p.group(2), tools[name], params) for p in params):
                 # A truncated parameter swallowed the next one: not a clean call.
                 return FAIL
             args = {

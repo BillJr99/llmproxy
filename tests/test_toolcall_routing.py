@@ -1322,31 +1322,35 @@ def test_stream_n2_second_choice_reaches_client(server, monkeypatch):
     assert b"pwd" in body
 
 
-# review3 follow-up: an upstream that ignores n=2 and leaves the socket open ends
-# at the hold deadline as complete, so the relay never waits on the socket
+# codex4 R3-3: an upstream that ignores n=2 is not inferred finished at the hold
+# deadline: the hold returns partial with the live reader (the relay streams on),
+# and closing that held response still never blocks on the open socket
 
-def test_hold_deadline_complete_when_upstream_ignores_n(server, monkeypatch):
-    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
-    release = threading.Event()
-
-    def upstream():
-        yield _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]})
-        yield _delta_frame({}, "tool_calls")
-        release.wait(10)
-
-    buffered = _tool_opening()
-    started = time.monotonic()
+def test_hold_deadline_partial_when_upstream_ignores_n(server):
+    frames = _tool_stream(['{"command": "ls"}'])[:-1]  # choice 0 only, no [DONE]
+    upstream = _SilentSSEServer(frames)
+    session = requests.Session()
     try:
+        resp = session.get(upstream.url, stream=True, timeout=30)
+        chunks = resp.iter_content(chunk_size=None)
+        buffered = [next(chunks)]
+        started = time.monotonic()
         decision, detail, rest = server._hold_tool_stream(
-            upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.6,
+            chunks, buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.6,
             choices=2,
         )
         assert time.monotonic() - started < 3
-        assert (decision, detail) == ("tool", "complete")
-        assert list(rest) == []
-        assert hasattr(rest, "stop") and hasattr(rest, "reading")
+        assert (decision, detail) == ("tool", "partial")
+        assert isinstance(rest, server._PrefetchIter) and rest.reading
+        closed = threading.Event()
+        held = server._HeldUpstream(resp, rest)
+        threading.Thread(target=lambda: (held.close(), closed.set()), daemon=True).start()
+        assert closed.wait(3), "close blocked on the reader of an open socket"
+        rest._thread.join(3)
+        assert not rest._thread.is_alive()
     finally:
-        release.set()
+        upstream.shutdown()
+        session.close()
 
 
 def test_hold_complete_rest_keeps_the_reader_for_close(server, monkeypatch):
@@ -1369,3 +1373,173 @@ def test_hold_complete_rest_keeps_the_reader_for_close(server, monkeypatch):
     finally:
         upstream.shutdown()
         session.close()
+
+
+# ── review fix round 4 (PR #193): codex review4 findings ───────────────────
+
+_CHOICE1_CALL = [
+    _choice_frame(1, {"role": "assistant", "tool_calls": [
+        {"index": 0, "id": "c2", "type": "function",
+         "function": {"name": "bash", "arguments": '{"command": "pwd"}'}}]}),
+    _choice_frame(1, {}, "tool_calls"),
+    DONE,
+]
+
+
+def _finished_choice0():
+    return _tool_opening() + [
+        _delta_frame({"tool_calls": [{"index": 0, "function": {"arguments": '{"command": "ls"}'}}]}),
+        _delta_frame({}, "tool_calls"),
+    ]
+
+
+# R3-3: choice 1 of n=2 arrives after the hold deadline; the hold keeps the
+# reader and returns partial, so the relay still delivers it (as 8bc0bf3d did)
+
+def test_hold_deadline_keeps_reader_while_requested_choice_missing(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
+    release = threading.Event()
+
+    def upstream():
+        release.wait(10)
+        yield from _CHOICE1_CALL
+
+    buffered = _finished_choice0()
+    started = time.monotonic()
+    try:
+        decision, detail, rest = server._hold_tool_stream(
+            upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.5,
+            choices=2,
+        )
+        assert time.monotonic() - started < 3
+        assert (decision, detail) == ("tool", "partial")
+    finally:
+        release.set()
+    assert b"pwd" in b"".join(rest)
+
+
+# R3-3: a split event for choice 1 (its first half arrived before the deadline)
+# still counts as a missing choice
+
+def test_hold_deadline_split_event_for_later_choice_counts(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
+    release = threading.Event()
+    first = _CHOICE1_CALL[0]
+    half = len(first) // 2
+
+    def upstream():
+        yield first[:half]
+        release.wait(10)
+        yield first[half:]
+        yield from _CHOICE1_CALL[1:]
+
+    buffered = _finished_choice0()
+    try:
+        decision, detail, rest = server._hold_tool_stream(
+            upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.5,
+            choices=2,
+        )
+        assert (decision, detail) == ("tool", "partial")
+    finally:
+        release.set()
+    whole = b"".join(buffered) + b"".join(rest)
+    assert b"pwd" in whole and whole.count(first) == 1
+
+
+# R3-3: with n=1, an event half received when the grace runs out is not the end:
+# the hold keeps the reader so the rest of that event is relayed, not cut off
+
+def test_hold_grace_keeps_reader_for_half_received_event(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 0.1)
+    release = threading.Event()
+    usage = _sse({"id": "s", "choices": [], "usage": USAGE})
+
+    def upstream():
+        yield usage[:10]
+        release.wait(10)
+        yield usage[10:]
+        yield DONE
+
+    buffered = _finished_choice0()
+    try:
+        decision, detail, rest = server._hold_tool_stream(
+            upstream(), buffered, get_outbound(None), max_bytes=10**6, max_seconds=0.5,
+        )
+        assert (decision, detail) == ("tool", "partial")
+    finally:
+        release.set()
+    assert usage in b"".join(buffered) + b"".join(rest)
+
+
+class _FloodReader:
+    """Stands in for a hold reader whose queue never runs dry (a fast upstream
+    that keeps sending after every choice finished): ``get`` always has a chunk."""
+
+    def __init__(self, server, item, stop, snapshot=64, limit=50_000_000):
+        class Flood(server._PrefetchIter):
+            def get(inner, timeout):  # noqa: N805, ARG002 - test double
+                if stop.is_set() or inner.left <= 0:
+                    return "end", None
+                inner.left -= 1
+                inner.taken += 1
+                return "chunk", item
+
+            def queued(inner):  # noqa: N805 - what the queue held at this moment
+                return snapshot
+
+        self.reader = Flood(iter(()))
+        self.reader.left = limit
+        self.reader.taken = 0
+
+
+def _run_hold_bounded(server, reader, buffered, *, max_bytes, max_seconds, stop, join_s):
+    result = {}
+
+    def run():
+        result["out"] = server._hold_tool_stream(
+            reader, buffered, get_outbound(None), max_bytes=max_bytes, max_seconds=max_seconds,
+        )
+
+    worker = threading.Thread(target=run, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    try:
+        worker.join(join_s)
+        alive = worker.is_alive()
+    finally:
+        stop.set()
+        worker.join(10)
+    return alive, time.monotonic() - started, result.get("out")
+
+
+# R3-4: at the deadline every requested choice finished and trailing data is
+# already queued (and keeps coming): the final look takes a finite snapshot,
+# bounded in time, and ends instead of reading up to the byte cap
+
+def test_hold_deadline_final_look_is_bounded_with_trailing_data(server, monkeypatch):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", 30.0)  # the deadline comes first
+    stop = threading.Event()
+    usage = _sse({"id": "s", "choices": [], "usage": USAGE})
+    flood = _FloodReader(server, usage, stop)
+    alive, _elapsed, out = _run_hold_bounded(
+        server, flood.reader, _finished_choice0(), max_bytes=10**9, max_seconds=0.4,
+        stop=stop, join_s=3,
+    )
+    assert not alive, "post-deadline drain kept reading newly queued chunks"
+    assert out[:2] == ("tool", "complete")
+
+
+# R3-4: empty chunks are charged to the final look's budget (grace expiry and
+# deadline paths alike), so an upstream sending only empty chunks cannot hold it
+
+@pytest.mark.parametrize("grace,max_seconds", [(0.05, 5.0), (30.0, 0.4)])
+def test_hold_final_look_charges_empty_chunks(server, monkeypatch, grace, max_seconds):
+    monkeypatch.setattr(server, "_TOOLCALL_FINISH_GRACE_S", grace)
+    stop = threading.Event()
+    flood = _FloodReader(server, b"", stop)
+    alive, _elapsed, out = _run_hold_bounded(
+        server, flood.reader, _finished_choice0(), max_bytes=10**6, max_seconds=max_seconds,
+        stop=stop, join_s=2,
+    )
+    assert not alive, "empty chunks kept the hold reading"
+    assert out[:2] == ("tool", "complete")

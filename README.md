@@ -2948,8 +2948,11 @@ declares tools, recognised markup in the assistant text is turned into proper
 tools declared in the request are accepted, a block that does not parse cleanly
 (including markup with text its parameters do not account for, such as a
 truncated parameter, also one whose missing closing tag would make it swallow
-the next parameter) is left exactly as it was, and prose that merely mentions
-a marker is never changed. JSON counts only as an unambiguous call envelope
+the next parameter, in the one-line Qwen form too) is left exactly as it was,
+and prose that merely mentions a marker is never changed. Inside a Qwen value,
+a `<parameter=name>` tag is read as a literal mention, and the call still
+parses, when it is quoted, names no declared parameter, or names one that the
+call also gives on its own. JSON counts only as an unambiguous call envelope
 (`{"name": ..., "arguments": {...}}` with one argument key, or an OpenAI call
 object `{"type": "function", "function": {...}}`): an object with other keys, a
 non-call `type`, or no argument key is data. A fenced JSON block is a call only
@@ -2992,11 +2995,16 @@ plus a two-second grace for a trailing usage chunk, after which an upstream
 that leaves the connection open is no longer waited on and its socket is shut
 down so no worker stays blocked reading it; "every choice" means each of the
 `n` choices the request asked for, and the grace is cancelled whenever a choice
-is open again; end markers are read from parsed events, so a marker name inside
+is open again or an event is only half received; once every choice has finished,
+a last look takes only what was already queued, bounded by that count and a
+quarter second; end markers are read from parsed events, so a marker name inside
 tool arguments ends nothing), for at most
 `toolcall_hold_max_seconds` (default `60`, clamped to the cycle deadline; a
 wall-clock bound, enforced even while the upstream is silent) and
-`stream_buffer_max_bytes`, and then validated. A held stream whose native
+`stream_buffer_max_bytes`, and then validated. While a requested choice is still
+missing at that bound the stream is never taken as ended: it commits and streams
+on from the same connection, so an upstream that ignores `n` is relayed until it
+closes or its read timeout. A held stream whose native
 arguments need repair (double-encoded, trailing text, an object) is sent with
 each call's arguments repaired in one piece. Past either bound, or when the
 reply opens with prose, the stream commits as usual; a bad call after that
