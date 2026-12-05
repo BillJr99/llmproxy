@@ -343,6 +343,10 @@ def _affinity_server(monkeypatch, tmp_path):
     return server
 
 
+# The address Flask's test client sends from; affinity keys are scoped by it.
+_CLIENT_ADDR = {"REMOTE_ADDR": "127.0.0.1"}
+
+
 def _chat(server, headers=None, stream=False):
     body = {"model": "llmproxy__free", "stream": stream,
             "messages": [{"role": "user", "content": "hi"}]}
@@ -375,7 +379,8 @@ def test_affinity_header_moved_when_the_pin_is_elsewhere(monkeypatch, tmp_path):
     _record_upstream(monkeypatch, server, factory)
     # Pin the conversation to "big", which is listed second; make it fail
     # once so the turn is served by the other model.
-    with server.app.test_request_context(headers={"X-Session-Id": "s2"}):
+    with server.app.test_request_context(headers={"X-Session-Id": "s2"},
+                                         environ_base=_CLIENT_ADDR):
         key = server._affinity_key({"model": "llmproxy__free", "messages": []})
     server._record_affinity_success(key, "fakeprov", "big")
     r = _chat(server, {"X-Session-Id": "s2"})
@@ -514,7 +519,8 @@ def test_agy3_no_affinity_header_on_context_length_exceeded(monkeypatch, tmp_pat
     server = _affinity_pool(monkeypatch, tmp_path,
                             {"fakeprov/free-model": 32768, "fakeprov/big": 32768})
     _record_upstream(monkeypatch, server)
-    with server.app.test_request_context(headers={"X-Session-Id": "s5"}):
+    with server.app.test_request_context(headers={"X-Session-Id": "s5"},
+                                         environ_base=_CLIENT_ADDR):
         key = server._affinity_key({"model": "llmproxy__free", "messages": []})
     server._record_affinity_success(key, "fakeprov", "big")
     r = server.app.test_client().post("/v1/chat/completions", json=_sized(100_000),
@@ -536,6 +542,9 @@ def test_agy3_outcome_is_none_without_a_served_model(server):
     with server.app.test_request_context():
         server.g.llmproxy_affinity = {"keyed": True, "pin": "fakeprov/big"}
         assert server._affinity_outcome(None) is None
+        # Selected but never committed (every candidate failed): no outcome.
+        assert server._affinity_outcome("fakeprov/big") is None
+        server._note_affinity_commit("fakeprov", "big")
         assert server._affinity_outcome("fakeprov/big") == "hit"
 
 
@@ -649,3 +658,83 @@ def test_codex5_routing_off_minimum_includes_the_fallback_tail(monkeypatch, tmp_
                         lambda: {"fakeprov/big": 131072, "fakeprov/small": 32768})
     monkeypatch.setattr(server, "_virtual_fallback_candidates", lambda _mid: ([SMALL], []))
     assert server._virtual_context_length([BIG], model_id="llmproxy/flagship__free") == 32768
+
+
+# ── fix round 2 (codex review 2) ────────────────────────────────────────────
+
+PAID = ("fakeprov", CFG, "paidmodel")       # not believed_free: paid tier
+
+
+@pytest.mark.parametrize("paid_window", [103_000, 200_000])
+def test_codex2_1_reserve_only_miss_keeps_its_cost_tier(server, paid_window):
+    """codex r2 #1: a free route that holds the raw prompt but not the reserve
+    stays ahead of a paid route, whether the paid one also misses the reserve
+    (103k) or fits outright (200k)."""
+    windows = {"fakeprov/mid": 101_000, "fakeprov/paidmodel": paid_window}
+    kept, dropped, _d = server._apply_context_fit(
+        [MID, PAID], _long(100_000), {}, windows, server.load_config(), {})
+    assert dropped == []
+    assert kept == [MID, PAID]
+
+
+def test_codex2_1_reserve_only_miss_keeps_primary_ahead_of_the_tail(server, monkeypatch):
+    """The primary pool's tight-but-holding route is tried before the fallback tail."""
+    called = _record_upstream(monkeypatch, server)
+    _pool(monkeypatch, server, [MID],
+          windows={"fakeprov/mid": 101_000, "fakeprov/big": 200_000})
+    monkeypatch.setattr(server, "_virtual_fallback_candidates", lambda _mid: ([BIG], []))
+    r = server.app.test_client().post(
+        "/v1/chat/completions", json={"model": "llmproxy/flagship__free", **_long(100_000)})
+    assert r.status_code == 200, r.data
+    assert called == ["mid"]
+    assert "context_last_resort=1" in r.headers["X-LLMProxy-Route-Reason"]
+
+
+def test_codex2_2_anonymous_callers_get_separate_session_keys(server):
+    """codex r2 #2: no Authorization (or one shared credential) is scoped by client address."""
+    payload = {"model": "llmproxy__free", "messages": []}
+
+    def key(addr, auth=None):
+        headers = {"X-Session-Id": "default"}
+        if auth:
+            headers["Authorization"] = auth
+        with server.app.test_request_context(headers=headers,
+                                             environ_base={"REMOTE_ADDR": addr}):
+            return server._affinity_key(payload)
+
+    assert key("10.1.0.1") != key("10.1.0.2")
+    assert key("10.1.0.1", "Bearer shared") != key("10.1.0.2", "Bearer shared")
+    # The same caller keeps its pin across turns.
+    assert key("10.1.0.1") == key("10.1.0.1")
+    assert key("10.1.0.1", "Bearer shared") == key("10.1.0.1", "Bearer shared")
+
+
+def test_codex2_3_rejected_200_never_reports_moved(monkeypatch, tmp_path):
+    """codex r2 #3: a final HTTP 200 that failed the usable-body check served nothing."""
+    server = _affinity_pool(monkeypatch, tmp_path, {})
+    _record_upstream(monkeypatch, server,
+                     lambda: _FakeResp(status=200, body=b'{"error":{"message":"quota exceeded"}}'))
+    with server.app.test_request_context(headers={"X-Session-Id": "s7"},
+                                         environ_base=_CLIENT_ADDR):
+        key = server._affinity_key({"model": "llmproxy__free", "messages": []})
+    server._record_affinity_success(key, "fakeprov", "free-model")
+    r = _chat(server, {"X-Session-Id": "s7"})
+    assert r.status_code == 200
+    assert r.headers.get("X-LLMProxy-Affinity") != "moved"
+    assert "X-LLMProxy-Affinity" not in r.headers
+    assert server._affinity_pinned_target(key)[1] == "free-model"
+
+
+def test_codex2_4_ollama_show_uses_the_fallback_when_the_primary_is_empty(server, monkeypatch):
+    """codex r2 #4: chat proceeds to the fallback tail, so /api/show must not 503."""
+    _pool(monkeypatch, server, [], windows={"fakeprov/mid": 65_536})
+    monkeypatch.setattr(server, "_virtual_fallback_candidates", lambda _mid: ([MID], []))
+    r = server.app.test_client().post("/api/show", json={"model": "llmproxy/flagship__free"})
+    assert r.status_code == 200, r.data
+    assert r.get_json()["model_info"]["llmproxy.context_length"] == 65_536
+
+
+def test_codex2_4_ollama_show_still_503s_when_nothing_is_reachable(server, monkeypatch):
+    _pool(monkeypatch, server, [], windows={})
+    r = server.app.test_client().post("/api/show", json={"model": "llmproxy/flagship__free"})
+    assert r.status_code == 503
