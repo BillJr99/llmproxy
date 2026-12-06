@@ -15,6 +15,7 @@
     "cerebras",
     "sambanova",
     "mistral",
+    "longcat",
     "groq",
     "together",
     "fireworks",
@@ -4351,8 +4352,11 @@
       "display": "SambaNova Cloud",
       "base_url": "https://api.sambanova.ai/v1",
       "key_required": true,
-      "key_hint": "Get your API key at cloud.sambanova.ai",
-      "believed_free": [],
+      "key_hint": "Get a key at cloud.sambanova.ai. The free tier requires no linked payment method.",
+      "believed_free": [
+        "sambanova/gpt-oss-120b",
+        "sambanova/gemma-4-31B-it"
+      ],
       "model_reasoning": {
         "sambanova/deepseek-v3.1": "deep",
         "sambanova/deepseek-v3.2": "exploratory",
@@ -4380,13 +4384,47 @@
           "json"
         ]
       },
-      "free_limits": {}
+      "free_limits": {
+        "sambanova/gpt-oss-120b": {
+          "requests_per_minute": 20,
+          "requests_per_day": 20,
+          "tokens_per_day": 200000
+        },
+        "sambanova/gemma-4-31B-it": {
+          "requests_per_minute": 20,
+          "requests_per_day": 20,
+          "tokens_per_day": 200000
+        }
+      },
+      "_note": "Free limits apply only without a payment method. Set free_tier_enabled to true only for a Free Tier account. A linked payment method moves the account to paid Developer Tier."
+    },
+    "longcat": {
+      "display": "LongCat API Platform",
+      "base_url": "https://api.longcat.chat/openai/v1",
+      "key_required": true,
+      "key_hint": "Create a key at longcat.chat/platform. Use ${LONGCAT_API_KEY} if the service resolves keys from its environment.",
+      "example_model_filter": [
+        "LongCat-2.5"
+      ],
+      "believed_free": [],
+      "model_reasoning": {
+        "longcat/LongCat-2.5": "deep"
+      },
+      "model_capabilities": {
+        "longcat/LongCat-2.5": [
+          "reasoning",
+          "tools",
+          "vision"
+        ]
+      },
+      "free_limits": {},
+      "_note": "Direct Meituan platform, separate from Nous. LongCat-2.5 is documented with paid API billing; no recurring free quota is verified."
     },
     "mistral": {
       "display": "Mistral AI",
       "base_url": "https://api.mistral.ai/v1",
       "key_required": true,
-      "key_hint": "Get your API key at console.mistral.ai/api-keys",
+      "key_hint": "Get an API key at console.mistral.ai/api-keys. Free mode includes no API usage; enable a paid API plan.",
       "believed_free": [],
       "model_reasoning": {
         "mistral/codestral-latest": "exploratory",
@@ -30501,13 +30539,39 @@
       "free_limits": {}
     },
     "pollinations": {
-      "display": "Pollinations (free, no key)",
-      "base_url": "https://text.pollinations.ai/openai",
+      "display": "Pollinations Classic (opt-in, limited anonymous text)",
+      "base_url": "https://text.pollinations.ai/v1",
       "key_required": false,
-      "key_hint": "No API key required for basic use.",
-      "believed_free": [],
-      "model_reasoning": {},
-      "free_limits": {}
+      "key_hint": "No key for Classic. Anonymous limits are shared by everyone on the same IP.",
+      "believed_free": [
+        "pollinations/openai-fast"
+      ],
+      "model_reasoning": {
+        "pollinations/openai-fast": "exploratory"
+      },
+      "free_limits": {
+        "pollinations/openai-fast": {
+          "requests_per_minute": 1,
+          "requests_per_day": 100,
+          "min_request_interval_seconds": 45,
+          "max_concurrent_requests": 1,
+          "max_prompt_chars": 16000,
+          "max_output_tokens": 1500,
+          "daily_reset_utc": "00:00"
+        }
+      },
+      "models_url": "https://text.pollinations.ai/models",
+      "models_id_field": "name",
+      "example_model_filter": [
+        "openai-fast"
+      ],
+      "model_capabilities": {
+        "pollinations/openai-fast": [
+          "json",
+          "tools"
+        ]
+      },
+      "_note": "Low-capacity fallback. One request at a time, at least 45 seconds apart, 100 replies per IP per day (00:00 UTC reset), 16,000 prompt characters and 1,500 output tokens. Set free_tier_enabled to true to opt into free routing."
     },
     "nebius": {
       "display": "Nebius AI Studio",
@@ -31141,10 +31205,10 @@
       }
     },
     "llm7": {
-      "display": "LLM7 (free, no key)",
+      "display": "LLM7 (paid / free tier unverified)",
       "base_url": "https://api.llm7.io/v1",
       "key_required": false,
-      "key_hint": "No API key required for basic use (free aggregator; lower reliability).",
+      "key_hint": "The catalog lists usage-based pricing. An optional credential does not make requests free.",
       "believed_free": [],
       "model_reasoning": {},
       "free_limits": {}
