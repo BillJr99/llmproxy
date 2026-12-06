@@ -46,8 +46,7 @@ def test_pollinations_classic_metadata_uses_published_model():
     assert entry["models_id_field"] == "name"
     assert entry["example_model_filter"] == ["openai-fast"]
     assert limits["requests_per_day"] == 100
-    assert limits["min_request_interval_seconds"] == 45
-    assert limits["max_concurrent_requests"] == 1
-    assert limits["max_prompt_chars"] == 16000
-    assert limits["max_output_tokens"] == 1500
-    assert limits["daily_reset_utc"] == "00:00"
+    assert limits["requests_per_minute"] == 1
+    for detail in ("45 seconds", "One request at a time", "00:00 UTC",
+                   "16,000 prompt characters", "1,500 output tokens"):
+        assert detail in entry["_note"]

@@ -4388,11 +4388,13 @@
         "sambanova/gpt-oss-120b": {
           "requests_per_minute": 20,
           "requests_per_day": 20,
+          "tokens_per_minute": null,
           "tokens_per_day": 200000
         },
         "sambanova/gemma-4-31B-it": {
           "requests_per_minute": 20,
           "requests_per_day": 20,
+          "tokens_per_minute": null,
           "tokens_per_day": 200000
         }
       },
@@ -30553,11 +30555,8 @@
         "pollinations/openai-fast": {
           "requests_per_minute": 1,
           "requests_per_day": 100,
-          "min_request_interval_seconds": 45,
-          "max_concurrent_requests": 1,
-          "max_prompt_chars": 16000,
-          "max_output_tokens": 1500,
-          "daily_reset_utc": "00:00"
+          "tokens_per_minute": null,
+          "tokens_per_day": null
         }
       },
       "models_url": "https://text.pollinations.ai/models",
