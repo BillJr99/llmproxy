@@ -3625,7 +3625,7 @@ def _live_flagship_free_count(config: dict, config_path: str | None) -> int:
     believed = _normalized_believed_free(config)
     observed = _normalized_cost_observed(config)
     scoped = _provider_scoped_ids(config)
-    paid_providers = _cost_observed_providers(config)
+    paid_providers = _free_excluded_providers(config)
 
     keys: set[str] = set()
     for qualified in members:
@@ -5435,10 +5435,12 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
                      "silently to keep cost near zero.",
         })
     believed_free = _normalized_believed_free(config)
+    cost_observed = _normalized_cost_observed(config)
+    provider_scoped = _provider_scoped_ids(config)
+    paid_providers = _free_excluded_providers(config)
     has_free = any(
-        "free" in uid.lower()
-        or uid.lower() in believed_free
-        or f"{pn}/{uid}".lower() in believed_free
+        _is_model_free_with(pn, uid, believed_free, cost_observed,
+                            provider_scoped, paid_providers)
         for pn, uid in snapshot.values()
     )
     if has_free:
@@ -5579,13 +5581,8 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
             continue
         provider_name, upstream_id = route
         suffixes: list[str] = []
-        uid_lower = upstream_id.lower()
-        if (
-            ("free" in uid_lower
-             and not _has_positive_price(f"{provider_name}/{uid_lower}"))
-            or uid_lower in believed_free
-            or f"{provider_name}/{uid_lower}" in believed_free
-        ):
+        if _is_model_free_with(provider_name, upstream_id, believed_free,
+                               cost_observed, provider_scoped, paid_providers):
             suffixes.append("believed_free")
         provider_cfg = get_provider(config, provider_name)
         if provider_cfg and is_local_provider(provider_cfg):
@@ -11751,6 +11748,18 @@ def _cost_observed_providers(config: dict) -> set[str]:
     return out
 
 
+def _free_excluded_providers(config: dict) -> set[str]:
+    excluded = _cost_observed_providers(config)
+    # These catalogs have no verified free API. Conditional tiers require the
+    # operator to opt in for this deployment before a free pool can use them.
+    excluded.update({"llm7", "longcat", "mistral"})
+    for name in ("sambanova", "pollinations"):
+        provider = get_provider(config, name) or {}
+        if provider.get("free_tier_enabled") is not True:
+            excluded.add(name)
+    return excluded
+
+
 def _is_cost_observed(provider_name: str, upstream_id: str, config: dict) -> bool:
     """True when this model has been observed reporting a cost at runtime."""
     if provider_name.lower() in _cost_observed_providers(config):
@@ -11802,6 +11811,12 @@ def _is_model_free_with(
     if qualified in cost_observed:
         return False
     uid = upstream_id.lower()
+    if provider_name.lower() == "sambanova" and uid not in {
+        "gpt-oss-120b", "gemma-4-31b-it",
+    }:
+        return False
+    if provider_name.lower() == "pollinations" and uid != "openai-fast":
+        return False
     if qualified in believed_free:
         return True
     if "free" in uid:
@@ -11830,7 +11845,7 @@ def _is_model_free(provider_name: str, upstream_id: str, config: dict) -> bool:
     return _is_model_free_with(
         provider_name, upstream_id,
         _normalized_believed_free(config), _normalized_cost_observed(config),
-        _provider_scoped_ids(config), _cost_observed_providers(config),
+        _provider_scoped_ids(config), _free_excluded_providers(config),
     )
 
 
@@ -11849,7 +11864,7 @@ def _get_free_model_candidates() -> list[tuple[str, dict, str]]:
     believed_free = _normalized_believed_free(config)
     cost_observed = _normalized_cost_observed(config)
     provider_scoped = _provider_scoped_ids(config)
-    paid_providers = _cost_observed_providers(config)
+    paid_providers = _free_excluded_providers(config)
     candidates = []
     for provider_name, upstream_id in _get_distinct_routes():
         provider_cfg = get_provider(config, provider_name)
@@ -12349,6 +12364,10 @@ def _cost_tier(provider_name: str, upstream_id: str, provider_cfg: dict, config:
         return _TIER_PAID
     if _is_model_free(provider_name, upstream_id, config):
         return _TIER_FREE
+    if provider_name.lower() in _free_excluded_providers(config) | {
+        "sambanova", "pollinations",
+    }:
+        return _TIER_PAID
     if _provider_free_headroom(provider_name, provider_cfg):
         return _TIER_FREE
     return _TIER_PAID

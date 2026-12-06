@@ -30,6 +30,7 @@ Schema:
                                                // from base_url (localhost,
                                                // 127.x, ::1, *.local, docker
                                                // host aliases => local).
+      "free_tier_enabled": true,                 // opt in for SambaNova or Pollinations
       "expose_to_virtual_models": false         // optional; default true. Set
                                                // false to hide this provider
                                                // from ALL virtual endpoints
