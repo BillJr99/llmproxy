@@ -380,6 +380,8 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
             cfg["budget_warn_fraction"] = warn_fraction
     if local is not None:
         cfg["local"] = local
+    if "free_tier_enabled" in ex:
+        cfg["free_tier_enabled"] = ex["free_tier_enabled"]
     return cfg
 
 
@@ -574,6 +576,17 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
     # which is where the loadbalanced virtual looks for it.
     if tmpl.get("free_allowance"):
         cfg["free_allowance"] = dict(tmpl["free_allowance"])
+    if tmpl["key"] == "sambanova":
+        has_payment = _confirm(
+            "Does your SambaNova account have a payment method linked?",
+            default=not (existing or {}).get("free_tier_enabled", False),
+        )
+        cfg["free_tier_enabled"] = not has_payment
+    elif tmpl["key"] == "pollinations":
+        cfg["free_tier_enabled"] = _confirm(
+            "Include Pollinations Classic in free routing?",
+            default=(existing or {}).get("free_tier_enabled", False),
+        )
     local = _prompt_local(cfg["base_url"], existing)
     if local is not None:
         cfg["local"] = local

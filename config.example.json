@@ -29,6 +29,7 @@
       "model_filter": null
     },
     "sambanova": {
+      "_note": "Free limits apply only without a payment method. Set free_tier_enabled to true only for a Free Tier account. A linked payment method moves the account to paid Developer Tier.",
       "base_url": "https://api.sambanova.ai/v1",
       "api_key": "...",
       "model_filter": null
@@ -37,6 +38,14 @@
       "base_url": "https://api.mistral.ai/v1",
       "api_key": "...",
       "model_filter": null
+    },
+    "longcat": {
+      "_note": "Direct Meituan platform, separate from Nous. LongCat-2.5 is documented with paid API billing; no recurring free quota is verified.",
+      "base_url": "https://api.longcat.chat/openai/v1",
+      "api_key": "...",
+      "model_filter": [
+        "LongCat-2.5"
+      ]
     },
     "groq": {
       "base_url": "https://api.groq.com/openai/v1",
@@ -251,9 +260,14 @@
       "model_filter": null
     },
     "pollinations": {
-      "base_url": "https://text.pollinations.ai/openai",
+      "_note": "Low-capacity fallback. One request at a time, at least 45 seconds apart, 100 replies per IP per day (00:00 UTC reset), 16,000 prompt characters and 1,500 output tokens. Set free_tier_enabled to true to opt into free routing.",
+      "base_url": "https://text.pollinations.ai/v1",
       "api_key": "...",
-      "model_filter": null
+      "model_filter": [
+        "openai-fast"
+      ],
+      "models_url": "https://text.pollinations.ai/models",
+      "models_id_field": "name"
     },
     "nebius": {
       "base_url": "https://api.studio.nebius.com/v1",

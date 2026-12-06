@@ -1,23 +1,18 @@
 <!doctype html>
 <html><body>
-<h1>SambaNova Cloud APIs</h1>
-
-<h2>Rate limits</h2>
+<h1>SambaCloud model rate limits</h1>
 <table>
-<thead><tr><th>Model</th><th>RPM</th><th>RPD</th><th>TPM</th><th>TPD</th></tr></thead>
+<thead><tr><th>Developer</th><th>Model ID</th><th>Requests per minute (RPM)</th><th>Requests per day (RPD)</th></tr></thead>
 <tbody>
-<tr><td>Meta-Llama-3.3-70B-Instruct</td><td>20</td><td>1K</td><td>30K</td><td>200K</td></tr>
-<tr><td>DeepSeek-R1</td><td>10</td><td>500</td><td>20K</td><td>100K</td></tr>
-<tr><td>Qwen3-32B</td><td>20</td><td>2K</td><td>40K</td><td>500K</td></tr>
-<tr><td>Llama-3.1-Tulu-3-405B</td><td>5</td><td>200</td><td>10K</td><td>50K</td></tr>
+<tr><td>Example</td><td>developer-only-model</td><td>60</td><td>12000</td></tr>
+<tr><td>OpenAI</td><td>gpt-oss-120b</td><td>60</td><td>12000</td></tr>
 </tbody>
 </table>
-
-<h2>Endpoints (not models)</h2>
 <table>
-<thead><tr><th>Endpoint</th><th>URL</th></tr></thead>
+<thead><tr><th>Developer</th><th>Model ID</th><th>RPM</th><th>RPD</th><th>TPD</th></tr></thead>
 <tbody>
-<tr><td>chat-completions</td><td>/v1/chat/completions</td></tr>
+<tr><td>OpenAI</td><td><code>gpt-oss-120b</code></td><td>20</td><td>20</td><td>200000</td></tr>
+<tr><td>Google</td><td><code>gemma-4-31B-it</code></td><td>20</td><td>20</td><td>200,000</td></tr>
 </tbody>
 </table>
 </body></html>

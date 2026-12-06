@@ -41,6 +41,13 @@ from collections import OrderedDict
 # predates them. Merged under whatever the sidecar already defines, so on a
 # current checkout the sidecar wins and this table is inert.
 BUILTIN = OrderedDict([
+    ("longcat", {
+        "display": "LongCat API Platform",
+        "base_url": "https://api.longcat.chat/openai/v1",
+        "key_required": True,
+        "key_hint": "Create a key at longcat.chat/platform, or use ${LONGCAT_API_KEY}.",
+        "example_model_filter": ["LongCat-2.5"],
+    }),
     ("xkiro", {
         "display": "xKiro (multi-vendor gateway)",
         "base_url": "https://api.xkiro.com/v1",
@@ -289,6 +296,10 @@ def main():
         if want in ("true", "false") and (want == "true") != is_local_url(base_url):
             entry["local"] = (want == "true")
 
+        free_tier = os.environ.get("ADD_PROVIDER_FREE_TIER", "")
+        if free_tier in ("true", "false"):
+            entry["free_tier_enabled"] = free_tier == "true"
+
         admin_key = os.environ.get("ADD_PROVIDER_ADMIN_API_KEY", "").strip()
         if admin_key:
             entry["admin_api_key"] = admin_key
@@ -489,6 +500,18 @@ else
   case "${yn:-N}" in [Yy]*) ADD_PROVIDER_LOCAL=true ;; *) ADD_PROVIDER_LOCAL=false ;; esac
 fi
 
+ADD_PROVIDER_FREE_TIER=""
+case "$TPL_KEY" in
+  sambanova)
+    read -r -p "Does your SambaNova account have a payment method linked? [Y/n]: " yn
+    case "${yn:-Y}" in [Nn]|[Nn][Oo]) ADD_PROVIDER_FREE_TIER=true ;; *) ADD_PROVIDER_FREE_TIER=false ;; esac
+    ;;
+  pollinations)
+    read -r -p "Include Pollinations Classic in free routing? [y/N]: " yn
+    case "${yn:-N}" in [Yy]|[Yy][Ee][Ss]) ADD_PROVIDER_FREE_TIER=true ;; *) ADD_PROVIDER_FREE_TIER=false ;; esac
+    ;;
+esac
+
 # ── API key ──────────────────────────────────────────────────────────────────
 [ -n "$KEY_HINT" ] && echo "  $KEY_HINT"
 echo "  (a \${VAR} reference is stored as-is and resolved from the environment at request time)"
@@ -568,6 +591,7 @@ OUT="$({
   printf 'export ADD_PROVIDER_MONTHLY_BUDGET=%q\n' "$MONTHLY_BUDGET_USD"
   printf 'export ADD_PROVIDER_BUDGET_WARN_FRACTION=%q\n' "$BUDGET_WARN_FRACTION"
   printf 'export ADD_PROVIDER_LOCAL=%q\n' "$ADD_PROVIDER_LOCAL"
+  printf 'export ADD_PROVIDER_FREE_TIER=%q\n' "$ADD_PROVIDER_FREE_TIER"
   printf 'export ADD_PROVIDER_TEMPLATE=%q\n' "$TPL_JSON"
   printf 'export SUBST_ACCOUNT_ID=%q SUBST_GATEWAY_ID=%q\n' "${SUBST_ACCOUNT_ID:-}" "${SUBST_GATEWAY_ID:-}"
   echo 'T="$(mktemp -d)"; trap '"'"'rm -rf "$T"'"'"' EXIT'
