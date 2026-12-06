@@ -4666,7 +4666,8 @@ The wizard currently offers ready-made templates for these providers:
 | Google Gemini (via OpenAI-compat endpoint) | `google`                | `https://generativelanguage.googleapis.com/v1beta/openai`                      |
 | Cerebras                                   | `cerebras`              | `https://api.cerebras.ai/v1`                                                   |
 | SambaNova Cloud                            | `sambanova`             | `https://api.sambanova.ai/v1`                                                  |
-| Mistral AI                                 | `mistral`               | `https://api.mistral.ai/v1`                                                    |
+| Mistral AI (paid API)                      | `mistral`               | `https://api.mistral.ai/v1`                                                    |
+| LongCat API Platform                       | `longcat`              | `https://api.longcat.chat/openai/v1`                                             |
 | Groq                                       | `groq`                  | `https://api.groq.com/openai/v1`                                               |
 | Together AI                                | `together`              | `https://api.together.xyz/v1`                                                  |
 | Fireworks AI                               | `fireworks`             | `https://api.fireworks.ai/inference/v1`                                        |
@@ -4702,13 +4703,13 @@ The wizard currently offers ready-made templates for these providers:
 | OpenCode Console (formerly Zen)            | `opencode-console`      | `https://opencode.ai/inference/openai/v1`                                      |
 | Scaleway Generative APIs                   | `scaleway`              | `https://api.scaleway.ai/v1`                                                   |
 | OVHcloud AI Endpoints                      | `ovhcloud`              | `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1`                             |
-| Pollinations (free, no key)                | `pollinations`          | `https://text.pollinations.ai/openai`                                          |
+| Pollinations Classic (opt-in free routing) | `pollinations`          | `https://text.pollinations.ai/v1`                                          |
 | Nebius AI Studio                           | `nebius`                | `https://api.studio.nebius.com/v1`                                             |
 | Novita AI                                  | `novita`                | `https://api.novita.ai/v3/openai`                                              |
 | Hyperbolic                                 | `hyperbolic`            | `https://api.hyperbolic.xyz/v1`                                                |
 | DeepInfra                                  | `deepinfra`             | `https://api.deepinfra.com/v1/openai`                                          |
 | GMI Cloud                                  | `gmi`                   | `https://api.gmi-serving.com/v1`                                               |
-| LLM7 (free, no key)                        | `llm7`                  | `https://api.llm7.io/v1`                                                       |
+| LLM7 (paid / free tier unverified)         | `llm7`                  | `https://api.llm7.io/v1`                                                       |
 | Chutes AI                                  | `chutes`                | `https://llm.chutes.ai/v1`                                                     |
 | Meta Llama API                             | `meta-llama`            | `https://api.llama.com/compat/v1`                                              |
 | Meta Muse (Meta Model API)                 | `meta-muse`             | `https://api.meta.ai/v1` (Responses by default; `"protocol": "openai"` also works) |
@@ -4717,11 +4718,53 @@ The wizard currently offers ready-made templates for these providers:
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
 
+### LongCat and the conditional free tiers
+
+Add **LongCat API Platform** in the setup wizard or with
+`scripts/add_provider.sh`. Use a key from the platform, or set
+`LONGCAT_API_KEY` in the proxy's environment and enter the literal
+`${LONGCAT_API_KEY}` reference. The direct provider routes
+`longcat/LongCat-2.5` via OpenAI-compatible Chat Completions. LongCat also
+documents `/openai/v1/responses` and `/anthropic/v1/messages`. The model
+supports text, images, tools, and reasoning with a 1,048,576-token context
+and a maximum of 262,144 generated tokens. Direct access is separate from
+the LongCat models served by Nous. The platform publishes paid rates for
+LongCat-2.5 and no verified recurring free quota. The Flash model IDs are
+retired. [API documentation](https://longcat.chat/platform/docs/APIDocs.html) ·
+[Model limits](https://longcat.chat/platform/docs/api/model-params) ·
+[Pricing](https://longcat.chat/platform/docs/pricing/longcat-2.5) ·
+[Model lifecycle](https://longcat.chat/platform/docs/ChangeLog.html)
+
+- **SambaNova.** Only `gpt-oss-120b` and `gemma-4-31B-it` are eligible on an
+  account with no payment method linked. Each has 20 requests per minute, 20
+  requests per day, and 200,000 tokens per day. Set `free_tier_enabled` to
+  `true` for that account. With a payment method linked, leave it disabled.
+  The paid Developer Tier allows 60 requests per minute and 12,000 per day.
+  [SambaNova rate limits](https://docs.sambanova.ai/docs/en/models/rate-limits)
+- **Mistral and LLM7.** Mistral's Free mode does not include API requests.
+  LLM7's catalog lists usage-based pricing. Both stay out of free routing.
+  [Mistral usage limits](https://docs.mistral.ai/admin/billing-usage/usage-limits/) ·
+  [LLM7 model catalog](https://api.llm7.io/v1/models)
+- **Pollinations Classic.** Its single anonymous text model is
+  `openai-fast` (GPT-6 Luna). Per IP, it allows one active request, at least
+  45 seconds between requests, and 100 replies per day resetting at
+  00:00 UTC. Prompts are capped at 16,000 characters and replies at 1,500
+  tokens. The proxy uses a conservative one-request-per-minute routing
+  budget. Set `free_tier_enabled` to `true` to use this limited fallback in
+  the free pool. [Classic API limits](https://github.com/pollinations/pollinations/blob/master/APIDOCS.md)
+
+Existing users can run `bash scripts/update-free-tiers-longcat.sh` to update
+both llmproxy and pi-openai-compat. The script validates both files, creates
+timestamped backups beside them, and reads the LongCat key through a hidden
+terminal prompt. It accepts `--llmproxy-config` and `--pioc-config` path
+overrides. Review `--help` before running it against non-default paths.
+
 > **API keys.** Most providers in this table require an API key, and the setup
 > wizard displays a hint showing where to obtain each one. The exceptions are
-> **Pollinations**, **LLM7**, and **OVHcloud AI Endpoints**, which serve an
-> anonymous tier — leave the key blank (OVHcloud accepts an optional key for
-> higher limits). **Anthropic** and **Google Gemini (native)** are not
+> **Pollinations Classic** and **OVHcloud AI Endpoints**, which have anonymous
+> access. OVHcloud accepts an optional key for higher limits. LLM7's template
+> accepts a blank key, but its model catalog lists usage-based billing.
+> **Anthropic** and **Google Gemini (native)** are not
 > OpenAI-compatible; their templates set `protocol` so llmproxy translates to
 > the upstream Messages / generateContent API. **Docker Model Runner** is local:
 > the wizard asks for its base URL (Enter keeps the localhost default) and an
