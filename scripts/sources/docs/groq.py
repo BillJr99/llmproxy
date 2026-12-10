@@ -10,6 +10,12 @@ Page structure (as of mid-2025):
 
 Every model listed on this page is part of the free plan, so all rows are
 emitted as is_free=True. Limit values use K/M suffixes (e.g. "7K", "1.2K").
+
+From 2026-12-14 Groq's Free plan allows at most 10 requests per minute and
+100 requests per day per model, while the public table still shows higher
+numbers for most models. Scraped request limits are therefore capped at those
+values, so a sweep cannot raise the shipped defaults back above the Free plan.
+Token limits are passed through unchanged.
 """
 
 from __future__ import annotations
@@ -23,6 +29,14 @@ URL = "https://console.groq.com/docs/rate-limits"
 
 # Matches the first table's first cell when it announces free-plan limits.
 _FREE_PLAN_RE = re.compile(r"free\s+plan", re.IGNORECASE)
+
+# Groq Free plan per-model request caps, effective 2026-12-14.
+FREE_RPM_CAP = 10
+FREE_RPD_CAP = 100
+
+
+def _cap(value: int | None, cap: int) -> int | None:
+    return min(value, cap) if value is not None else None
 
 
 class GroqDocs(DocsScraperBase):
@@ -70,8 +84,8 @@ class GroqDocs(DocsScraperBase):
                 idx = next((i for i, h in enumerate(headers) if name in h), default)
                 return cells[idx] if idx < len(cells) else None
 
-            rpm = _parse_k(_col("RPM", 1))
-            rpd = _parse_k(_col("RPD", 2))
+            rpm = _cap(_parse_k(_col("RPM", 1)), FREE_RPM_CAP)
+            rpd = _cap(_parse_k(_col("RPD", 2)), FREE_RPD_CAP)
             tpm = _parse_k(_col("TPM", 3))
             tpd = _parse_k(_col("TPD", 4))
 
