@@ -4668,6 +4668,7 @@ The wizard currently offers ready-made templates for these providers:
 | SambaNova Cloud                            | `sambanova`             | `https://api.sambanova.ai/v1`                                                  |
 | Mistral AI (paid API)                      | `mistral`               | `https://api.mistral.ai/v1`                                                    |
 | LongCat API Platform                       | `longcat`              | `https://api.longcat.chat/openai/v1`                                             |
+| JetBrains Junie (Ingrazzio gateway)        | `junie`                 | `https://ingrazzio-cloud-prod.labs.jb.gg/llm/openai/v1`                        |
 | Groq                                       | `groq`                  | `https://api.groq.com/openai/v1`                                               |
 | Together AI                                | `together`              | `https://api.together.xyz/v1`                                                  |
 | Fireworks AI                               | `fireworks`             | `https://api.fireworks.ai/inference/v1`                                        |
@@ -4717,6 +4718,16 @@ The wizard currently offers ready-made templates for these providers:
 | Google Gemini (native generateContent)     | `gemini`                | `https://generativelanguage.googleapis.com/v1beta`                             |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**Junie (JetBrains).** `junie` reaches the Ingrazzio gateway that Junie itself uses
+([custom proxies](https://junie.jetbrains.com/docs/custom-proxies.html)). It is a paid credit
+pool, so it is never in a free group: call it only by explicit id, for example `junie/gpt-5-2025-08-07`.
+The key is your Junie API token, sent as `Authorization: Bearer <token>` (put it in
+`providers.junie.api_key`, or `${JUNIE_API_KEY}`). JetBrains documents the host and the auth header
+but not the request schema, and every path answers 401 without a key, so the default path
+`/llm/openai/v1` (OpenAI chat completions, as described by community reverse engineering) is
+unverified. If it fails, change `base_url` in the provider block to the host root or `/v1`. Models
+come from `/models` if the gateway serves it; otherwise set `model_filter` to the ids you have.
 
 ### LongCat and the conditional free tiers
 

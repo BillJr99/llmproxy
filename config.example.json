@@ -366,6 +366,16 @@
       "api_key": "",
       "model_filter": null
     },
+    "junie": {
+      "_note": "Paid Junie credit pool (JetBrains AI subscription), never a free pool: route only by explicit id such as junie/<model>. JetBrains documents the host (https://junie.jetbrains.com/docs/custom-proxies.html) and Bearer auth, but not the request schema. The /llm/openai/v1 path is community-documented (Haehnchen/playground-garbage-collector) and unverified; every path on the host answers 401 without a key. If it does not work, edit base_url in the provider block (host root, /v1, or /llm/openai/v1). protocol 'anthropic' with /llm/anthropic/v1 reaches Claude models only if the gateway accepts a Bearer key there.",
+      "base_url": "https://ingrazzio-cloud-prod.labs.jb.gg/llm/openai/v1",
+      "api_key": "...",
+      "model_filter": [
+        "gpt-5-2025-08-07",
+        "gpt-4.1-mini-2025-04-14",
+        "gpt-4o-2024-08-06"
+      ]
+    },
     "ollama": {
       "base_url": "http://localhost:11434/v1",
       "api_key": "ollama",
