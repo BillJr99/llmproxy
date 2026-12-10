@@ -793,7 +793,7 @@ and not tagged `"local": true`; see [Tagging a provider as local](#tagging-a-pro
 and **not** opted out via `expose_to_virtual_models: false`. Each variant appears
 in `GET /v1/models` only when the provider actually has a backing model for that
 dimension. `llmproxy/<provider>__free` uses the same capacity-aware load
-balancing and usage tracking as `llmproxy/free`. The `llmproxy/...` slash form and three-part slash input forms are also accepted.
+balancing and usage tracking as `llmproxy/free`. A per-provider virtual only ever lists that provider's own models as its pool, but it is not a hard pin: once every one of them has failed or is cooling down (for example Groq Free's request caps), the [fallback tail](#virtual-models) continues through the rest of the free tier, so a reply can come from another provider. Use the model's real id (for example `groq__openai/gpt-oss-120b`) to get no fallback. The `llmproxy/...` slash form and three-part slash input forms are also accepted.
 
 > **Precedence / naming note:** existing global virtual names always take
 > precedence. If you name a provider exactly `free`, `local`, `deep`, `standard`,
