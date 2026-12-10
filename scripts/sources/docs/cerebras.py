@@ -8,6 +8,15 @@ Page structure (as of mid-2025):
   corresponds to the free tier; the second has higher limits (RPM=1K+) for
   paid tiers. Neither table contains the word "free" — we identify the free
   tier by taking the first table under the "Limits by Tier" heading.
+
+Page structure (as of 2026-12-10):
+  The first table now sits under a "Free Trial" tab, and the FAQ says the
+  Free Trial is a one-time $5 credit that expires after 30 days, with no
+  tier that renews. When the text before the first table names the Free
+  Trial, its models get high-confidence negative evidence (is_free=False)
+  so the updater drops them from believed_free instead of adding them.
+  Footnote markers (<sup>) are removed so "qwen-3.8-27b<sup>1</sup>" parses
+  as "qwen-3.8-27b".
 """
 
 from __future__ import annotations
@@ -37,6 +46,7 @@ class CerebrasDocs(DocsScraperBase):
                 break
 
         free_table = None
+        trial_only = False
         if tier_heading is not None:
             # Walk forward siblings of the heading's parent until we hit a table.
             for elem in tier_heading.next_elements:
@@ -44,6 +54,8 @@ class CerebrasDocs(DocsScraperBase):
                 if name == "table":
                     free_table = elem
                     break
+                if name is None and "free trial" in str(elem).lower():
+                    trial_only = True
                 # Stop if we reach a new major section heading.
                 if name in ("h1", "h2") and elem is not tier_heading:
                     break
@@ -65,6 +77,8 @@ class CerebrasDocs(DocsScraperBase):
         if free_table is None:
             return out
 
+        for sup in free_table.find_all("sup"):
+            sup.decompose()
         for row in free_table.find_all("tr"):
             cells = [td.get_text(strip=True) for td in row.find_all(["td", "th"])]
             if not cells or not cells[0]:
@@ -81,6 +95,7 @@ class CerebrasDocs(DocsScraperBase):
                 model=model,
                 source=self.name,
                 url=self.url,
-                is_free=True,
+                is_free=not trial_only,
+                notes="Free Trial credit only, not a recurring free tier" if trial_only else "",
             ))
         return out
