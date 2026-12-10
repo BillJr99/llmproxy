@@ -4741,6 +4741,14 @@ retired. [API documentation](https://longcat.chat/platform/docs/APIDocs.html) ·
   `true` for that account. With a payment method linked, leave it disabled.
   The paid Developer Tier allows 60 requests per minute and 12,000 per day.
   [SambaNova rate limits](https://docs.sambanova.ai/docs/en/models/rate-limits)
+- **Cerebras.** Cerebras has no recurring free tier. A new account gets a
+  one-time $5 Free Trial credit after adding a verified payment method, and
+  the credit expires 30 days after it is granted. After that the account
+  moves to the paid Developer (Pay as You Go) tier. The template stays
+  available for paid use, but Cerebras models never enter free routing, and
+  the docs scraper reports the Free Trial table as not free (checked
+  2026-12-10). [Cerebras rate limits](https://inference-docs.cerebras.ai/support/rate-limits) ·
+  [Cerebras pricing](https://www.cerebras.ai/pricing)
 - **Mistral and LLM7.** Mistral's Free mode does not include API requests.
   LLM7's catalog lists usage-based pricing. Both stay out of free routing.
   [Mistral usage limits](https://docs.mistral.ai/admin/billing-usage/usage-limits/) ·
@@ -4784,7 +4792,9 @@ overrides. Review `--help` before running it against non-default paths.
 > nothing, so no candidates enter the rotation — but you can remove it, along
 > with any `github/`-prefixed entries under `believed_free`, `model_reasoning`,
 > `model_capabilities` and `free_limits`, to stop the recurring
-> `/models` fetch warning in the log.
+> `/models` fetch warning in the log. GitHub confirmed the retirement on
+> 9 August 2026 (checked again 2026-12-10):
+> [GitHub Models is now retired](https://github.blog/changelog/2026-08-09-github-models-is-now-retired/).
 
 Any OpenAI-compatible provider can also be added manually via the "Add / edit a
 provider (manual)" menu option.
