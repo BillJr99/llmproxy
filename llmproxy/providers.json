@@ -4448,6 +4448,7 @@
         "groq/meta-llama/llama-prompt-guard-2-22m",
         "groq/meta-llama/llama-prompt-guard-2-86m",
         "groq/mixtral-8x7b-32768",
+        "groq/openai/gpt-oss-120b",
         "groq/openai/gpt-oss-20b",
         "groq/openai/gpt-oss-safeguard-20b",
         "groq/qwen/qwen3.6-27b",
@@ -4559,6 +4560,12 @@
           "requests_per_day": 14400,
           "tokens_per_minute": null,
           "tokens_per_day": null
+        },
+        "groq/openai/gpt-oss-120b": {
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
+          "tokens_per_minute": 8000,
+          "tokens_per_day": 200000
         },
         "groq/openai/gpt-oss-20b": {
           "requests_per_minute": 10,
