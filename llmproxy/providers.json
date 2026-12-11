@@ -4694,8 +4694,8 @@
           "tokens_per_day": 500000
         },
         "groq/meta-llama/llama-prompt-guard-2-86m": {
-          "requests_per_minute": 30,
-          "requests_per_day": 14400,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": 15000,
           "tokens_per_day": 500000
         },
@@ -4712,14 +4712,14 @@
           "tokens_per_day": 200000
         },
         "groq/openai/gpt-oss-20b": {
-          "requests_per_minute": 30,
-          "requests_per_day": 1000,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": 8000,
           "tokens_per_day": 200000
         },
         "groq/openai/gpt-oss-safeguard-20b": {
-          "requests_per_minute": 30,
-          "requests_per_day": 1000,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": 8000,
           "tokens_per_day": 200000
         },
@@ -4730,20 +4730,20 @@
           "tokens_per_day": 200000
         },
         "groq/qwen/qwen3.8-27b": {
-          "requests_per_minute": 30,
-          "requests_per_day": 1000,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": 8000,
           "tokens_per_day": 200000
         },
         "groq/whisper-large-v3": {
-          "requests_per_minute": 20,
-          "requests_per_day": 2000,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": null,
           "tokens_per_day": null
         },
         "groq/whisper-large-v3-turbo": {
-          "requests_per_minute": 20,
-          "requests_per_day": 2000,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": null,
           "tokens_per_day": null
         }
