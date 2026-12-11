@@ -318,7 +318,7 @@ def test_review_overrides_file_is_loaded():
     import json as _json
     raw = _json.loads(REVIEW_OVERRIDES_PATH.read_text())
     for table in ("cost_observations_needing_corroboration",
-                  "required_capabilities", "retired_models"):
+                  "required_capabilities", "retired_models", "pinned_fields"):
         assert table in raw, f"review_overrides.json lost its {table!r} table"
         assert _OVERRIDES[table] == raw[table]
     assert any(raw[t] for t in raw if not t.startswith("_")), \
@@ -452,3 +452,26 @@ def test_every_model_reasoning_id_is_prefixed_by_its_provider(pkey):
         assert mid.startswith(f"{pkey}/"), (
             f"{pkey}.model_reasoning key {mid!r} should start with {pkey!r}/"
         )
+
+
+def test_pinned_fields_undo_a_source_that_lists_cerebras_and_groq_caps_as_free():
+    """A refresh must not reintroduce Cerebras as a free pool or Groq caps above
+    the Free plan (tests/test_cerebras_catalog.py, tests/test_groq_free_caps.py)."""
+    groq_22m = "groq/meta-llama/llama-prompt-guard-2-22m"
+    sidecar = {"providers": {
+        "cerebras": {"believed_free": ["cerebras/llama3.1-8b"],
+                     "free_limits": {"cerebras/llama3.1-8b": {"requests_per_minute": 30}}},
+        "groq": {"free_limits": {groq_22m: {"requests_per_minute": 30, "requests_per_day": 14400,
+                                            "tokens_per_minute": 15000, "tokens_per_day": 500000},
+                                 "groq/other": {"requests_per_minute": 5}}},
+    }}
+
+    report = apply_review_overrides(sidecar)
+
+    assert sidecar["providers"]["cerebras"] == {"believed_free": [], "free_limits": {}}
+    limits = sidecar["providers"]["groq"]["free_limits"]
+    assert limits[groq_22m]["requests_per_minute"] == 10
+    assert limits[groq_22m]["requests_per_day"] == 100
+    assert limits["groq/other"] == {"requests_per_minute": 5}
+    assert report["pinned"]["cerebras"] and report["pinned"]["groq"]
+    assert not any(apply_review_overrides(sidecar).values())

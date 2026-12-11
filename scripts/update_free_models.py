@@ -570,7 +570,7 @@ def load_review_overrides(path: Path | None = None) -> dict:
     still catches whatever slips through.
     """
     empty = {"cost_observations_needing_corroboration": {}, "required_capabilities": {},
-             "retired_models": {}}
+             "retired_models": {}, "pinned_fields": {}}
     try:
         data = json.loads(Path(path or REVIEW_OVERRIDES_PATH).read_text())
         if not isinstance(data, dict):
@@ -595,12 +595,17 @@ def apply_review_overrides(sidecar: dict, overrides: dict | None = None) -> dict
     * Retired model IDs are removed from all model metadata, even when a
       stale source still lists them. IDs are provider-qualified.
 
-    Returns per-provider reports under ``held_back``, ``restored``, and
-    ``retired``; each is empty when nothing needed correcting.
+    * Pinned fields are written back over whatever a source reported. A
+      non-empty dict merges per key; anything else (a list, or an empty dict)
+      replaces the field. This holds policy facts such as "Cerebras has no
+      free pool" and the Groq Free plan caps.
+
+    Returns per-provider reports under ``held_back``, ``restored``,
+    ``retired``, and ``pinned``; each is empty when nothing needed correcting.
     """
     if overrides is None:
         overrides = load_review_overrides()
-    report: dict = {"held_back": {}, "restored": {}, "retired": {}}
+    report: dict = {"held_back": {}, "restored": {}, "retired": {}, "pinned": {}}
     providers = sidecar.get("providers")
     if not isinstance(providers, dict):
         return report
@@ -660,6 +665,20 @@ def apply_review_overrides(sidecar: dict, overrides: dict | None = None) -> dict
             if missing:
                 caps[mid] = sorted(set(current) | set(missing))
                 report["restored"].setdefault(pkey, {})[mid] = missing
+
+    for pkey, pinned in (overrides.get("pinned_fields") or {}).items():
+        entry = providers.get(pkey)
+        if not isinstance(entry, dict) or not isinstance(pinned, dict):
+            continue
+        for field, value in pinned.items():
+            if isinstance(value, dict) and value and isinstance(entry.get(field), dict):
+                changed = [k for k, v in value.items() if entry[field].get(k) != v]
+                entry[field].update(value)
+            else:
+                changed = [field] if entry.get(field) != value else []
+                entry[field] = value
+            if changed:
+                report["pinned"].setdefault(pkey, {})[field] = sorted(changed)
     return report
 
 
