@@ -4439,13 +4439,7 @@
       "base_url": "https://api.cerebras.ai/v1",
       "key_required": true,
       "key_hint": "Get your API key at cloud.cerebras.ai. Cerebras has no recurring free tier: new accounts get a one-time $5 trial credit that expires after 30 days and needs a payment method.",
-      "believed_free": [
-        "cerebras/gemma-4-31b1",
-        "cerebras/gpt-oss-120b",
-        "cerebras/llama3.1-8b",
-        "cerebras/qwen-3-235b-a22b-instruct-2507",
-        "cerebras/qwen-3.8-27b1"
-      ],
+      "believed_free": [],
       "model_reasoning": {
         "cerebras/gpt-oss-120b": "deep",
         "cerebras/llama3.1-8b": "exploratory",
@@ -4469,20 +4463,7 @@
           "tools"
         ]
       },
-      "free_limits": {
-        "cerebras/llama3.1-8b": {
-          "requests_per_minute": 30,
-          "requests_per_day": null,
-          "tokens_per_minute": 60000,
-          "tokens_per_day": 1000000
-        },
-        "cerebras/qwen-3-235b-a22b-instruct-2507": {
-          "requests_per_minute": 30,
-          "requests_per_day": null,
-          "tokens_per_minute": 60000,
-          "tokens_per_day": 1000000
-        }
-      },
+      "free_limits": {},
       "_note": "Free Trial only (checked 2026-12-10 at https://inference-docs.cerebras.ai/support/rate-limits): $5 in credits that expire 30 days after they are granted, then paid Developer tier. Not a free pool."
     },
     "sambanova": {
@@ -4707,8 +4688,8 @@
           "tokens_per_day": 1000000
         },
         "groq/meta-llama/llama-prompt-guard-2-22m": {
-          "requests_per_minute": 30,
-          "requests_per_day": 14400,
+          "requests_per_minute": 10,
+          "requests_per_day": 100,
           "tokens_per_minute": 15000,
           "tokens_per_day": 500000
         },
