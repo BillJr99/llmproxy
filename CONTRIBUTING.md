@@ -22,12 +22,15 @@ fast subset of CI:
   `config.example.json` or `scripts/update_free_models.py` changed
 
 It prints one line: `PRECHECK OK` or `PRECHECK FAIL` with the first error.
-A run takes one to two minutes. Fix every failure before you hand the lane
+A run takes a few minutes, mostly the container start and the dependency
+install. Fix every failure before you hand the lane
 in. The precheck does not replace the gate.
 
 ### Gate
 
-The gate is the full CI workflow, `.github/workflows/ci.yml`. It runs on every
+The gate is the full CI workflow, `.github/workflows/ci.yml`. The other two
+workflows, `docker-publish.yml` and `update-providers.yml`, publish the image
+and refresh provider data; they are not part of the gate. The gate runs on every
 push to a pull request. It runs the whole pytest suite with coverage, ruff,
 `bash -n test.sh`, and the `config.example.json` drift check. A lane is GREEN
 only when every job in that workflow passes on the lane's latest commit.

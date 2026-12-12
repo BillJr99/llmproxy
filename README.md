@@ -5225,6 +5225,9 @@ immediately without a restart.  Only `host` or `port` changes require a restart.
 
 ## Tests, dev tooling, and CI
 
+For the checks a branch passes before it merges, and how it is merged, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 The repo has three distinct things named "test"-ish — each does something
 different:
 
