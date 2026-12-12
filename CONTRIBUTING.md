@@ -31,14 +31,16 @@ in. The precheck does not replace the gate.
 The gate is the full CI workflow, `.github/workflows/ci.yml`. The other two
 workflows, `docker-publish.yml` and `update-providers.yml`, publish the image
 and refresh provider data; they are not part of the gate. The gate runs on every
-push to a pull request. It runs the whole pytest suite with coverage, ruff,
-`bash -n test.sh`, and the `config.example.json` drift check. A lane is GREEN
-only when every job in that workflow passes on the lane's latest commit.
+push to a pull request and on the merge train's integration commit. It runs
+the whole pytest suite with coverage, ruff, `bash -n test.sh`, and the
+`config.example.json` drift check. Pull-request CI is advisory for a lane.
+The gate that must pass is the full run on the commit the merge train
+lands (see Merge train).
 
 ### Sharding
 
 The suite is small, so the gate runs it as one pytest job. If it grows too
-slow, split the test files across matrix jobs. The lane is then GREEN only
+slow, split the test files across matrix jobs. The gate is then GREEN only
 when every shard passes on the same commit.
 
 ### Review order
