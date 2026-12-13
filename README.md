@@ -8,6 +8,10 @@ model name.
 
 ---
 
+## About the provider templates
+
+> **About the provider list.** The providers offered in the setup wizard and the provider templates are gathered from the community as a convenience. Their inclusion is not an endorsement or a recommendation of any provider, its models, its terms or its handling of your data. Review each provider yourself before you send it a key or any prompt.
+
 ## File overview
 
 ```
