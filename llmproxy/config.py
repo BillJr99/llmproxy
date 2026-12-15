@@ -643,8 +643,8 @@ FLAGSHIP_TIER_DEFAULTS: dict = {
     "max_models": None,
     # Checkpoints no leaderboard covers yet, placed from the vendor's own
     # numbers until one does: TokenRouter reports DeepSeek V4.1 Flash 1214 at
-    # Terminal Bench 4.1 61.1 and OSWorld V2.1 83.3. A user's own `pin` list is
-    # added to these (see flagship_tier_cfg), not replaced by it.
+    # Terminal Bench 4.1 61.1 and OSWorld V2.1 83.3. Setting `pin` yourself, even to [],
+    # replaces these.
     "pin": [{"name": "deepseek/deepseek-v4.1-flash-1214-free", "percentile": 90}],
     "exclude": [],
     "sources": ["openrouter_aa", "epoch_eci", "lmarena_agent", "lmarena_text",
@@ -664,12 +664,8 @@ def flagship_tier_cfg(config: dict | None = None) -> dict:
     if isinstance(raw, dict):
         merged.update({k: v for k, v in raw.items() if v is not None
                        or k in ("max_models",)})
-    # Default pins are additive: a user who pins their own model keeps ours.
-    from .flagship import parse_pins
-    mine = raw.get("pin") if isinstance(raw, dict) and isinstance(raw.get("pin"), list) else []
-    taken = parse_pins(mine).keys()
-    merged["pin"] = [e for e in FLAGSHIP_TIER_DEFAULTS["pin"]
-                     if parse_pins([e]).keys().isdisjoint(taken)] + list(mine)
+    # A user who sets `pin` at all (even to []) owns the list; otherwise the
+    # defaults above apply, so `"pin": []` is how to opt out of them.
     return merged
 
 
