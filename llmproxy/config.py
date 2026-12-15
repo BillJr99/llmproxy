@@ -641,7 +641,11 @@ FLAGSHIP_TIER_DEFAULTS: dict = {
     # hunt further down the ranking for free models that cleared the veto.
     "require_tools": False,
     "max_models": None,
-    "pin": [],
+    # Checkpoints no leaderboard covers yet, placed from the vendor's own
+    # numbers until one does: TokenRouter reports DeepSeek V4.1 Flash 1214 at
+    # Terminal Bench 4.1 61.1 and OSWorld V2.1 83.3. A user's own `pin` list is
+    # added to these (see flagship_tier_cfg), not replaced by it.
+    "pin": [{"name": "deepseek/deepseek-v4.1-flash-1214-free", "percentile": 90}],
     "exclude": [],
     "sources": ["openrouter_aa", "epoch_eci", "lmarena_agent", "lmarena_text",
                 "lmarena_webdev"],
@@ -660,6 +664,12 @@ def flagship_tier_cfg(config: dict | None = None) -> dict:
     if isinstance(raw, dict):
         merged.update({k: v for k, v in raw.items() if v is not None
                        or k in ("max_models",)})
+    # Default pins are additive: a user who pins their own model keeps ours.
+    from .flagship import parse_pins
+    mine = raw.get("pin") if isinstance(raw, dict) and isinstance(raw.get("pin"), list) else []
+    taken = parse_pins(mine).keys()
+    merged["pin"] = [e for e in FLAGSHIP_TIER_DEFAULTS["pin"]
+                     if parse_pins([e]).keys().isdisjoint(taken)] + list(mine)
     return merged
 
 

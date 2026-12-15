@@ -242,6 +242,39 @@ def test_recent_refresh_is_throttled(server, tmp_path):
     assert server._flagship_refresh_due(FLAGSHIP_TIER_DEFAULTS, cfg) is False
 
 
+def test_provider_recovering_between_refreshes_makes_the_tier_due(server, tmp_path, monkeypatch):
+    """A provider that failed its first fetch and answers on a later rebuild
+    adds routes the persisted tier has never seen. The tier must not wait out
+    refresh_frequency_days to pick them up (llmproxy/flagship__free would
+    otherwise lack them until a redeploy or a week passes)."""
+    from llmproxy.config import FLAGSHIP_TIER_DEFAULTS, save_flagship_state
+    cfg = str(tmp_path / "recover" / "config.json")
+    (tmp_path / "recover").mkdir(parents=True, exist_ok=True)
+    # Refreshed two days ago, so by cadence alone it is NOT due.
+    save_flagship_state({"last_refresh_at": _iso(2.0), "members": ["a/b"],
+                         "model_scores": {"b": 0.9},
+                         "score_sources": server._flagship_score_sources()}, cfg)
+    monkeypatch.setattr(server, "_flagship_new_routes_pending", False)
+    providers = {"ok": {"base_url": "http://ok/v1"}, "late": {"base_url": "http://late/v1"}}
+    calls = {"late": 0}
+
+    def fake_fetch(name, pcfg, timeout):
+        if name == "late":
+            calls["late"] += 1
+            if calls["late"] == 1:
+                return []  # 401 at the first rebuild
+            return [{"id": "late__glm-free", "_route": ("late", "glm-free")}]
+        return [{"id": "ok__m", "_route": ("ok", "m")}]
+
+    monkeypatch.setattr(server, "_fetch_provider_models", fake_fetch)
+    server._rebuild_route_cache(providers, 5)          # startup warm
+    monkeypatch.setattr(server, "_flagship_new_routes_pending", False)  # tier refreshed
+    assert server._flagship_refresh_due(FLAGSHIP_TIER_DEFAULTS, cfg) is False
+    server._rebuild_route_cache(providers, 5)          # late provider now answers
+    assert ("late", "glm-free") in server._get_distinct_routes()
+    assert server._flagship_refresh_due(FLAGSHIP_TIER_DEFAULTS, cfg) is True
+
+
 def test_stale_refresh_is_due(server, tmp_path):
     from llmproxy.config import FLAGSHIP_TIER_DEFAULTS, save_flagship_state
     cfg = str(tmp_path / "stale" / "config.json")
@@ -921,3 +954,16 @@ def test_a_cache_from_the_current_scorer_honours_the_cadence(server, tmp_path):
     cfg = _state(tmp_path, last_refresh_at=_now(), members=["a/b"],
                  model_scores={"b": 0.9})
     assert server._flagship_refresh_due(FLOOR_TIER, cfg) is False
+
+
+def test_default_pin_covers_the_unscored_deepseek_1214_and_keeps_user_pins():
+    from llmproxy.config import flagship_tier_cfg
+    from llmproxy.flagship import parse_pins
+    mine = parse_pins(flagship_tier_cfg({})["pin"])
+    assert mine == {"deepseek/deepseek-v4.1-flash-1214-free": 0.9}
+    both = parse_pins(flagship_tier_cfg({"flagship_tier": {"pin": ["x/y"]}})["pin"])
+    assert set(both) == {"deepseek/deepseek-v4.1-flash-1214-free", "x/y"}
+    # A user's own placement for the same model wins; no duplicate.
+    own = flagship_tier_cfg({"flagship_tier": {"pin": [
+        {"name": "deepseek/deepseek-v4.1-flash-1214-free", "percentile": 50}]}})["pin"]
+    assert parse_pins(own) == {"deepseek/deepseek-v4.1-flash-1214-free": 0.5}
