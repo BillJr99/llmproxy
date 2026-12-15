@@ -400,7 +400,12 @@
     "min_context": 200000,
     "require_tools": false,
     "max_models": null,
-    "pin": [],
+    "pin": [
+      {
+        "name": "deepseek/deepseek-v4.1-flash-1214-free",
+        "percentile": 90
+      }
+    ],
     "exclude": [],
     "sources": [
       "openrouter_aa",
