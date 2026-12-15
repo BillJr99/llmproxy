@@ -2949,8 +2949,14 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
                 len(_model_route_cache),
             )
             return all_models
+        old_routes = set(_model_route_cache.values())
         _model_route_cache.clear()
         _model_route_cache.update(new_cache)
+        # Includes the startup warm (old_routes empty): the persisted tier may
+        # predate this process, and _flagship_refresh_due floors the cost.
+        if set(new_cache.values()) - old_routes:
+            global _flagship_new_routes_pending
+            _flagship_new_routes_pending = True
         # Swapped inside the same acquisition as the route cache: a reader must
         # never see routes from one rebuild and context from another.
         _model_context_cache.clear()
@@ -3642,6 +3648,16 @@ def _live_flagship_free_count(config: dict, config_path: str | None) -> int:
 # hour, expressed in the days unit _probe_due takes. See _flagship_refresh_due.
 _FLAGSHIP_EMPTY_RETRY_DAYS: float = 1.0 / 24.0
 _flagship_empty_retry_checked: bool = False
+# Set by _rebuild_route_cache when a rebuild adds routes the previous one did
+# not have (a provider recovered from a failed fetch, a key was fixed, or the
+# provider published a new model). The flagship tier is persisted and
+# otherwise recomputed only every refresh_frequency_days, so without this a
+# model that appears between refreshes is served by /v1/models and
+# llmproxy/free but missing from llmproxy/flagship__free until a week passes.
+_flagship_new_routes_pending: bool = False
+# Floor between recomputes triggered that way (days, as _probe_due takes), so a
+# flapping provider cannot cause a benchmark re-fetch on every rebuild.
+_FLAGSHIP_NEW_ROUTES_RETRY_DAYS: float = 1.0 / 24.0
 
 
 def _flagship_score_sources() -> list[str]:
@@ -3669,6 +3685,12 @@ def _flagship_refresh_due(tier_cfg: dict, config_path: str | None,
     except Exception:  # noqa: BLE001
         return False
     state = load_flagship_state(config_path)
+    if _flagship_new_routes_pending:
+        floor_passed, _ = _probe_due(state.get("last_refresh_at"),
+                                     _FLAGSHIP_NEW_ROUTES_RETRY_DAYS)
+        if floor_passed:
+            logger.info("[flagship] new routing targets appeared — recomputing now")
+            return True
     # A cache written before scores were persisted carries membership but no
     # ranking, and the router silently falls back to the old ordering until it
     # is rewritten. That is a schema upgrade, not a staleness question, so the
@@ -4266,6 +4288,8 @@ def _maybe_fire_flagship_refresh(
     token = _claim_job("flagship-refresh")
     if token is None:
         return
+    global _flagship_new_routes_pending
+    _flagship_new_routes_pending = False
 
     def _run() -> None:
         try:
