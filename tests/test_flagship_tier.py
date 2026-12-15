@@ -145,7 +145,7 @@ def test_no_cache_and_no_pins_means_an_empty_tier(server, tmp_path):
     empty = tmp_path / "elsewhere" / "config.json"
     empty.parent.mkdir(parents=True, exist_ok=True)
     empty.write_text("{}", encoding="utf-8")
-    assert server._get_flagship_models({"flagship_tier": {"pin": []}}, str(empty)) == set()
+    assert server._get_flagship_models({}, str(empty)) == set()
 
 
 # ── membership is cached state, policy is config ────────────────────────────
@@ -954,12 +954,3 @@ def test_a_cache_from_the_current_scorer_honours_the_cadence(server, tmp_path):
     cfg = _state(tmp_path, last_refresh_at=_now(), members=["a/b"],
                  model_scores={"b": 0.9})
     assert server._flagship_refresh_due(FLOOR_TIER, cfg) is False
-
-
-def test_default_pin_covers_the_unscored_deepseek_1214_unless_the_user_sets_pin():
-    from llmproxy.config import flagship_tier_cfg
-    from llmproxy.flagship import parse_pins
-    assert parse_pins(flagship_tier_cfg({})["pin"]) == {
-        "deepseek/deepseek-v4.1-flash-1214-free": 0.9}
-    assert flagship_tier_cfg({"flagship_tier": {"pin": []}})["pin"] == []
-    assert flagship_tier_cfg({"flagship_tier": {"pin": ["x/y"]}})["pin"] == ["x/y"]
