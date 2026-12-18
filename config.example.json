@@ -102,6 +102,31 @@
       "api_key": "...",
       "model_filter": null
     },
+    "atlara": {
+      "base_url": "https://api.atlara.ai/v1",
+      "api_key": "...",
+      "model_filter": null,
+      "models_url": "https://api.atlara.ai/v1/models?type=chat"
+    },
+    "lunomi": {
+      "_note": "example_model_filter lists the four standard chat models. The catalog also has embedding models and faster '-fast' ids at three times the price; add ids to model_filter to use them.",
+      "base_url": "https://api.lunomi.io/v1",
+      "api_key": "...",
+      "model_filter": [
+        "deepseek-v4.1-flash-uncensored",
+        "deepseek-v4.1-flash-uncensored-nothink",
+        "qwen4-35b-a3b-uncensored",
+        "qwen4-35b-a3b-uncensored-nothink"
+      ]
+    },
+    "cheaper-inference": {
+      "_note": "Paid and opt-in. Cheaper Inference (Keak AI, Inc.) is a reseller that does not name its main upstream provider, may keep request content unless zero data retention is on, and does not refund wallet balances except where the law requires it or it confirms a billing error (cheaperinference.com/legal, read 18 December 2026). The service is new: its web domain was registered on 6 July 2026. No model is enabled until you list its id in model_filter, and expose_to_virtual_models is false, so no virtual model, free group, load balancer or fallback picks it: name it directly as 'cheaper-inference/<model id>'.",
+      "base_url": "https://api.cheaperinference.com/v1",
+      "api_key": "...",
+      "model_filter": [],
+      "models_url": "https://api.cheaperinference.com/v1/models?type=text&streaming=true",
+      "expose_to_virtual_models": false
+    },
     "requesty": {
       "base_url": "https://router.requesty.ai/v1",
       "api_key": "...",
@@ -138,31 +163,6 @@
       "base_url": "https://api.tokenrouter.com/v1",
       "api_key": "sk-...",
       "model_filter": null
-    },
-    "atlara": {
-      "base_url": "https://api.atlara.ai/v1",
-      "api_key": "...",
-      "model_filter": null,
-      "models_url": "https://api.atlara.ai/v1/models?type=chat"
-    },
-    "lunomi": {
-      "_note": "example_model_filter lists the four standard chat models. The catalog also has embedding models and faster '-fast' ids at three times the price; add ids to model_filter to use them.",
-      "base_url": "https://api.lunomi.io/v1",
-      "api_key": "...",
-      "model_filter": [
-        "deepseek-v4.1-flash-uncensored",
-        "deepseek-v4.1-flash-uncensored-nothink",
-        "qwen4-35b-a3b-uncensored",
-        "qwen4-35b-a3b-uncensored-nothink"
-      ]
-    },
-    "cheaper-inference": {
-      "_note": "Paid and opt-in. Cheaper Inference (Keak AI, Inc.) is a reseller that does not name its main upstream provider, may keep request content unless zero data retention is on, and does not refund wallet balances except where the law requires it or it confirms a billing error (cheaperinference.com/legal, read 18 December 2026). The service is new: its web domain was registered on 6 July 2026. No model is enabled until you list its id in model_filter, and expose_to_virtual_models is false, so no virtual model, free group, load balancer or fallback picks it: name it directly as 'cheaper-inference/<model id>'.",
-      "base_url": "https://api.cheaperinference.com/v1",
-      "api_key": "...",
-      "model_filter": [],
-      "models_url": "https://api.cheaperinference.com/v1/models?type=text&streaming=true",
-      "expose_to_virtual_models": false
     },
     "ollama-cloud": {
       "base_url": "https://ollama.com/v1",
