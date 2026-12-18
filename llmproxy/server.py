@@ -11774,9 +11774,10 @@ def _cost_observed_providers(config: dict) -> set[str]:
 
 def _free_excluded_providers(config: dict) -> set[str]:
     excluded = _cost_observed_providers(config)
-    # These catalogs have no verified free API. Conditional tiers require the
+    # Cheaper Inference bills every call, including ids that end in "-free".
+    # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
-    excluded.update({"llm7", "longcat", "mistral"})
+    excluded.update({"cheaper-inference", "llm7", "longcat", "mistral"})
     for name in ("sambanova", "pollinations"):
         provider = get_provider(config, name) or {}
         if provider.get("free_tier_enabled") is not True:

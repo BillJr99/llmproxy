@@ -232,6 +232,17 @@ def test_from_template_carries_a_free_allowance(client, cfg_path):
     assert saved["free_allowance"] == ms["free_allowance"]
 
 
+def test_from_template_keeps_an_opt_in_provider_switched_off(client, cfg_path):
+    """Cheaper Inference: no model enabled, and out of every virtual model."""
+    resp = client.post("/admin/api/providers/from-template", json={
+        "template_key": "cheaper-inference", "name": "ci", "api_key": "k",
+    })
+    assert resp.status_code == 201
+    saved = _read_config(cfg_path)["providers"]["ci"]
+    assert saved["model_filter"] == []
+    assert saved["expose_to_virtual_models"] is False
+
+
 def test_from_template_seeds_model_filter_from_the_template(client, cfg_path):
     """GUARD: a curated model list is inert unless it reaches the config.
 

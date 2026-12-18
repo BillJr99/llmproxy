@@ -855,9 +855,10 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
             "base_url": prov["base_url"],
             "api_key": _PLACEHOLDER_KEYS.get(key, "..."),
             # Providers that cannot serve a discovery endpoint advertise models
-            # from an example_model_filter; everyone else allows all (null).
-            "model_filter": list(prov["example_model_filter"])
-            if prov.get("example_model_filter") else None,
+            # from an example_model_filter; everyone else allows all (null). An
+            # empty list is kept: it means no model is enabled by default.
+            "model_filter": None if prov.get("example_model_filter") is None
+            else list(prov["example_model_filter"]),
         }
         # Carry forward optional model-discovery overrides (non-standard /models
         # path, id field, or task filter) so the example documents the working
@@ -866,6 +867,8 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
                       "protocol", "free_allowance"):
             if prov.get(field):
                 block[field] = prov[field]
+        if prov.get("expose_to_virtual_models") is False:
+            block["expose_to_virtual_models"] = False
         # A provider offering a protocol choice shows its default (the first
         # choice), which is what the wizard writes when Enter is pressed.
         choices = prov.get("protocol_choices") or []
