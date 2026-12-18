@@ -26,6 +26,9 @@
     "cohere",
     "openrouter",
     "demonroute",
+    "atlara",
+    "lunomi",
+    "cheaper-inference",
     "requesty",
     "bai",
     "xkiro",
@@ -8293,6 +8296,48 @@
       "model_capabilities": {},
       "free_limits": {}
     },
+    "atlara": {
+      "display": "Atlara AI",
+      "base_url": "https://api.atlara.ai/v1",
+      "key_required": true,
+      "key_hint": "Create an API key at cloud.atlara.ai (docs: cloud.atlara.ai/docs). Billed per token.",
+      "models_url": "https://api.atlara.ai/v1/models?type=chat",
+      "believed_free": [],
+      "model_reasoning": {},
+      "model_capabilities": {},
+      "free_limits": {}
+    },
+    "lunomi": {
+      "display": "Lunomi",
+      "base_url": "https://api.lunomi.io/v1",
+      "key_required": true,
+      "key_hint": "Create an API key at lunomi.io/keys (docs: lunomi.io/docs). Prepaid balance.",
+      "_note": "example_model_filter lists the four standard chat models. The catalog also has embedding models and faster '-fast' ids at three times the price; add ids to model_filter to use them.",
+      "example_model_filter": [
+        "deepseek-v4.1-flash-uncensored",
+        "deepseek-v4.1-flash-uncensored-nothink",
+        "qwen4-35b-a3b-uncensored",
+        "qwen4-35b-a3b-uncensored-nothink"
+      ],
+      "believed_free": [],
+      "model_reasoning": {},
+      "model_capabilities": {},
+      "free_limits": {}
+    },
+    "cheaper-inference": {
+      "display": "Cheaper Inference (paid reseller, opt-in)",
+      "base_url": "https://api.cheaperinference.com/v1",
+      "key_required": true,
+      "key_hint": "Create a key with Run inference access at cheaperinference.com/dashboard/keys. Paid from a prepaid wallet.",
+      "_note": "Paid and opt-in. Cheaper Inference (Keak AI, Inc.) is a reseller that does not name its main upstream provider, may keep request content unless zero data retention is on, and does not refund wallet balances except where the law requires it or it confirms a billing error (cheaperinference.com/legal, read 18 December 2026). The service is new: its web domain was registered on 6 July 2026. No model is enabled until you list its id in model_filter, and expose_to_virtual_models is false, so no virtual model, free group, load balancer or fallback picks it: name it directly as 'cheaper-inference/<model id>'.",
+      "models_url": "https://api.cheaperinference.com/v1/models?type=text&streaming=true",
+      "example_model_filter": [],
+      "expose_to_virtual_models": false,
+      "believed_free": [],
+      "model_reasoning": {},
+      "model_capabilities": {},
+      "free_limits": {}
+    },
     "ollama-cloud": {
       "display": "Ollama Cloud",
       "base_url": "https://ollama.com/v1",
@@ -8365,18 +8410,20 @@
     },
     "atria-asi": {
       "display": "Atria ASI",
-      "base_url": "https://api.atria-asi.ai/v1",
+      "base_url": "https://discovery-api.intern-ai.org.cn/v1",
       "key_required": true,
-      "key_hint": "Create an API key at api.atria-asi.ai/console/keys (Google sign-in). Keys look like atr_... (docs: api.atria-asi.ai/docs)",
-      "believed_free": [
-        "atria-asi/atria-dawn-preview"
-      ],
+      "key_hint": "Create an API key in the console at discovery.intern-ai.org.cn/token-plan (setup guide: github.com/atria-asi/Atria-Dawn)",
+      "believed_free": [],
       "model_reasoning": {
         "atria-asi/atria-dawn": "deep",
         "atria-asi/Atria-Dawn-Preview": "deep",
         "atria-asi/atria-dawn-preview": "deep"
       },
       "model_capabilities": {
+        "atria-asi/atria-dawn": [
+          "reasoning",
+          "tools"
+        ],
         "atria-asi/atria-dawn-preview": [
           "reasoning",
           "tools"
@@ -32432,17 +32479,17 @@
       "_note": "Low-capacity fallback. One request at a time, at least 45 seconds apart, 100 replies per IP per day (00:00 UTC reset), 16,000 prompt characters and 1,500 output tokens. Set free_tier_enabled to true to opt into free routing."
     },
     "nebius": {
-      "display": "Nebius AI Studio",
-      "base_url": "https://api.studio.nebius.com/v1",
+      "display": "Nebius Token Factory (formerly AI Studio)",
+      "base_url": "https://api.tokenfactory.nebius.com/v1",
       "key_required": true,
-      "key_hint": "Get your API key at studio.nebius.com (free starter credits + low-cost open models)",
+      "key_hint": "Create an API key at tokenfactory.nebius.com (docs: docs.tokenfactory.nebius.com)",
       "believed_free": [],
       "model_reasoning": {},
       "free_limits": {}
     },
     "novita": {
       "display": "Novita AI",
-      "base_url": "https://api.novita.ai/v3/openai",
+      "base_url": "https://api.novita.ai/openai/v1",
       "key_required": true,
       "key_hint": "Get your API key at novita.ai (free starter credit)",
       "believed_free": [],
@@ -32451,9 +32498,9 @@
     },
     "hyperbolic": {
       "display": "Hyperbolic",
-      "base_url": "https://api.hyperbolic.xyz/v1",
+      "base_url": "https://api.hyperbolic.ai/inference/v1",
       "key_required": true,
-      "key_hint": "Get your API key at app.hyperbolic.xyz/settings (free starter credit)",
+      "key_hint": "Create an API key at app.hyperbolic.ai/settings/api-keys. Keys look like sk_live_... and need a balance of at least $5 (docs: hyperbolic.ai/docs)",
       "believed_free": [],
       "model_reasoning": {},
       "free_limits": {}

@@ -971,7 +971,7 @@ def api_provider_from_template():
     template_filter = template.get("example_model_filter")
     cfg: dict = {
         "base_url": _substitute_placeholders(template.get("base_url", ""), subs),
-        "model_filter": list(template_filter) if template_filter else None,
+        "model_filter": None if template_filter is None else list(template_filter),
     }
     api_key = (payload.get("api_key") or "").strip()
     if api_key:
@@ -998,6 +998,8 @@ def api_provider_from_template():
     # free_allowance off the provider block, not off the template sidecar.
     if template.get("free_allowance"):
         cfg["free_allowance"] = dict(template["free_allowance"])
+    if template.get("expose_to_virtual_models") is False:
+        cfg["expose_to_virtual_models"] = False
     # Optional explicit local tag. Stored only when it disagrees with what the
     # URL implies, so the default keeps following the URL.
     if "local" in payload and payload["local"] is not None:
