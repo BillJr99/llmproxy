@@ -305,11 +305,6 @@
       "api_key": "...",
       "model_filter": null
     },
-    "meta-llama": {
-      "base_url": "https://api.llama.com/compat/v1",
-      "api_key": "...",
-      "model_filter": null
-    },
     "meta-muse": {
       "_note": "Meta Model API. Per dev.meta.ai/docs/models (November 2026), the Muse Wonder, Spark and Ember chat models serve the Responses, Chat Completions and Messages APIs, so the template offers Responses (default) or OpenAI chat/completions with the same key. GET /v1/models also lists non-chat ids (muse-image-1.0, muse-voice-transcribe-1.0, sam-3.1), so example_model_filter pins the five chat models. The gateway authenticates before it routes (a made-up path also answers 401 invalid_api_key without a key), so routes and ids were not verified against a live key; model_filter also covers the case where discovery fails. Context window is 1,048,576 tokens for Wonder and Spark.",
       "base_url": "https://api.meta.ai/v1",

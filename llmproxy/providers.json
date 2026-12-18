@@ -60,7 +60,6 @@
     "gmi",
     "llm7",
     "chutes",
-    "meta-llama",
     "meta-muse",
     "anthropic",
     "gemini",
@@ -33103,15 +33102,6 @@
       "base_url": "https://llm.chutes.ai/v1",
       "key_required": true,
       "key_hint": "Get your API key at chutes.ai (free tier)",
-      "believed_free": [],
-      "model_reasoning": {},
-      "free_limits": {}
-    },
-    "meta-llama": {
-      "display": "Meta Llama API",
-      "base_url": "https://api.llama.com/compat/v1",
-      "key_required": true,
-      "key_hint": "Get your API key at llama.developer.meta.com (OpenAI-compatible preview)",
       "believed_free": [],
       "model_reasoning": {},
       "free_limits": {}

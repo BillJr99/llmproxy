@@ -4716,7 +4716,6 @@ The wizard currently offers ready-made templates for these providers:
 | GMI Cloud                                  | `gmi`                   | `https://api.gmi-serving.com/v1`                                               |
 | LLM7 (paid / free tier unverified)         | `llm7`                  | `https://api.llm7.io/v1`                                                       |
 | Chutes AI                                  | `chutes`                | `https://llm.chutes.ai/v1`                                                     |
-| Meta Llama API                             | `meta-llama`            | `https://api.llama.com/compat/v1`                                              |
 | Meta Muse (Meta Model API)                 | `meta-muse`             | `https://api.meta.ai/v1` (Responses by default; `"protocol": "openai"` also works) |
 | Anthropic (Claude, native Messages API)    | `anthropic`             | `https://api.anthropic.com/v1`                                                 |
 | Google Gemini (native generateContent)     | `gemini`                | `https://generativelanguage.googleapis.com/v1beta`                             |
@@ -4800,7 +4799,7 @@ overrides. Review `--help` before running it against non-default paths.
 > **Retired providers.** **GitHub Models** (`github`,
 > `https://models.github.ai/inference`) was retired by GitHub on 30 July 2026 and
 > has been removed from the bundled templates. Its catalog and inference
-> endpoints now return HTTP 410, and there is no drop-in replacement: GitHub
+> endpoints no longer serve models, and there is no drop-in replacement: GitHub
 > directs users to Microsoft (Azure) AI Foundry or GitHub Copilot, neither of
 > which offers an OpenAI-compatible free tier. If an existing `config.json` still
 > carries a `github` provider block, it is inert — the catalog fetch returns
@@ -4810,6 +4809,19 @@ overrides. Review `--help` before running it against non-default paths.
 > `/models` fetch warning in the log. GitHub confirmed the retirement on
 > 9 August 2026 (checked again 2026-12-10):
 > [GitHub Models is now retired](https://github.blog/changelog/2026-08-09-github-models-is-now-retired/).
+>
+> **Meta Llama API** (`meta-llama`, `https://api.llama.com/compat/v1`) was a
+> public preview that Meta ended on 6 July 2026
+> ([AIbase report of Meta's announcement](https://www.aibase.com/news/29381),
+> [promptfoo provider notes](https://www.promptfoo.dev/docs/providers/llamaApi/);
+> Meta's own developer site for it now leads to dev.meta.ai). It has been removed
+> from the bundled templates too. Llama models are still available from other
+> providers in the table, and Meta's current hosted API is the **Meta Muse**
+> entry (`meta-muse`), which needs its own key. A `meta-llama` block in an
+> existing `config.json` does not affect your other providers. Its model
+> list can no longer be fetched, so it offers only models you named in its
+> `model_filter`, and calls to those fail. Remove the block to clear both, along
+> with the `/models` warning in the log.
 
 Any OpenAI-compatible provider can also be added manually via the "Add / edit a
 provider (manual)" menu option.
