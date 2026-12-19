@@ -879,12 +879,6 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
         if prov.get("_note"):
             block = {"_note": prov["_note"], **block}
         providers_block[key] = block
-    # ollama is local-only — also a static example.
-    providers_block["ollama"] = {
-        "base_url": "http://localhost:11434/v1",
-        "api_key": _PLACEHOLDER_KEYS["ollama"],
-        "model_filter": None,
-    }
 
     note = top_note or (
         "All providers must expose an OpenAI-compatible API "

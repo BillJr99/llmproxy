@@ -1,7 +1,8 @@
-"""Atlara, Lunomi and Cheaper Inference: paid templates that never join a free pool.
+"""Atlara, Lunomi, Bambooed and Cheaper Inference: paid templates that never join a free pool.
 
-Cheaper Inference is also opt-in. Every way of adding it must leave it with no
-enabled model and out of every virtual model.
+Bambooed and Cheaper Inference are also opt-in: every way of adding them must
+leave them out of every virtual model. Cheaper Inference starts with no enabled
+model; Bambooed starts with its own five.
 """
 
 import json
@@ -17,6 +18,7 @@ REPO = Path(__file__).resolve().parent.parent
 KEY = "cheaper-inference"
 BASE_URLS = {
     "atlara": "https://api.atlara.ai/v1",
+    "bambooed": "https://bambooed.ai/v1",
     "lunomi": "https://api.lunomi.io/v1",
     KEY: "https://api.cheaperinference.com/v1",
 }
@@ -47,10 +49,28 @@ def test_cheaper_inference_is_never_free_even_when_the_id_says_so():
         assert not server._is_model_free(KEY, model, config)
 
 
-def test_cheaper_inference_is_the_only_template_hidden_from_virtual_models():
+def test_only_the_opt_in_templates_are_hidden_from_virtual_models():
     hidden = [t["key"] for t in providers.get_provider_templates()
               if t.get("expose_to_virtual_models") is False]
-    assert hidden == [KEY]
+    assert hidden == [KEY, "bambooed"]
+
+
+def test_bambooed_lists_its_models_when_cloudflare_blocks_the_catalog(monkeypatch):
+    example = json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+    entry = example["providers"]["bambooed"]
+    assert not server._provider_exposes_to_virtual_models(entry)
+    assert not server._is_model_free("bambooed", "panda-1", {"providers": {"bambooed": entry}})
+
+    def blocked(*_args, **_kwargs):
+        resp = server.requests.Response()
+        resp.status_code = 403
+        return resp
+
+    monkeypatch.setattr(server.requests, "get", blocked)
+    models, reachable, error = server._fetch_provider_models_with_status("bambooed", entry, 5)
+    assert len(models) == 5 and not reachable and "403" in error
+    caps = providers.load_data()["providers"]["bambooed"]["model_capabilities"]
+    assert caps == {"bambooed/panda-1": ["reasoning"], "bambooed/pandesign-1": ["reasoning"]}
 
 
 def test_example_config_is_opt_in():
