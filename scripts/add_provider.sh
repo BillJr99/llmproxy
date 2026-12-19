@@ -533,10 +533,6 @@ case "$TPL_KEY" in
     read -r -p "Does your SambaNova account have a payment method linked? [Y/n]: " yn
     case "${yn:-Y}" in [Nn]|[Nn][Oo]) ADD_PROVIDER_FREE_TIER=true ;; *) ADD_PROVIDER_FREE_TIER=false ;; esac
     ;;
-  pollinations)
-    read -r -p "Include Pollinations Classic in free routing? [y/N]: " yn
-    case "${yn:-N}" in [Yy]|[Yy][Ee][Ss]) ADD_PROVIDER_FREE_TIER=true ;; *) ADD_PROVIDER_FREE_TIER=false ;; esac
-    ;;
 esac
 
 # ── API key ──────────────────────────────────────────────────────────────────

@@ -585,11 +585,6 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
             default=not (existing or {}).get("free_tier_enabled", False),
         )
         cfg["free_tier_enabled"] = not has_payment
-    elif tmpl["key"] == "pollinations":
-        cfg["free_tier_enabled"] = _confirm(
-            "Include Pollinations Classic in free routing?",
-            default=(existing or {}).get("free_tier_enabled", False),
-        )
     local = _prompt_local(cfg["base_url"], existing)
     if local is not None:
         cfg["local"] = local

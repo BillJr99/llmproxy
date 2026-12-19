@@ -11778,7 +11778,9 @@ def _free_excluded_providers(config: dict) -> set[str]:
     # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
     excluded.update({"cheaper-inference", "llm7", "longcat", "mistral"})
-    for name in ("sambanova", "pollinations"):
+    # pollinations is always excluded from free routing (Classic no longer supported).
+    excluded.add("pollinations")
+    for name in ("sambanova",):
         provider = get_provider(config, name) or {}
         if provider.get("free_tier_enabled") is not True:
             excluded.add(name)
@@ -11840,7 +11842,6 @@ def _is_model_free_with(
         "gpt-oss-120b", "gemma-4-31b-it",
     }:
         return False
-    if provider_name.lower() == "pollinations" and uid != "openai-fast":
         return False
     if qualified in believed_free:
         return True

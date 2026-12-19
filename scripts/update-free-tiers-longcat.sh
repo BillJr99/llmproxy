@@ -110,7 +110,7 @@ def provider(config, name, path):
 
 
 def revise_legacy_metadata(config, path, samba_free):
-    retired = {"sambanova", "mistral", "llm7", "pollinations", "longcat"}
+    retired = {"sambanova", "mistral", "llm7", "longcat"}
 
     def keep(model):
         if not isinstance(model, str):
@@ -132,16 +132,6 @@ def revise_legacy_metadata(config, path, samba_free):
     # change the activation setting when a SambaNova provider already exists.
     if "sambanova" in config["providers"]:
         provider(config, "sambanova", path)["free_tier_enabled"] = samba_free
-    if "pollinations" in config["providers"]:
-        classic = provider(config, "pollinations", path)
-        base = classic.get("base_url")
-        if isinstance(base, str) and base.rstrip("/") == "https://text.pollinations.ai/openai":
-            classic["base_url"] = "https://text.pollinations.ai/v1"
-            if classic.get("models_url") in (None, "", "https://text.pollinations.ai/models"):
-                classic["models_url"] = "https://text.pollinations.ai/models"
-                classic["models_id_field"] = "name"
-            if classic.get("model_filter") is None:
-                classic["model_filter"] = ["openai-fast"]
 
 
 def validate_longcat_endpoint(config, field, path):
