@@ -41,6 +41,31 @@ from collections import OrderedDict
 # predates them. Merged under whatever the sidecar already defines, so on a
 # current checkout the sidecar wins and this table is inert.
 BUILTIN = OrderedDict([
+    ("atlara", {
+        "display": "Atlara AI",
+        "base_url": "https://api.atlara.ai/v1",
+        "key_required": True,
+        "key_hint": "Create an API key at cloud.atlara.ai (docs: cloud.atlara.ai/docs). Billed per token.",
+        "models_url": "https://api.atlara.ai/v1/models?type=chat",
+    }),
+    ("lunomi", {
+        "display": "Lunomi",
+        "base_url": "https://api.lunomi.io/v1",
+        "key_required": True,
+        "key_hint": "Create an API key at lunomi.io/keys (docs: lunomi.io/docs). Prepaid balance.",
+        "_note": "example_model_filter lists the four standard chat models. The catalog also has embedding models and faster '-fast' ids at three times the price; add ids to model_filter to use them.",
+        "example_model_filter": ["deepseek-v4.1-flash-uncensored", "deepseek-v4.1-flash-uncensored-nothink", "qwen4-35b-a3b-uncensored", "qwen4-35b-a3b-uncensored-nothink"],
+    }),
+    ("cheaper-inference", {
+        "display": "Cheaper Inference (paid reseller, opt-in)",
+        "base_url": "https://api.cheaperinference.com/v1",
+        "key_required": True,
+        "key_hint": "Create a key with Run inference access at cheaperinference.com/dashboard/keys. Paid from a prepaid wallet.",
+        "_note": "Paid and opt-in. Cheaper Inference (Keak AI, Inc.) is a reseller that does not name its main upstream provider, may keep request content unless zero data retention is on, and does not refund wallet balances except where the law requires it or it confirms a billing error (cheaperinference.com/legal, read 18 December 2026). The service is new: its web domain was registered on 6 July 2026. No model is enabled until you list its id in model_filter, and expose_to_virtual_models is false, so no virtual model, free group, load balancer or fallback picks it: name it directly as 'cheaper-inference/<model id>'.",
+        "models_url": "https://api.cheaperinference.com/v1/models?type=text&streaming=true",
+        "example_model_filter": [],
+        "expose_to_virtual_models": False,
+    }),
     ("longcat", {
         "display": "LongCat API Platform",
         "base_url": "https://api.longcat.chat/openai/v1",
@@ -86,9 +111,9 @@ BUILTIN = OrderedDict([
     }),
     ("atria-asi", {
         "display": "Atria ASI",
-        "base_url": "https://api.atria-asi.ai/v1",
+        "base_url": "https://discovery-api.intern-ai.org.cn/v1",
         "key_required": True,
-        "key_hint": "Create an API key at api.atria-asi.ai/console/keys (Google sign-in). Keys look like atr_... (docs: api.atria-asi.ai/docs)",
+        "key_hint": "Create an API key in the console at discovery.intern-ai.org.cn/token-plan (setup guide: github.com/atria-asi/Atria-Dawn)",
     }),
     ("kilo", {
         "display": "Kilo AI (multi-vendor gateway)",
@@ -288,6 +313,8 @@ def main():
                             value = value.replace(ph, os.environ.get(
                                 "SUBST_" + ph.strip("{}").upper(), ph))
                 entry[field] = value
+        if tpl.get("expose_to_virtual_models") is False:
+            entry["expose_to_virtual_models"] = False
 
         # Explicit "local" tag (ADD_PROVIDER_LOCAL=true/false). Written only when
         # it disagrees with what the URL implies, so the default keeps

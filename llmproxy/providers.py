@@ -60,6 +60,9 @@ _TEMPLATE_FIELDS = frozenset({
     # Same reason as free_allowance: it is only worth anything once it lands
     # on the config entry as model_filter.
     "example_model_filter",
+    # False keeps the provider out of every virtual model until the operator
+    # turns it on (a paid reseller that must be chosen, never defaulted to).
+    "expose_to_virtual_models",
     # Ask for the base URL in the wizard, offering base_url as the default, for
     # servers whose address varies by install (Docker Model Runner).
     "url_prompt",

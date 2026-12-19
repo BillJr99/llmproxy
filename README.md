@@ -4690,10 +4690,13 @@ The wizard currently offers ready-made templates for these providers:
 | TeamoRouter (LLM routing gateway)          | `teamorouter`           | `https://api.teamorouter.com/v1`                                               |
 | Token Harbor (multi-vendor gateway)        | `tokenharbor`           | `https://tokenharbor.ai/v1`                                                    |
 | TokenRouter (multi-vendor gateway)         | `tokenrouter`           | `https://api.tokenrouter.com/v1`                                               |
+| Atlara AI                                  | `atlara`                | `https://api.atlara.ai/v1`                                                     |
+| Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
+| Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
 | Ollama Cloud                               | `ollama-cloud`          | `https://ollama.com/v1`                                                        |
 | Moonshot AI (Kimi)                         | `moonshot`              | `https://api.moonshot.ai/v1`                                                   |
 | MiniMax                                    | `minimax`               | `https://api.minimax.io/v1`                                                    |
-| Atria ASI                                  | `atria-asi`             | `https://api.atria-asi.ai/v1`                                                  |
+| Atria ASI                                  | `atria-asi`             | `https://discovery-api.intern-ai.org.cn/v1`                                    |
 | Kilo AI (multi-vendor gateway)             | `kilo`                   | `https://api.kilo.ai/api/gateway`                                             |
 | ModelScope (Alibaba API-Inference)         | `modelscope`            | `https://api-inference.modelscope.cn/v1`                                       |
 | Aion Labs                                  | `aion-labs`             | `https://api.aionlabs.ai/v1`                                                   |
@@ -4709,9 +4712,9 @@ The wizard currently offers ready-made templates for these providers:
 | Scaleway Generative APIs                   | `scaleway`              | `https://api.scaleway.ai/v1`                                                   |
 | OVHcloud AI Endpoints                      | `ovhcloud`              | `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1`                             |
 | Pollinations Classic (opt-in free routing) | `pollinations`          | `https://text.pollinations.ai/v1`                                          |
-| Nebius AI Studio                           | `nebius`                | `https://api.studio.nebius.com/v1`                                             |
-| Novita AI                                  | `novita`                | `https://api.novita.ai/v3/openai`                                              |
-| Hyperbolic                                 | `hyperbolic`            | `https://api.hyperbolic.xyz/v1`                                                |
+| Nebius Token Factory (formerly AI Studio)  | `nebius`                | `https://api.tokenfactory.nebius.com/v1`                                       |
+| Novita AI                                  | `novita`                | `https://api.novita.ai/openai/v1`                                              |
+| Hyperbolic                                 | `hyperbolic`            | `https://api.hyperbolic.ai/inference/v1`                                       |
 | DeepInfra                                  | `deepinfra`             | `https://api.deepinfra.com/v1/openai`                                          |
 | GMI Cloud                                  | `gmi`                   | `https://api.gmi-serving.com/v1`                                               |
 | LLM7 (paid / free tier unverified)         | `llm7`                  | `https://api.llm7.io/v1`                                                       |
@@ -4721,6 +4724,17 @@ The wizard currently offers ready-made templates for these providers:
 | Google Gemini (native generateContent)     | `gemini`                | `https://generativelanguage.googleapis.com/v1beta`                             |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**Cheaper Inference.** `cheaper-inference` is paid and opt-in. Its operator, Keak AI, Inc., is a
+reseller that does not name its main upstream provider, may keep the content of your requests unless
+zero data retention is on, and does not refund wallet balances except where the law requires it or
+it confirms a billing error ([terms](https://www.cheaperinference.com/legal/terms),
+[privacy policy](https://www.cheaperinference.com/legal/privacy),
+[subprocessors, a draft page](https://www.cheaperinference.com/legal/subprocessors); read 18 December 2026).
+The service is new: its web domain was registered on 6 July 2026.
+Adding the template enables no models: list the ids you want in `model_filter`. The entry also sets
+`expose_to_virtual_models: false`, so no virtual model, free group, load balancer or fallback uses it.
+Call it by explicit id, for example `cheaper-inference/<model id>`.
 
 **Junie (JetBrains).** `junie` reaches the Ingrazzio gateway that Junie itself uses
 ([custom proxies](https://junie.jetbrains.com/docs/custom-proxies.html)). It is a paid credit
@@ -4822,6 +4836,15 @@ overrides. Review `--help` before running it against non-default paths.
 > list can no longer be fetched, so it offers only models you named in its
 > `model_filter`, and calls to those fail. Remove the block to clear both, along
 > with the `/models` warning in the log.
+
+> **Providers that moved.** The templates use new addresses for **Atria ASI**, **Hyperbolic**,
+> **Nebius** and **Novita AI** (checked 18 December 2026). An existing `config.json` keeps the
+> address it was saved with. Atria's old host (`api.atria-asi.ai`) and Hyperbolic's old chat API
+> (`api.hyperbolic.xyz`) are shut down, so change `base_url` to the address in the table. Both new
+> services have their own key pages, so you may need a new key. The old Nebius and Novita addresses
+> still answered on that date. Atria's new address comes from its
+> [own setup guide](https://github.com/atria-asi/Atria-Dawn); it timed out when we tried it, so we have
+> not seen it answer.
 
 Any OpenAI-compatible provider can also be added manually via the "Add / edit a
 provider (manual)" menu option.

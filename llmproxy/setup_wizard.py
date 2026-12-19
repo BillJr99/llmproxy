@@ -538,12 +538,13 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
     # synthesize from; one whose catalog carries ids that cannot
     # serve completions (Agnes AI's image and video models) would otherwise put
     # them in the rotation. Templates without a curated list still get None,
-    # which means "allow everything the catalog returns".
+    # which means "allow everything the catalog returns"; an empty list means no
+    # model is enabled until the user names one.
     template_filter = tmpl.get("example_model_filter")
     cfg = {
         "base_url": base_url.rstrip("/"),
         "api_key": api_key,
-        "model_filter": list(template_filter) if template_filter else None,
+        "model_filter": None if template_filter is None else list(template_filter),
     }
     # Carry forward optional model-discovery overrides for providers whose
     # /models endpoint lives at a non-standard path / shape (e.g. GitHub's
@@ -576,6 +577,8 @@ def _setup_from_template(providers: dict) -> tuple[str, dict] | None:
     # which is where the loadbalanced virtual looks for it.
     if tmpl.get("free_allowance"):
         cfg["free_allowance"] = dict(tmpl["free_allowance"])
+    if tmpl.get("expose_to_virtual_models") is False:
+        cfg["expose_to_virtual_models"] = (existing or {}).get("expose_to_virtual_models", False)
     if tmpl["key"] == "sambanova":
         has_payment = _confirm(
             "Does your SambaNova account have a payment method linked?",
