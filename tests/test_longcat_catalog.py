@@ -32,21 +32,29 @@ def test_conditional_provider_free_routing_fails_closed(monkeypatch):
     config["providers"]["sambanova"]["free_tier_enabled"] = True
     config["providers"]["pollinations"]["free_tier_enabled"] = True
     assert server._is_model_free("sambanova", "gpt-oss-120b", config)
-    assert server._is_model_free("pollinations", "openai-fast", config)
+    assert not server._is_model_free("pollinations", "openai-fast", config)
     assert not server._is_model_free("sambanova", "deprecated", config)
     for provider, model in [("llm7", "x:free"), ("mistral", "x:free"),
                             ("longcat", "LongCat-2.5")]:
         assert not server._is_model_free(provider, model, config)
 
 
-def test_pollinations_classic_metadata_uses_published_model():
+def test_pollinations_uses_keyed_gateway():
     entry = providers.load_data()["providers"]["pollinations"]
-    limits = entry["free_limits"]["pollinations/openai-fast"]
-    assert entry["base_url"] == "https://text.pollinations.ai/v1"
+    assert entry["base_url"] == "https://gen.pollinations.ai/v1"
+    assert entry["models_url"] == "https://gen.pollinations.ai/text/models"
     assert entry["models_id_field"] == "name"
-    assert entry["example_model_filter"] == ["openai-fast"]
-    assert limits["requests_per_day"] == 100
-    assert limits["requests_per_minute"] == 1
-    for detail in ("45 seconds", "One request at a time", "00:00 UTC",
-                   "16,000 prompt characters", "1,500 output tokens"):
-        assert detail in entry["_note"]
+    assert entry["key_required"] is True
+    assert "enter.pollinations.ai/keys" in entry["key_hint"]
+    assert "example_model_filter" not in entry
+    assert entry["believed_free"] == []
+    assert entry["model_reasoning"] == {}
+    assert entry["free_limits"] == {}
+
+
+def test_pollinations_stays_paid_despite_free_suffix_and_legacy_opt_in(monkeypatch):
+    provider = {"base_url": "https://gen.pollinations.ai/v1", "free_tier_enabled": True}
+    config = {"providers": {"pollinations": provider}}
+    monkeypatch.setattr(server, "_provider_free_headroom", lambda *_: True)
+    assert not server._is_model_free("pollinations", "example:free", config)
+    assert server._cost_tier("pollinations", "example:free", provider, config) == server._TIER_PAID
