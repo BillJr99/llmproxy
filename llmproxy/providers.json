@@ -29,6 +29,7 @@
     "atlara",
     "lunomi",
     "cheaper-inference",
+    "bambooed",
     "requesty",
     "bai",
     "xkiro",
@@ -67,6 +68,7 @@
     "anthropic",
     "gemini",
     "jetstream2",
+    "ollama",
     "docker-model-runner",
     "magnitude",
     "junie"
@@ -8322,6 +8324,32 @@
       "believed_free": [],
       "model_reasoning": {},
       "model_capabilities": {},
+      "free_limits": {}
+    },
+    "bambooed": {
+      "display": "Bambooed (Panda writing models, paid, opt-in)",
+      "base_url": "https://bambooed.ai/v1",
+      "key_required": true,
+      "key_hint": "Create an API key in your account at bambooed.ai (docs: bambooed.ai/llms.txt). Needs a paid plan or prepaid credits.",
+      "_note": "Paid and opt-in: every request needs a Bambooed plan or prepaid credits, or it answers HTTP 402. expose_to_virtual_models is false, so no virtual model, free group, load balancer or fallback picks it: name a model directly, as 'bambooed/panda-1'. The Panda models write prose; pandesign-1 returns one HTML page, thinks by default, and Bambooed suggests max_tokens 12288 for it. Context is 32K (panda-1, pandesign-1), 16K (panda-1-mini) or 8K (panda-1-nano). Cloudflare refuses API clients on some networks with a browser check (HTTP 403); example_model_filter keeps the models listed there, but requests fail until Bambooed allows that network. Source: bambooed.ai/llms.txt, read 19 December 2026.",
+      "example_model_filter": [
+        "panda-1",
+        "panda-1-mini",
+        "panda-1-nano",
+        "bambooed-auto",
+        "pandesign-1"
+      ],
+      "expose_to_virtual_models": false,
+      "believed_free": [],
+      "model_reasoning": {},
+      "model_capabilities": {
+        "bambooed/panda-1": [
+          "reasoning"
+        ],
+        "bambooed/pandesign-1": [
+          "reasoning"
+        ]
+      },
       "free_limits": {}
     },
     "cheaper-inference": {
@@ -33370,6 +33398,16 @@
           "vision"
         ]
       }
+    },
+    "ollama": {
+      "display": "Ollama (local)",
+      "base_url": "http://localhost:11434/v1",
+      "key_required": false,
+      "key_hint": "Leave blank for a default install. Enter a key only if a proxy in front of Ollama asks for one. Inside a container, use http://host.docker.internal:11434/v1.",
+      "url_prompt": true,
+      "believed_free": [],
+      "model_reasoning": {},
+      "free_limits": {}
     },
     "docker-model-runner": {
       "display": "Docker Model Runner (local)",

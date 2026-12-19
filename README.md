@@ -4693,6 +4693,7 @@ The wizard currently offers ready-made templates for these providers:
 | Atlara AI                                  | `atlara`                | `https://api.atlara.ai/v1`                                                     |
 | Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
 | Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
+| Bambooed (Panda writing models, opt-in)    | `bambooed`              | `https://bambooed.ai/v1`                                                       |
 | Ollama Cloud                               | `ollama-cloud`          | `https://ollama.com/v1`                                                        |
 | Moonshot AI (Kimi)                         | `moonshot`              | `https://api.moonshot.ai/v1`                                                   |
 | MiniMax                                    | `minimax`               | `https://api.minimax.io/v1`                                                    |
@@ -4722,8 +4723,26 @@ The wizard currently offers ready-made templates for these providers:
 | Meta Muse (Meta Model API)                 | `meta-muse`             | `https://api.meta.ai/v1` (Responses by default; `"protocol": "openai"` also works) |
 | Anthropic (Claude, native Messages API)    | `anthropic`             | `https://api.anthropic.com/v1`                                                 |
 | Google Gemini (native generateContent)     | `gemini`                | `https://generativelanguage.googleapis.com/v1beta`                             |
+| Ollama (local)                             | `ollama`                | `http://localhost:11434/v1` (editable)                                         |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**Bambooed.** `bambooed` serves the Panda writing models (`panda-1`, `panda-1-mini`, `panda-1-nano`, and
+`bambooed-auto`, which picks one of the three) and `pandesign-1`, which returns one HTML page. It is paid:
+without a plan or prepaid credits, requests answer HTTP 402 ([documentation](https://bambooed.ai/llms.txt)).
+The entry sets `expose_to_virtual_models: false`, so no virtual model, free group, load balancer or
+fallback uses it. Call it by explicit id:
+
+```bash
+curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"bambooed/panda-1","reasoning_effort":"high","messages":[{"role":"user","content":"Explain compound interest to a friend in a few lines."}]}'
+```
+
+`panda-1` and `pandesign-1` accept `reasoning_effort` (`low`, `medium`, `high`, `xhigh`, or `none` to turn
+thinking off). `panda-1` does not think unless you ask; `pandesign-1` does, and Bambooed suggests
+`max_tokens` 12288 for it. Context is 32K for those two, 16K for `panda-1-mini` and 8K for `panda-1-nano`.
+Cloudflare refuses API clients on some networks with a browser check (HTTP 403 and a "Just a moment..."
+page). The models are still listed there, but requests fail until Bambooed allows that network.
 
 **Cheaper Inference.** `cheaper-inference` is paid and opt-in. Its operator, Keak AI, Inc., is a
 reseller that does not name its main upstream provider, may keep the content of your requests unless
@@ -4805,8 +4824,8 @@ overrides. Review `--help` before running it against non-default paths.
 > optional key (Enter for none); see [Docker Model Runner](#docker-model-runner)
 > for enabling it. **Magnitude** works the same way; its key is optional on
 > the same machine and required from other devices (see [Magnitude](#magnitude)).
-> For other keyless local servers (e.g. a local Ollama
-> instance), use the manual "Add / edit a provider" option in the wizard.
+> **Ollama (local)** also asks for its base URL and an optional key.
+> For other keyless local servers, use the manual "Add / edit a provider" option in the wizard.
 
 > **Retired providers.** **GitHub Models** (`github`,
 > `https://models.github.ai/inference`) was retired by GitHub on 30 July 2026 and
