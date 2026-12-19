@@ -4711,7 +4711,7 @@ The wizard currently offers ready-made templates for these providers:
 | OpenCode Console (formerly Zen)            | `opencode-console`      | `https://opencode.ai/inference/openai/v1`                                      |
 | Scaleway Generative APIs                   | `scaleway`              | `https://api.scaleway.ai/v1`                                                   |
 | OVHcloud AI Endpoints                      | `ovhcloud`              | `https://oai.endpoints.kepler.ai.cloud.ovh.net/v1`                             |
-| Pollinations Classic (opt-in free routing) | `pollinations`          | `https://text.pollinations.ai/v1`                                          |
+| Pollinations (key required) | `pollinations`          | `https://gen.pollinations.ai/v1`                                          |
 | Nebius Token Factory (formerly AI Studio)  | `nebius`                | `https://api.tokenfactory.nebius.com/v1`                                       |
 | Novita AI                                  | `novita`                | `https://api.novita.ai/openai/v1`                                              |
 | Hyperbolic                                 | `hyperbolic`            | `https://api.hyperbolic.ai/inference/v1`                                       |
@@ -4781,13 +4781,12 @@ retired. [API documentation](https://longcat.chat/platform/docs/APIDocs.html) ·
   LLM7's catalog lists usage-based pricing. Both stay out of free routing.
   [Mistral usage limits](https://docs.mistral.ai/admin/billing-usage/usage-limits/) ·
   [LLM7 model catalog](https://api.llm7.io/v1/models)
-- **Pollinations Classic.** Its single anonymous text model is
-  `openai-fast` (GPT-6 Luna). Per IP, it allows one active request, at least
-  45 seconds between requests, and 100 replies per day resetting at
-  00:00 UTC. Prompts are capped at 16,000 characters and replies at 1,500
-  tokens. The proxy uses a conservative one-request-per-minute routing
-  budget. Set `free_tier_enabled` to `true` to use this limited fallback in
-  the free pool. [Classic API limits](https://github.com/pollinations/pollinations/blob/master/APIDOCS.md)
+- **Pollinations.** The [gateway](https://gen.pollinations.ai/v1) bills in Pollen.
+  A saved Classic configuration keeps its original address. Neither endpoint
+  participates in free routing, even if you previously enabled it. To switch,
+  get a [secret key](https://enter.pollinations.ai/keys) with the `sk_` prefix,
+  run setup again, and choose Pollinations. Use `https://gen.pollinations.ai/v1`
+  as the base URL.
 
 Existing users can run `bash scripts/update-free-tiers-longcat.sh` to update
 both llmproxy and pi-openai-compat. The script validates both files, creates
@@ -4796,9 +4795,8 @@ terminal prompt. It accepts `--llmproxy-config` and `--pioc-config` path
 overrides. Review `--help` before running it against non-default paths.
 
 > **API keys.** Most providers in this table require an API key, and the setup
-> wizard displays a hint showing where to obtain each one. The exceptions are
-> **Pollinations Classic** and **OVHcloud AI Endpoints**, which have anonymous
-> access. OVHcloud accepts an optional key for higher limits. LLM7's template
+> wizard displays a hint showing where to obtain each one. **OVHcloud AI Endpoints**
+> allows anonymous access and accepts an optional key for higher limits. LLM7's template
 > accepts a blank key, but its model catalog lists usage-based billing.
 > **Anthropic** and **Google Gemini (native)** are not
 > OpenAI-compatible; their templates set `protocol` so llmproxy translates to

@@ -286,13 +286,11 @@
       "model_filter": null
     },
     "pollinations": {
-      "_note": "Low-capacity fallback. One request at a time, at least 45 seconds apart, 100 replies per IP per day (00:00 UTC reset), 16,000 prompt characters and 1,500 output tokens. Set free_tier_enabled to true to opt into free routing.",
-      "base_url": "https://text.pollinations.ai/v1",
+      "_note": "The keyed gateway bills in Pollen. Pollinations stays out of free routing.",
+      "base_url": "https://gen.pollinations.ai/v1",
       "api_key": "...",
-      "model_filter": [
-        "openai-fast"
-      ],
-      "models_url": "https://text.pollinations.ai/models",
+      "model_filter": null,
+      "models_url": "https://gen.pollinations.ai/text/models",
       "models_id_field": "name"
     },
     "nebius": {

@@ -111,7 +111,8 @@ def test_migration_updates_both_and_reruns_without_duplicate_or_key_echo(tmp_pat
     }
     assert llm["providers"]["sambanova"]["free_tier_enabled"] is True
     assert llm["providers"]["pollinations"]["free_tier_enabled"] is False
-    assert llm["providers"]["pollinations"]["model_filter"] == ["openai-fast"]
+    assert llm["providers"]["pollinations"]["base_url"] == "https://text.pollinations.ai/openai"
+    assert "model_filter" not in llm["providers"]["pollinations"]
     assert llm["providers"]["unrelated"] == {"base_url": "https://example.invalid/v1"}
     assert llm["believed_free"] == ["unrelated/model"]
     assert llm["free_limits"] == {"unrelated/model": {}}

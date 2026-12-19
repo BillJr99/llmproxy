@@ -32447,36 +32447,16 @@
       "free_limits": {}
     },
     "pollinations": {
-      "display": "Pollinations Classic (opt-in, limited anonymous text)",
-      "base_url": "https://text.pollinations.ai/v1",
-      "key_required": false,
-      "key_hint": "No key for Classic. Anonymous limits are shared by everyone on the same IP.",
-      "believed_free": [
-        "pollinations/openai-fast"
-      ],
-      "model_reasoning": {
-        "pollinations/openai-fast": "exploratory"
-      },
-      "free_limits": {
-        "pollinations/openai-fast": {
-          "requests_per_minute": 1,
-          "requests_per_day": 100,
-          "tokens_per_minute": null,
-          "tokens_per_day": null
-        }
-      },
-      "models_url": "https://text.pollinations.ai/models",
+      "display": "Pollinations",
+      "base_url": "https://gen.pollinations.ai/v1",
+      "key_required": true,
+      "key_hint": "Get a secret key (sk_) at https://enter.pollinations.ai/keys. Publishable keys (pk_) are for clients.",
+      "models_url": "https://gen.pollinations.ai/text/models",
       "models_id_field": "name",
-      "example_model_filter": [
-        "openai-fast"
-      ],
-      "model_capabilities": {
-        "pollinations/openai-fast": [
-          "json",
-          "tools"
-        ]
-      },
-      "_note": "Low-capacity fallback. One request at a time, at least 45 seconds apart, 100 replies per IP per day (00:00 UTC reset), 16,000 prompt characters and 1,500 output tokens. Set free_tier_enabled to true to opt into free routing."
+      "believed_free": [],
+      "model_reasoning": {},
+      "free_limits": {},
+      "_note": "The keyed gateway bills in Pollen. Pollinations stays out of free routing."
     },
     "nebius": {
       "display": "Nebius Token Factory (formerly AI Studio)",
