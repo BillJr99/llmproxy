@@ -11777,13 +11777,9 @@ def _free_excluded_providers(config: dict) -> set[str]:
     # Cheaper Inference bills every call, including ids that end in "-free".
     # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
-    excluded.update({"cheaper-inference", "llm7", "longcat", "mistral"})
-    # pollinations is always excluded from free routing (Classic no longer supported).
-    excluded.add("pollinations")
-    for name in ("sambanova",):
-        provider = get_provider(config, name) or {}
-        if provider.get("free_tier_enabled") is not True:
-            excluded.add(name)
+    excluded.update({"cheaper-inference", "llm7", "longcat", "mistral", "pollinations"})
+    if (get_provider(config, "sambanova") or {}).get("free_tier_enabled") is not True:
+        excluded.add("sambanova")
     return excluded
 
 
@@ -11841,7 +11837,6 @@ def _is_model_free_with(
     if provider_name.lower() == "sambanova" and uid not in {
         "gpt-oss-120b", "gemma-4-31b-it",
     }:
-        return False
         return False
     if qualified in believed_free:
         return True
@@ -12390,9 +12385,7 @@ def _cost_tier(provider_name: str, upstream_id: str, provider_cfg: dict, config:
         return _TIER_PAID
     if _is_model_free(provider_name, upstream_id, config):
         return _TIER_FREE
-    if provider_name.lower() in _free_excluded_providers(config) | {
-        "sambanova", "pollinations",
-    }:
+    if provider_name.lower() in _free_excluded_providers(config) | {"sambanova"}:
         return _TIER_PAID
     if _provider_free_headroom(provider_name, provider_cfg):
         return _TIER_FREE
