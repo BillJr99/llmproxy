@@ -44,9 +44,7 @@
       "_note": "Direct Meituan platform, separate from Nous. LongCat-2.5 is documented with paid API billing; no recurring free quota is verified.",
       "base_url": "https://api.longcat.chat/openai/v1",
       "api_key": "...",
-      "model_filter": [
-        "LongCat-2.5"
-      ]
+      "model_filter": null
     },
     "groq": {
       "base_url": "https://api.groq.com/openai/v1",

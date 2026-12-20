@@ -80,7 +80,6 @@ BUILTIN = OrderedDict([
         "base_url": "https://api.longcat.chat/openai/v1",
         "key_required": True,
         "key_hint": "Create a key at longcat.chat/platform, or use ${LONGCAT_API_KEY}.",
-        "example_model_filter": ["LongCat-2.5"],
     }),
     ("xkiro", {
         "display": "xKiro (multi-vendor gateway)",
