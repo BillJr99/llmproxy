@@ -4527,9 +4527,6 @@
       "base_url": "https://api.longcat.chat/openai/v1",
       "key_required": true,
       "key_hint": "Create a key at longcat.chat/platform. Use ${LONGCAT_API_KEY} if the service resolves keys from its environment.",
-      "example_model_filter": [
-        "LongCat-2.5"
-      ],
       "believed_free": [],
       "model_reasoning": {
         "longcat/LongCat-2.5": "deep",

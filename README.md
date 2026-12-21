@@ -4776,8 +4776,12 @@ documents `/openai/v1/responses` and `/anthropic/v1/messages`. The model
 supports text, images, tools, and reasoning with a 1,048,576-token context
 and a maximum of 262,144 generated tokens. Direct access is separate from
 the LongCat models served by Nous. The platform publishes paid rates for
-LongCat-2.5 and no verified recurring free quota. The Flash model IDs are
-retired. [API documentation](https://longcat.chat/platform/docs/APIDocs.html) ·
+LongCat-2.5 and no verified recurring free quota. The wizard and shell installer
+set `model_filter` to `null` so new models such as `LongCat-2.6-Flash-Preview`
+appear when the account lists them. To remove an old 2.5-only restriction,
+set `model_filter` to `null` and reload the proxy. The migration script preserves
+existing filters and clears Pi’s model cache for discovery on next start.
+[API documentation](https://longcat.chat/platform/docs/APIDocs.html) ·
 [Model limits](https://longcat.chat/platform/docs/api/model-params) ·
 [Pricing](https://longcat.chat/platform/docs/pricing/longcat-2.5) ·
 [Model lifecycle](https://longcat.chat/platform/docs/ChangeLog.html)

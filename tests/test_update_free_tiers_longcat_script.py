@@ -107,7 +107,7 @@ def test_migration_updates_both_and_reruns_without_duplicate_or_key_echo(tmp_pat
     assert llm["providers"]["longcat"] == {
         "base_url": "https://api.longcat.chat/openai/v1",
         "api_key": PLACEHOLDER.decode(),
-        "model_filter": ["LongCat-2.5"],
+        "model_filter": None,
     }
     assert llm["providers"]["sambanova"]["free_tier_enabled"] is True
     assert llm["providers"]["pollinations"]["free_tier_enabled"] is False
@@ -121,12 +121,7 @@ def test_migration_updates_both_and_reruns_without_duplicate_or_key_echo(tmp_pat
         "displayName": "LongCat API Platform",
         "baseUrl": "https://api.longcat.chat/openai/v1",
         "apiKey": PLACEHOLDER.decode(),
-        "cachedModels": [{
-            "id": "LongCat-2.5",
-            "contextWindow": 1048576,
-            "maxTokens": 262144,
-            "input": ["text", "image"],
-        }],
+        "cachedModels": [],
     }
     llm_backup, = tmp_path.glob(llm_path.name + ".backup-*")
     pioc_backup, = tmp_path.glob(pioc_path.name + ".backup-*")
@@ -182,3 +177,13 @@ def test_different_longcat_host_is_not_replaced(tmp_path):
     assert llm_path.read_bytes() == llm_original
     assert pioc_path.read_bytes() == pioc_original
     assert not list(tmp_path.glob("*.backup-*"))
+
+
+def test_migration_keeps_an_explicit_longcat_filter(tmp_path):
+    llm_path = tmp_path / "proxy.json"
+    pioc_path = tmp_path / "pi.json"
+    write_json(llm_path, {"providers": {"longcat": {"model_filter": []}}})
+    write_json(pioc_path, {"providers": {}})
+    result, output = run_migration(llm_path, pioc_path, b"n")
+    assert result == 0, output
+    assert json.loads(llm_path.read_text())["providers"]["longcat"]["model_filter"] == []

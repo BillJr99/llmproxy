@@ -242,8 +242,8 @@ def main():
     longcat.update(
         base_url="https://api.longcat.chat/openai/v1",
         api_key=api_key,
-        model_filter=["LongCat-2.5"],
     )
+    longcat.setdefault("model_filter", None)
     longcat.pop("models_url", None)
     longcat.pop("models_id_field", None)
     longcat.pop("models_keep_task", None)
@@ -255,12 +255,7 @@ def main():
         displayName="LongCat API Platform",
         baseUrl="https://api.longcat.chat/openai/v1",
         apiKey=api_key,
-        cachedModels=[{
-            "id": "LongCat-2.5",
-            "contextWindow": 1048576,
-            "maxTokens": 262144,
-            "input": ["text", "image"],
-        }],
+        cachedModels=[],  # Pi fetches the catalog on session start.
     )
     pi_longcat.pop("modelsUrl", None)
 
