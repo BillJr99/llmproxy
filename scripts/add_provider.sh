@@ -75,6 +75,15 @@ BUILTIN = OrderedDict([
         "example_model_filter": ["panda-1", "panda-1-mini", "panda-1-nano", "bambooed-auto", "pandesign-1"],
         "expose_to_virtual_models": False,
     }),
+    ("hopscotch", {
+        "display": "Hopscotch Labs (paid, opt-in)",
+        "base_url": "https://api.hopscotchlabs.ai/v1",
+        "key_required": True,
+        "key_hint": "Create a paid API key at https://platform.hopscotchlabs.ai/keys.",
+        "_note": "Paid only. Use a Bearer key from https://platform.hopscotchlabs.ai/keys. The filter selects chat models from a mixed catalog. Use direct model IDs, not virtual models.",
+        "example_model_filter": ["z-ai/glm-5.3", "anthropic/claude-sonnet-5-5", "moonshot-kimi/kimi-k3.1-pro"],
+        "expose_to_virtual_models": False,
+    }),
     ("longcat", {
         "display": "LongCat API Platform",
         "base_url": "https://api.longcat.chat/openai/v1",

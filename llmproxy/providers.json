@@ -30,6 +30,7 @@
     "lunomi",
     "cheaper-inference",
     "bambooed",
+    "hopscotch",
     "requesty",
     "bai",
     "xkiro",
@@ -8318,6 +8319,23 @@
         "qwen4-35b-a3b-uncensored",
         "qwen4-35b-a3b-uncensored-nothink"
       ],
+      "believed_free": [],
+      "model_reasoning": {},
+      "model_capabilities": {},
+      "free_limits": {}
+    },
+    "hopscotch": {
+      "display": "Hopscotch Labs (paid, opt-in)",
+      "base_url": "https://api.hopscotchlabs.ai/v1",
+      "key_required": true,
+      "key_hint": "Create a paid API key at https://platform.hopscotchlabs.ai/keys.",
+      "_note": "Paid only. Use a Bearer key from https://platform.hopscotchlabs.ai/keys. The filter selects chat models from a mixed catalog. Use direct model IDs, not virtual models.",
+      "example_model_filter": [
+        "z-ai/glm-5.3",
+        "anthropic/claude-sonnet-5-5",
+        "moonshot-kimi/kimi-k3.1-pro"
+      ],
+      "expose_to_virtual_models": false,
       "believed_free": [],
       "model_reasoning": {},
       "model_capabilities": {},

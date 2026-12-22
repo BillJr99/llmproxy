@@ -1,9 +1,4 @@
-"""Atlara, Lunomi, Bambooed and Cheaper Inference: paid templates that never join a free pool.
-
-Bambooed and Cheaper Inference are also opt-in: every way of adding them must
-leave them out of every virtual model. Cheaper Inference starts with no enabled
-model; Bambooed starts with its own five.
-"""
+"""Paid templates never join a free pool. Opt-in templates also exclude virtual models."""
 
 import json
 import os
@@ -19,6 +14,7 @@ KEY = "cheaper-inference"
 BASE_URLS = {
     "atlara": "https://api.atlara.ai/v1",
     "bambooed": "https://bambooed.ai/v1",
+    "hopscotch": "https://api.hopscotchlabs.ai/v1",
     "lunomi": "https://api.lunomi.io/v1",
     KEY: "https://api.cheaperinference.com/v1",
 }
@@ -52,7 +48,31 @@ def test_cheaper_inference_is_never_free_even_when_the_id_says_so():
 def test_only_the_opt_in_templates_are_hidden_from_virtual_models():
     hidden = [t["key"] for t in providers.get_provider_templates()
               if t.get("expose_to_virtual_models") is False]
-    assert hidden == [KEY, "bambooed"]
+    assert hidden == [KEY, "bambooed", "hopscotch"]
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_hopscotch_only_registers_selected_chat_models(monkeypatch, matches):
+    allowed = ["z-ai/glm-5.3", "anthropic/claude-sonnet-5-5", "moonshot-kimi/kimi-k3.1-pro"]
+    entry = json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))["providers"]["hopscotch"]
+    assert entry["model_filter"] == _template("hopscotch")["example_model_filter"] == allowed
+    assert not server._provider_exposes_to_virtual_models(entry)
+    entry["api_key"] = "test-key"
+    expected = allowed if matches else []
+    catalog = ["other/image", "other/embedding", "z-ai/glm-5.3-fast", *expected]
+
+    def discover(url, headers, timeout):
+        assert url == "https://api.hopscotchlabs.ai/v1/models"
+        assert headers["Authorization"] == "Bearer test-key"
+        resp = server.requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps({"data": [{"id": uid} for uid in catalog]}).encode()
+        return resp
+
+    monkeypatch.setattr(server.requests, "get", discover)
+    models, reachable, error = server._fetch_provider_models_with_status("hopscotch", entry, 5)
+    assert reachable and error is None
+    assert [m["_upstream_id"] for m in models] == expected
 
 
 def test_bambooed_lists_its_models_when_cloudflare_blocks_the_catalog(monkeypatch):
