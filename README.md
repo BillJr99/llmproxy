@@ -4693,6 +4693,7 @@ The wizard currently offers ready-made templates for these providers:
 | Atlara AI                                  | `atlara`                | `https://api.atlara.ai/v1`                                                     |
 | Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
 | Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
+| Hopscotch Labs (paid, opt-in)             | `hopscotch`             | `https://api.hopscotchlabs.ai/v1`                                               |
 | Bambooed (Panda writing models, opt-in)    | `bambooed`              | `https://bambooed.ai/v1`                                                       |
 | Ollama Cloud                               | `ollama-cloud`          | `https://ollama.com/v1`                                                        |
 | Moonshot AI (Kimi)                         | `moonshot`              | `https://api.moonshot.ai/v1`                                                   |
@@ -4726,6 +4727,12 @@ The wizard currently offers ready-made templates for these providers:
 | Ollama (local)                             | `ollama`                | `http://localhost:11434/v1` (editable)                                         |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**Hopscotch Labs.** Get a [paid API key](https://platform.hopscotchlabs.ai/keys) and select
+`hopscotch` in the setup wizard. The proxy sends the key as a Bearer token. The template
+excludes Hopscotch from virtual models. For direct requests, use the ID returned by
+`/v1/models`. Discovery keeps only `z-ai/glm-5.3`, `anthropic/claude-sonnet-5-5`, and
+`moonshot-kimi/kimi-k3.1-pro`. If none match, the proxy registers nothing from the mixed catalog.
 
 **Bambooed.** `bambooed` serves the Panda writing models (`panda-1`, `panda-1-mini`, `panda-1-nano`, and
 `bambooed-auto`, which picks one of the three) and `pandesign-1`, which returns one HTML page. It is paid:
