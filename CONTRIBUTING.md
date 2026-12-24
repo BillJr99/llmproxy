@@ -39,9 +39,12 @@ lands (see Merge train).
 
 ### Sharding
 
-The suite is small, so the gate runs it as one pytest job. If it grows too
-slow, split the test files across matrix jobs. The gate is then GREEN only
-when every shard passes on the same commit.
+Pytest is split into six shards. Three slow calls in `tests/test_admin_api.py`
+run on other shards, and that file deselects them, so they are not run twice.
+The job named `test (3.12)` is the summary. The gate is GREEN only when every shard passes on the same commit
+and the number of tests run matches `pytest --collect-only`. A run of zero
+tests fails that check. Each shard prints its own coverage report, and the
+summary prints the combined report.
 
 ### Review order
 
