@@ -14448,12 +14448,17 @@ _SECRET_KEY_HINTS = ("key", "token", "secret", "password", "passwd", "credential
                      "authorization", "passphrase", "cookie", "proxy", "bearer")
 
 
-_URL_CREDENTIALS = re.compile(r"(://)([^/@:\s]+):([^/@:\s]+)@")
+# The userinfo part of a URL is whatever precedes the last "@" in the authority,
+# up to the first "/", "?" or "#". Dropping all of it, not just the ":password",
+# because in token URLs the user name IS the secret (https://TOKEN@host), and
+# only a "user:password" pair would keep the user name -- which still leaks half
+# a credential when the user name is the token.
+_URL_CREDENTIALS = re.compile(r"(://)[^/\s?#]*@")
 
 
 def _strip_url_credentials(value: str) -> str:
-    """Drop ``user:password`` from a URL, keeping the scheme and host."""
-    return _URL_CREDENTIALS.sub(r"\1\2@", value)
+    """Drop the userinfo (user and password) from a URL, keeping scheme and host."""
+    return _URL_CREDENTIALS.sub(r"\1", value)
 
 
 def _looks_secret(name: str, value=None) -> bool:

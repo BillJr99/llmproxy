@@ -546,14 +546,27 @@ def test_public_config_block_hides_a_string_proxy_url():
 
 
 def test_public_config_block_strips_url_credentials():
-    """user:password@ is dropped from any published URL, dict, list or string."""
+    """The whole userinfo part of a URL goes, not just the password.
+
+    Token URLs put the secret in the user name (``https://TOKEN@host``), so keeping
+    the name leaks it; the last ``@`` in the authority is the separator, whatever
+    extra ``@`` the password contains.
+    """
     from llmproxy import server as server_mod
 
     out = server_mod._public_config_block({
         "url": "http://u:p@h:8080/v1",
+        "upstream": "https://TOKEN:x-oauth-basic@h",
+        "mirror": "https://TOKEN@h",
+        "gateway": "http://u:p@ss@h",
+        "path": "http://h/a@b",
         "endpoints": ["http://u:p@h:8080/a", "http://plain:8080/b"],
         "nested": {"url": "http://u:p@h:8080/v1"},
     })
-    assert out["url"] == "http://u@h:8080/v1"
-    assert out["endpoints"] == ["http://u@h:8080/a", "http://plain:8080/b"]
-    assert out["nested"] == {"url": "http://u@h:8080/v1"}
+    assert out["url"] == "http://h:8080/v1"
+    assert out["upstream"] == "https://h"
+    assert out["mirror"] == "https://h"
+    assert out["gateway"] == "http://h"
+    assert out["path"] == "http://h/a@b"
+    assert out["endpoints"] == ["http://h:8080/a", "http://plain:8080/b"]
+    assert out["nested"] == {"url": "http://h:8080/v1"}
