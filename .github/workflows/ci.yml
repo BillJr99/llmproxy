@@ -46,7 +46,8 @@ jobs:
             echo "shard ${{ matrix.shard }} has no test files"
             exit 1
           fi
-          COVERAGE_FILE=.coverage \
+          # Visible name: upload-artifact@v4 skips dotfiles, so .coverage never arrives.
+          COVERAGE_FILE=coverage.data \
             pytest --cov=llmproxy --cov=scripts --cov-report=term-missing -ra \
             --junitxml=shard-results.xml "${paths[@]}"
 
@@ -64,7 +65,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pytest-cov-${{ matrix.shard }}
-          path: .coverage
+          path: coverage.data
           retention-days: 7
           if-no-files-found: error
 
@@ -114,7 +115,7 @@ jobs:
           while IFS= read -r data; do
             cp "$data" "coverage-parts/.coverage.$i"
             i=$((i + 1))
-          done < <(find coverage-files -name .coverage | sort)
+          done < <(find coverage-files -name coverage.data | sort)
           if [ "$i" -ne 3 ]; then
             echo "expected 3 coverage files, found $i"
             exit 1

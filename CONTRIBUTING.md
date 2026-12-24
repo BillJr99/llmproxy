@@ -41,8 +41,9 @@ lands (see Merge train).
 
 Pytest is split into three file shards. The job named `test (3.12)` is the
 summary. The gate is GREEN only when every shard passes on the same commit
-and the number of tests run matches `pytest --collect-only`. Each shard
-prints its own coverage report.
+and the number of tests run matches `pytest --collect-only`. A run of zero
+tests fails that check. Each shard prints its own coverage report, and the
+summary prints the combined report.
 
 ### Review order
 

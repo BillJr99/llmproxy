@@ -25,6 +25,16 @@ def test_real_tree_is_a_partition():
     assert all(groups)
 
 
+def test_pytest_file_patterns_are_both_included(tmp_path: Path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_a.py").write_text("a", encoding="utf-8")
+    (tests / "b_test.py").write_text("b", encoding="utf-8")
+    (tests / "conftest.py").write_text("c", encoding="utf-8")
+    names = sorted(path.name for path in list_test_files(tmp_path))
+    assert names == ["b_test.py", "test_a.py"]
+
+
 def test_largest_file_lands_on_the_first_empty_shard(tmp_path: Path):
     root = tmp_path
     tests = root / "tests"
@@ -78,3 +88,9 @@ def test_check_shards_rejects_a_missing_shard_a_failure_and_a_short_count(tmp_pa
         encoding="utf-8",
     )
     assert check_shards(tmp_path, 2, 5) == "ran 4 tests, collected 5"
+    assert check_shards(tmp_path, 2, 0) == "ran 4 tests, collected 0"
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    _write_junit(empty, 0, 0)
+    _write_junit(empty, 1, 0)
+    assert check_shards(empty, 2, 0) == "ran 0 tests, collected 0"

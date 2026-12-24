@@ -19,7 +19,11 @@ _COLLECTED = re.compile(r"(?m)^(\d+) tests? collected\b")
 
 def list_test_files(root: Path) -> list[Path]:
     base = root / "tests"
-    files = [p for p in base.rglob("test_*.py") if p.is_file()]
+    files = [
+        p
+        for p in base.rglob("*.py")
+        if p.is_file() and (p.name.startswith("test_") or p.name.endswith("_test.py"))
+    ]
     files.sort(key=lambda p: p.relative_to(root).as_posix())
     return files
 
@@ -74,7 +78,7 @@ def check_shards(directory: Path, shards: int, collected: int) -> str | None:
         errors += part_errors
     if failures or errors:
         return f"failures={failures} errors={errors}"
-    if tests != collected:
+    if tests == 0 or tests != collected:
         return f"ran {tests} tests, collected {collected}"
     print(f"TESTS ran={tests} collected={collected} failures=0 errors=0")
     return None
