@@ -67,6 +67,25 @@ def test_models_endpoint_registered(client):
     assert "data" in body, f"expected 'data' key in response, got keys={list(body.keys())}"
 
 
+def test_public_config_block_filters_nested_secret_names():
+    """A credential under a harmless parent name must not be published."""
+    block = {
+        "host": "0.0.0.0",
+        "auth": {"api_key": "sk-secret-value", "realm": "proxy"},
+        "proxy": {"password": "hunter2", "url": "http://p:8080"},
+        "tls": {"cert": "/etc/cert.pem"},
+    }
+    from llmproxy import server as server_mod
+    out = server_mod._public_config_block(block)
+    # The credential keys are gone and harmless siblings survive. "proxy" is a
+    # settings container here, so its harmless children are published with the
+    # credential-shaped one dropped.
+    assert out["auth"] == {"realm": "proxy"}
+    assert out["proxy"] == {"url": "http://p:8080"}
+    assert out["host"] == "0.0.0.0"
+    assert out["tls"] == {"cert": "/etc/cert.pem"}
+
+
 def test_models_rechecks_disk_before_no_providers_warning(server, monkeypatch):
     """/v1/models must re-read config from disk before declaring it empty.
 
@@ -514,3 +533,40 @@ def test_provider_hint_is_unchanged_when_providers_exist(client, server):
     """The no-providers short-circuit must not swallow the pool-shaped hints."""
     hint = server._virtual_model_hint("llmproxy__vision")
     assert "No providers are configured" not in hint
+
+
+def test_public_config_block_hides_a_string_proxy_url():
+    """A proxy given as a bare URL string is a credential, not a container."""
+    from llmproxy import server as server_mod
+
+    out = server_mod._public_config_block(
+        {"proxy": "http://user:pass@host:8080", "host": "0.0.0.0"})
+    assert "proxy" not in out
+    assert out["host"] == "0.0.0.0"
+
+
+def test_public_config_block_strips_url_credentials():
+    """The whole userinfo part of a URL goes, not just the password.
+
+    Token URLs put the secret in the user name (``https://TOKEN@host``), so keeping
+    the name leaks it; the last ``@`` in the authority is the separator, whatever
+    extra ``@`` the password contains.
+    """
+    from llmproxy import server as server_mod
+
+    out = server_mod._public_config_block({
+        "url": "http://u:p@h:8080/v1",
+        "upstream": "https://TOKEN:x-oauth-basic@h",
+        "mirror": "https://TOKEN@h",
+        "gateway": "http://u:p@ss@h",
+        "path": "http://h/a@b",
+        "endpoints": ["http://u:p@h:8080/a", "http://plain:8080/b"],
+        "nested": {"url": "http://u:p@h:8080/v1"},
+    })
+    assert out["url"] == "http://h:8080/v1"
+    assert out["upstream"] == "https://h"
+    assert out["mirror"] == "https://h"
+    assert out["gateway"] == "http://h"
+    assert out["path"] == "http://h/a@b"
+    assert out["endpoints"] == ["http://h:8080/a", "http://plain:8080/b"]
+    assert out["nested"] == {"url": "http://h:8080/v1"}

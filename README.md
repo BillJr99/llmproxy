@@ -2837,9 +2837,9 @@ one full candidate attempt always fits. `240` is a reasonable starting point.
 **The one path that spends several timeouts on a single candidate** is the token-budget
 escalation: when a model answers `200` with an empty completion truncated on `max_tokens`
 — a reasoning model that spent its whole budget thinking — llmproxy retries it with a
-larger budget rather than failing over, multiplying by 16 up to a 4096 ceiling, at most
-four times. The ceiling is reached in at most three bumps from any starting budget, so the
-worst case is four attempts on one candidate; at the default 60s candidate timeout that is
+larger budget rather than failing over, multiplying by 16 up to a 65535 ceiling, at most
+four times. The ceiling is reached in at most four bumps from any starting budget, so the
+worst case is five attempts on one candidate; at the default 60s candidate timeout that is
 a few minutes before it even considers the next model. `cycle_deadline_seconds` is what
 bounds it. Note this applies to non-streaming requests only — the streaming path fails
 over instead.

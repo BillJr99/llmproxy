@@ -265,17 +265,15 @@ _VIRTUAL_RETRY_BACKOFF: float = 0.5
 # Factor 16 rather than a gentler ramp because the models that hit this are
 # reasoning models: one starved at 8 tokens is starved at 32 and at 128 too, so
 # the intermediate rungs are pure waste — three full round trips to learn what
-# the first one already implied. Sixteen reaches the ceiling in at most three
-# bumps from any starting budget (8 -> 128 -> 2048 -> 4096; from 256, one), so
-# the fourth retry is margin for an unusually small budget rather than a step
-# that normally fires: _bumped_budget returns None at the ceiling and the loop
-# exits without spending a call.
+# the first one already implied. Sixteen reaches the ceiling in at most four
+# bumps from any starting budget (8 -> 128 -> 2048 -> 32768 -> 65535), so a
+# later retry is margin for an unusually small budget rather than a step that
+# normally fires: _bumped_budget returns None at the ceiling and the loop exits
+# without spending a call.
 #
-# The ceiling stays 4096 deliberately. Nothing in llmproxy knows any model's
-# real maximum output, so a higher ceiling risks asking for more than the model
-# allows — and a provider answers that with a 400, which turns a recoverable
-# empty completion into a hard failure. Raising it would need per-model output
-# caps first.
+# The ceiling is high on purpose, and is clamped per model below: nothing in
+# llmproxy knows a model's real maximum output, so a model whose context window
+# is known never gets a budget past it. An unknown window is left alone.
 _BUDGET_BUMP_FACTOR: int = 16
 _BUDGET_BUMP_CEILING: int = 65535
 _BUDGET_BUMP_MAX_RETRIES: int = 4
@@ -1561,7 +1559,9 @@ _DEFAULT_RESPONSE_CACHE_TTL = 120
 def _response_cache_key(endpoint: str, payload: dict, auth: str = "") -> str:
     """Stable hash of the request, scoped by caller identity and excluding 'stream'."""
     filtered = {k: v for k, v in payload.items() if k != "stream"}
-    raw = json.dumps({"_endpoint": endpoint, "_auth": auth, **filtered}, sort_keys=True, ensure_ascii=False)
+    # The caller's payload is merged first: a client-supplied "_endpoint" or
+    # "_auth" key must not be able to overwrite the real scope of the entry.
+    raw = json.dumps({**filtered, "_endpoint": endpoint, "_auth": auth}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -1808,7 +1808,10 @@ def _exhausted_pool_status(attempted: list[tuple[str, str, int | None]]) -> int:
     pool from an exhausted one.
     """
     statuses = {st for _p, _m, st in attempted if st is not None}
-    if len(statuses) == 1:
+    # Unanimity means every attempt produced the same status. A candidate that
+    # raised before answering (status None) is not agreement, so a mixture of a
+    # 400 and a connection error must not be relayed as a terminal client fault.
+    if len(statuses) == 1 and None not in {st for _p, _m, st in attempted}:
         only = next(iter(statuses))
         if only in _CLIENT_FAULT_STATUSES or only == 429 or only >= 500:
             return only
@@ -2069,7 +2072,9 @@ def _record_wrapped_stream(
     try:
         for chunk in iterable:
             if chunk:
-                chunks.append(chunk if isinstance(chunk, bytes) else bytes(chunk))
+                # Werkzeug encodes str chunks itself; bytes(chunk) would raise
+                # "string argument without an encoding" and break the stream.
+                chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
             yield chunk
     finally:
         try:
@@ -2527,8 +2532,15 @@ def _architecture_block(
     Falls back to text-only when a side is missing/empty. ``modality`` is the
     compact OpenRouter string form, e.g. ``"text+image->text"``.
     """
-    inp = [m for m in (input_mods or []) if isinstance(m, str)] or ["text"]
-    out = [m for m in (output_mods or []) if isinstance(m, str)] or ["text"]
+    # An upstream that publishes a bare string ("text") instead of a list would
+    # otherwise be iterated character by character, advertising "t+e+x+t".
+    def _mods(value) -> list[str]:
+        if isinstance(value, str):
+            value = [value]
+        return [m for m in (value or []) if isinstance(m, str)]
+
+    inp = _mods(input_mods) or ["text"]
+    out = _mods(output_mods) or ["text"]
     return {
         "input_modalities": inp,
         "output_modalities": out,
@@ -2607,7 +2619,7 @@ def _describe_fetch_failure(url: str, resp: "requests.Response | None") -> str:
     never included, and the body snippet is truncated so we don't dump large
     upstream payloads into the logs.
     """
-    parts = [f" [url={url}"]
+    parts = [f" [url={_scrub_secrets(url)}"]
     if resp is not None:
         parts.append(f" status={resp.status_code}")
         content_type = resp.headers.get("Content-Type", "")
@@ -2619,7 +2631,10 @@ def _describe_fetch_failure(url: str, resp: "requests.Response | None") -> str:
             # space so multi-line bodies don't break log formatting.
             snippet = " ".join(body[:200].splitlines())
             suffix = "…" if len(body) > 200 else ""
-            parts.append(f" body={snippet!r}{suffix}")
+            # An upstream can echo the Authorization value or an api_key query
+            # parameter back in its error body; this suffix is logged, so it
+            # goes through the same redaction as every other diagnostic.
+            parts.append(f" body={_scrub_secrets(snippet)!r}{suffix}")
     parts.append("]")
     return "".join(parts)
 
@@ -2763,7 +2778,19 @@ def _fetch_provider_models_with_status(
 
     result = []
     for model in raw_models:
-        upstream_id: str = model.get(id_field, "")
+        # One malformed element must not take down the provider's whole catalog
+        # (or the aggregate /v1/models response): the loop sits outside the
+        # fetch's try/except, so an unguarded .get()/.lower() here escapes.
+        if not isinstance(model, dict):
+            logger.info("  skipping non-object model entry from %s", provider_name)
+            continue
+        upstream_id = model.get(id_field, "")
+        if not isinstance(upstream_id, str):
+            logger.info(
+                "  skipping %s model entry with non-string %s=%r",
+                provider_name, id_field, upstream_id,
+            )
+            continue
         if model_filter is not None and upstream_id not in model_filter:
             continue
         # Drop models whose task doesn't match the configured filter (e.g.
@@ -2772,6 +2799,8 @@ def _fetch_provider_models_with_status(
         if keep_task is not None:
             task = model.get("task")
             task_name = task.get("name", "") if isinstance(task, dict) else ""
+            if not isinstance(task_name, str):
+                task_name = ""
             if task_name.lower() != keep_task.lower():
                 logger.info(
                     "  skipping %s/%s (task=%r != %r)",
@@ -2783,7 +2812,12 @@ def _fetch_provider_models_with_status(
         # cannot be used for chat/completions anyway.  Check the modalities
         # field when present, and fall back to the model name for upstreams
         # (e.g. nvidia) that don't include modalities in their /models response.
-        output_modalities = model.get("modalities", {}).get("output", [])
+        modalities = model.get("modalities")
+        output_modalities = (
+            modalities.get("output") if isinstance(modalities, dict) else None
+        )
+        if not isinstance(output_modalities, list):
+            output_modalities = []
         is_embedding = "embedding" in output_modalities or (
             not output_modalities and "embed" in upstream_id.lower()
         )
@@ -3191,9 +3225,14 @@ def _sync_local_provider_models_once() -> None:
                 logger.warning("[local-sync] Could not reach '%s': %s", provider_key, exc)
                 continue
 
-            # Compute expected set for this provider (locally-native ids only)
             prefix = f"{provider_key}/"
-            expected = {f"{prefix}{mid}" for mid in live_ids if is_local_native_model_id(mid)}
+            # Reasoning entries are added and pruned only for ids the provider
+            # serves itself. A "/" id outside a runner namespace (openai/gpt-4o
+            # piped through OpenWebUI) is cloud-backed: tagging it "local" would
+            # let /local/<level> route a paid cloud model. A person's own entry
+            # for such an id is left alone.
+            live_native = {f"{prefix}{mid}" for mid in live_ids
+                           if is_local_native_model_id(mid)}
 
             # Prune ALL believed_free entries for this provider — local models
             # never belong here (one-time cleanup for historically polluted configs).
@@ -3214,16 +3253,19 @@ def _sync_local_provider_models_once() -> None:
                 modified = True
                 logger.info("[local-sync] Removed %s from free_limits.", k)
 
-            # Prune stale model_reasoning entries that this provider previously
-            # contributed but no longer serves.
-            stale_mr = [k for k in existing_mr if k.startswith(prefix) and k not in expected]
+            # Prune only the entries for ids the host no longer lists. An id the
+            # host still serves keeps its tier even when it is a cloud-backed
+            # passthrough: a person may have put it there on purpose.
+            live_qualified = {f"{prefix}{mid}" for mid in live_ids}
+            stale_mr = [k for k in existing_mr
+                        if k.startswith(prefix) and k not in live_qualified]
             for k in stale_mr:
                 drop_mr.add(k)
                 modified = True
                 logger.info("[local-sync] Pruned stale model_reasoning: %s", k)
 
             # Add new model_reasoning entries so /local/<level> routing works.
-            for qualified in expected:
+            for qualified in sorted(live_native):
                 if qualified not in existing_mr:
                     model_id = qualified[len(prefix):]
                     add_mr[qualified] = _infer_local_reasoning_level(model_id)
@@ -13148,9 +13190,12 @@ def _proxy_fusion(
 
     panel_cands = _fusion.select_panel(pool, fcfg["panel_size"], fcfg["diversity"] == "provider")
     original_messages = payload.get("messages", [])
-    stripped = _strip_tool_keys(
-        {k: v for k, v in payload.items() if k not in ("model", "stream", "stream_options")}
-    )
+    _base = {k: v for k, v in payload.items() if k not in ("model", "stream", "stream_options")}
+    stripped = _strip_tool_keys(_base)
+    # The synthesizer answers the user, so it must see the forced-output keys the
+    # panel and judge deliberately did not. Reusing `stripped` here would drop a
+    # required tool call or a json_schema request on the final answer.
+    synth_base = dict(_base)
 
     logger.info("  [fusion] %s panel of %d (free=%s)", model_full, len(panel_cands), free)
 
@@ -13343,7 +13388,7 @@ def _proxy_fusion(
         stream_timeout = server_cfg.get("stream_timeout", 300)
         resp = _proxy_streaming(
             endpoint, spn, stream_cfg,
-            {**stripped, "model": suid, "messages": smsgs, "stream": True},
+            {**synth_base, "model": suid, "messages": smsgs, "stream": True},
             stream_timeout, config=config, inbound=inbound_adapter,
         )
         if getattr(resp, "status_code", 200) < 400:
@@ -13376,7 +13421,7 @@ def _proxy_fusion(
         cpn, cpc, cuid = cand
         try:
             r, a = _call_with_account_failover(
-                endpoint, cpn, cpc, {**stripped, "model": cuid, "messages": smsgs}, timeout,
+                endpoint, cpn, cpc, {**synth_base, "model": cuid, "messages": smsgs}, timeout,
                 forwarded_headers=forwarded_headers, config=config,
             )
         except Exception as e:  # noqa: BLE001
@@ -13400,13 +13445,18 @@ def _proxy_fusion(
         fallback_pn, _fallback_cfg, fallback_um = panel_success[0][0]
         _note_selected_model(fallback_pn, fallback_um)
         out = _fusion.inject_report(panel_success[0][1], _report(True, with_analysis=True))
+        fell_back = True
+        synth_id = None
     else:
         _charge_response_once(spn, suid, sresp, config, account_id=sacct,
-                              request_payload={**stripped, "model": suid, "messages": smsgs})
+                              request_payload={**synth_base, "model": suid, "messages": smsgs})
         _note_selected_model(spn, suid)
         out = _fusion.inject_report(sresp.get_data(), _report(False, with_analysis=True))
+        fell_back = False
 
-    header_report = json.dumps(_report(False, with_analysis=False), ensure_ascii=True)
+    # The header must state what the body report states: a fallback that is
+    # reported as fell_back=true in the body cannot claim false here.
+    header_report = json.dumps(_report(fell_back, with_analysis=False), ensure_ascii=True)
     if not inbound_adapter.is_identity:
         out = inbound_adapter.render_response(out)
     resp = Response(out, status=200, content_type="application/json")
@@ -14394,10 +14444,24 @@ def failure_report() -> Response:
 # the filter in the first place. It exists because "should" is doing load-
 # bearing work in that sentence, and a future key added to the server block is
 # exactly how that assumption breaks.
-_SECRET_KEY_HINTS = ("key", "token", "secret", "password", "passwd", "credential")
+_SECRET_KEY_HINTS = ("key", "token", "secret", "password", "passwd", "credential",
+                     "authorization", "passphrase", "cookie", "proxy", "bearer")
 
 
-def _looks_secret(name: str) -> bool:
+# The userinfo part of a URL is whatever precedes the last "@" in the authority,
+# up to the first "/", "?" or "#". Dropping all of it, not just the ":password",
+# because in token URLs the user name IS the secret (https://TOKEN@host), and
+# only a "user:password" pair would keep the user name -- which still leaks half
+# a credential when the user name is the token.
+_URL_CREDENTIALS = re.compile(r"(://)[^/\s?#]*@")
+
+
+def _strip_url_credentials(value: str) -> str:
+    """Drop the userinfo (user and password) from a URL, keeping scheme and host."""
+    return _URL_CREDENTIALS.sub(r"\1", value)
+
+
+def _looks_secret(name: str, value=None) -> bool:
     """True when a config field name suggests it holds a credential.
 
     ``api_key_set`` and friends are deliberately NOT caught: the suffix marks a
@@ -14406,6 +14470,10 @@ def _looks_secret(name: str) -> bool:
     """
     lowered = name.lower()
     if lowered.endswith(("_set", "_is_env", "_count")):
+        return False
+    # "proxy" is a settings container (server.proxy.url), not a credential: it is
+    # a secret only when the value is the URL string itself.
+    if lowered == "proxy" and not isinstance(value, str):
         return False
     return any(hint in lowered for hint in _SECRET_KEY_HINTS)
 
@@ -14418,8 +14486,27 @@ def _public_config_block(block: dict) -> dict:
     failure log: same intent, different input, and one shadowing the other is a
     bug that only shows up when a request actually fails.
     """
-    return {k: v for k, v in block.items()
-            if isinstance(k, str) and not _looks_secret(k)}
+    out: dict = {}
+    for k, v in block.items():
+        if not isinstance(k, str) or _looks_secret(k, v):
+            continue
+        # Nested dicts are filtered too: a credential stored under a harmless
+        # name (auth.api_key, server.proxy.password) is still a credential, and
+        # a shallow copy would publish the whole subtree unchanged.
+        if isinstance(v, dict):
+            out[k] = _public_config_block(v)
+            continue
+        # A URL under any harmless name may still carry user:password@; publish
+        # the URL without the credential.
+        if isinstance(v, list):
+            out[k] = [
+                _public_config_block(item) if isinstance(item, dict)
+                else _strip_url_credentials(item) if isinstance(item, str) else item
+                for item in v
+            ]
+            continue
+        out[k] = _strip_url_credentials(v) if isinstance(v, str) else v
+    return out
 
 
 def _provider_summary(name: str, cfg: dict, route_counts: dict[str, int]) -> dict:

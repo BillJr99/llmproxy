@@ -325,3 +325,35 @@ def test_metadata_records_still_emit_at_info(monkeypatch, tmp_path, captured):
     _chat(s)
     assert len(h.records) == 1
     assert "request_body" not in h.records[0]
+
+
+def test_a_stream_of_str_chunks_is_recorded(monkeypatch, tmp_path, captured):
+    """A view that yields str chunks (Werkzeug encodes them) must not break.
+
+    bytes(chunk) on a str raises "string argument without an encoding", which
+    escaped the wrapper and turned a working stream into a broken response.
+    """
+    s = _make_server(monkeypatch, tmp_path, {"request_log": "full"})
+    captured(s)
+
+    class _StrStream:
+        status_code = 200
+        headers = {"Content-Type": "text/event-stream"}
+
+        def iter_content(self, chunk_size=None):
+            yield 'data: {"choices":[{"delta":{"content":"four"}}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(s.requests, "post", lambda *a, **k: _StrStream())
+    resp = _chat(s, stream=True)
+    body = b"".join(resp.response)
+    assert b"four" in body

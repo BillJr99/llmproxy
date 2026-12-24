@@ -570,9 +570,17 @@ class InMemoryState:
         if not self._flush_lock.acquire(timeout=-1 if wait_s is None else wait_s):
             return self._ledger_write_error or "a spend write is still in progress"
         try:
-            replay = getattr(ledger, "replay_journal", None)
-            if callable(replay):
-                replay(busy_ms=busy_ms)  # journaled spend is durable and counted already
+            # The contract above is "Never raises", and a caller on the request
+            # path relies on it: an exception here would fail a request that had
+            # already been served. The journal replay and the marker writes are
+            # the two calls with no per-entry guard around them, so they get one
+            # and their failure is folded into the returned reason.
+            try:
+                replay = getattr(ledger, "replay_journal", None)
+                if callable(replay):
+                    replay(busy_ms=busy_ms)  # journaled spend is durable and counted already
+            except Exception as exc:  # noqa: BLE001 -- a flush must never raise
+                return f"{type(exc).__name__}: {exc}"
             error = None
             # Drain everything held, including amounts other recorders add
             # while this flush runs (bounded rounds): success means nothing is
@@ -617,14 +625,17 @@ class InMemoryState:
             # Neither SQLite nor the journal took it: record the held entries in
             # a marker every worker can see (and recover if this worker dies),
             # and remove it once everything is saved.
-            if held:
-                mark = getattr(ledger, "mark_unsaved", None)
-                if callable(mark):
-                    mark(entries, error or "")
-            else:
-                clear = getattr(ledger, "clear_unsaved", None)
-                if callable(clear):
-                    clear()
+            try:
+                if held:
+                    mark = getattr(ledger, "mark_unsaved", None)
+                    if callable(mark):
+                        mark(entries, error or "")
+                else:
+                    clear = getattr(ledger, "clear_unsaved", None)
+                    if callable(clear):
+                        clear()
+            except Exception as exc:  # noqa: BLE001 -- a flush must never raise
+                return f"{type(exc).__name__}: {exc}"
             return self._ledger_write_error
         finally:
             self._flush_lock.release()

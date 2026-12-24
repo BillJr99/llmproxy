@@ -88,6 +88,74 @@ def test_wizard_edit_provider_budget_omission_and_validation(monkeypatch):
     assert any("Admin API key for billing data" in p for p in asked_prompts)
 
 
+def test_wizard_edit_provider_clears_each_optional_key(monkeypatch):
+    """Answering "none" or clearing a key must remove it, not keep the old one.
+
+    Leaving the previous value in place made clearing the admin key, the
+    monthly budget, the warn fraction or the explicit local flag a no-op.
+    """
+    existing = {
+        "base_url": "https://api.openai.com/v1",
+        "api_key": "sk-old",
+        "admin_api_key": "${OPENAI_ADMIN_KEY}",
+        "monthly_budget_usd": 50,
+        "budget_warn_fraction": 0.5,
+        "local": True,
+        "model_filter": None,
+    }
+    inputs = iter([
+        "https://api.openai.com/v1",  # base_url
+        "",                           # model_filter
+        "y",                          # local: answer differs from the URL default, so store it
+        "none",                       # budget: remove
+    ])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    keys = iter(["sk-new", "none"])   # api key, then admin key cleared
+    monkeypatch.setattr("getpass.getpass", lambda _p="": next(keys))
+
+    cfg = setup_wizard._edit_provider("openai", existing)
+
+    assert "admin_api_key" not in cfg
+    assert "monthly_budget_usd" not in cfg
+    assert "budget_warn_fraction" not in cfg
+    assert cfg["local"] is True
+    assert cfg["api_key"] == "sk-new"
+    assert cfg["base_url"] == "https://api.openai.com/v1"
+
+
+def test_wizard_edit_provider_drops_a_redundant_local_flag(monkeypatch):
+    """An explicit local flag equal to the URL default is dropped, not stored."""
+    existing = {
+        "base_url": "http://localhost:11434/v1", "api_key": "ollama",
+        "local": True, "model_filter": None,
+    }
+    inputs = iter(["http://localhost:11434/v1", "", "y", ""])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    monkeypatch.setattr("getpass.getpass", lambda _p="": "")
+
+    cfg = setup_wizard._edit_provider("ollama", existing)
+    assert "local" not in cfg
+
+
+def test_wizard_edit_server_keeps_keys_the_prompts_do_not_ask_about(monkeypatch):
+    """A server block's other keys survive an edit; a bad port falls back."""
+    existing = {
+        "host": "127.0.0.1", "port": 8080, "log_level": "INFO",
+        "request_timeout": 5, "stream_timeout": 5,
+        "auth": {"api_key": "sk-server"}, "cors_origins": ["https://x"],
+    }
+    # host, port, log level choice, two timeouts.
+    inputs = iter(["127.0.0.1", "8081", "1", "7", "9"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+
+    cfg = setup_wizard._edit_server(existing)
+    assert cfg["port"] == 8081
+    assert cfg["log_level"] == "DEBUG"
+    assert cfg["request_timeout"] == 7 and cfg["stream_timeout"] == 9
+    assert cfg["auth"] == {"api_key": "sk-server"}
+    assert cfg["cors_origins"] == ["https://x"]
+
+
 def test_wizard_from_template_budget_and_admin_key_rules(monkeypatch):
     # Pick non-OpenAI/Anthropic template (groq) -> asks budget, NOT admin key.
     groq_idx = next(i for i, t in enumerate(setup_wizard.PROVIDER_TEMPLATES) if t["key"] == "groq")

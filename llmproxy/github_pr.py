@@ -167,7 +167,28 @@ def create_or_update_pr(
     # 4. Create or force-update the branch ref.
     create_ref = _gh("POST", f"{_API}/repos/{owner}/{repo}/git/refs", token,
                       json={"ref": f"refs/heads/{branch}", "sha": new_sha})
-    if create_ref.status_code == 422:  # already exists → fast-forward/force
+    if create_ref.status_code == 422:  # already exists
+        # A force update of a ref this automation did not create rewrites whatever
+        # was on it: with branch == base, or a teammate's branch, that is a moved
+        # default branch or lost commits. So the ref may be moved only when its
+        # head commit is this automation's own work: the commit it wrote last
+        # time, or the base this run built on. A process restarted since then
+        # still proves it by reading the ref's head commit.
+        if branch == base:
+            raise RuntimeError(
+                f"ref refs/heads/{branch} names the base branch; refusing to move it"
+            )
+        existing = _gh("GET", f"{_API}/repos/{owner}/{repo}/git/ref/heads/{branch}", token)
+        current = existing.json().get("object", {}).get("sha") if existing.ok else None
+        if current != base_sha:
+            head = _gh("GET", f"{_API}/repos/{owner}/{repo}/git/commits/{current}", token) if current else None
+            # The commit endpoint answers with "message" at the top level.
+            message = head.json().get("message") if head is not None and head.ok else None
+            if (message or "").splitlines()[0:1] != [title]:
+                raise RuntimeError(
+                    f"ref refs/heads/{branch} already exists and is not one this "
+                    "automation created; refusing to force-update it"
+                )
         upd = _gh("PATCH", f"{_API}/repos/{owner}/{repo}/git/refs/heads/{branch}", token,
                   json={"sha": new_sha, "force": True})
         upd.raise_for_status()

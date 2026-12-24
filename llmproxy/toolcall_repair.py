@@ -56,6 +56,9 @@ logger = logging.getLogger("llmproxy.toolcall_repair")
 # Held text is capped so a marker that never closes cannot grow without bound;
 # past the cap the held text is released as ordinary content.
 MAX_HELD_CHARS = 256 * 1024
+# Upper bound on markup blocks recognized in one _scan call. Each block costs a
+# slice of the remaining buffer, so the count is what bounds the total copying.
+_MAX_BLOCKS_PER_SCAN = 512
 
 # ---------------------------------------------------------------------------
 # Declared tools
@@ -291,6 +294,7 @@ _DSML_STRING_ATTR = re.compile(r"string\s*=\s*\"(true|false)\"")
 # A parameter opening inside a parameter value: the previous parameter lost its
 # closing tag, so the non-greedy match swallowed the next parameter.
 _DSML_PARAM_OPEN = re.compile(rf"<{_BAR}\s*DSML\s*{_BAR}\s*parameter\b")
+_DSML_PARAM_CLOSE = re.compile(rf"</{_BAR}\s*DSML\s*{_BAR}\s*parameter\s*>")
 
 _DS_START = re.compile(rf"<{_BAR}tool{_SP}calls?{_SP}begin{_BAR}>")
 _DS_END = re.compile(rf"<{_BAR}tool{_SP}calls{_SP}end{_BAR}>")
@@ -298,6 +302,9 @@ _DS_CALL = re.compile(
     rf"<{_BAR}tool{_SP}call{_SP}begin{_BAR}>(.*?)<{_BAR}tool{_SP}call{_SP}end{_BAR}>", re.S
 )
 _DS_SEP = re.compile(rf"<{_BAR}tool{_SP}sep{_BAR}>")
+# Literal spellings of the DeepSeek call open/close markers, both bar flavours.
+_DS_CALL_OPEN_TAGS = ("<｜tool▁call▁begin｜>", "<|tool_call_begin|>")
+_DS_CALL_CLOSE_TAGS = ("<｜tool▁call▁end｜>", "<|tool_call_end|>")
 
 _DSML_OPEN = re.compile(rf"<{_BAR}\s*DSML\s*{_BAR}\s*function_calls\s*>")
 
@@ -380,6 +387,11 @@ def _parse_dsml(text: str, tools: dict, final: bool):
         name, body = inv.group(1), inv.group(2)
         if name not in tools:
             return FAIL
+        # Same guard as the Qwen parser: a parameter with no closing tag makes
+        # the non-greedy finditer retry from each opening to the end of the body.
+        # DSML tags carry the bar prefix, so look for the real opening tag.
+        if _DSML_PARAM_CLOSE.search(body) is None and _DSML_PARAM_OPEN.search(body):
+            return FAIL
         params = list(_DSML_PARAM.finditer(body))
         if params:
             if _DSML_PARAM.sub("", body).strip():
@@ -412,6 +424,14 @@ def _parse_deepseek_tokens(text: str, tools: dict, final: bool):
     if end_m is None:
         if not final:
             return NEED_MORE
+        # A call body with no closing marker makes _DS_CALL's non-greedy body
+        # retry from each opening to the end of the text; reject that shape
+        # first. Only the case with openings and no closer is catastrophic, and
+        # that is the one a literal mention of the marker inside a JSON argument
+        # cannot produce (it has the closer that belongs to its own call).
+        if sum(text.count(t) for t in _DS_CALL_OPEN_TAGS) != 0 and \
+                sum(text.count(t) for t in _DS_CALL_CLOSE_TAGS) == 0:
+            return FAIL
         matches = list(_DS_CALL.finditer(text))
         if not matches:
             return FAIL
@@ -502,6 +522,11 @@ def _parse_qwen(text: str, tools: dict, final: bool):
             if name not in tools:
                 return FAIL
             inner = fn.group(2)
+            # A missing closing tag makes the regex below retry from every
+            # opening (quadratic). Counting closers catches it; a literal mention
+            # of the tag inside a value still parses.
+            if inner.count("</parameter>") == 0 and "<parameter=" in inner:
+                return FAIL
             if _QWEN_PARAM.sub("", inner).strip():
                 return FAIL
             params = list(_QWEN_PARAM.finditer(inner))
@@ -749,7 +774,14 @@ def _scan(text: str, tools: dict, final: bool) -> tuple[str, list[dict], str, li
     calls: list[dict] = []
     families: list[str] = []
     buf = text
-    while buf:
+    # Bound the work per call. Every iteration below slices the remaining buffer
+    # (`seg = buf[m.start():]`, then `buf = seg[...]`), so an upstream that sends
+    # one content string of many repeated blocks makes each block copy the rest
+    # of the message: 100k blocks over 6 MB is hundreds of GB of copying. Past
+    # the cap the text is released as-is rather than parsed.
+    for _budget in range(_MAX_BLOCKS_PER_SCAN):
+        if not buf:
+            break
         found = _earliest_marker(buf)
         if found is None:
             if final:
@@ -792,6 +824,15 @@ def _scan(text: str, tools: dict, final: bool) -> tuple[str, list[dict], str, li
         calls.extend(got)
         families.append(family)
         buf = seg[end:]
+    # Budget spent: release whatever is left as text instead of continuing to
+    # re-slice it. A marker at the very end still gets its partial-marker hold
+    # so a stream truncated mid-block is not emitted early.
+    if buf:
+        if not final:
+            k = _partial_marker_len(buf)
+            out.append(buf[:len(buf) - k])
+            return "".join(out), calls, buf[len(buf) - k:], families
+        out.append(buf)
     return "".join(out), calls, "", families
 
 

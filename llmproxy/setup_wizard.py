@@ -367,19 +367,36 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
     admin_api_key = _prompt_admin_api_key(name, ex)
     monthly_budget, warn_fraction = _prompt_budget(ex)
 
-    cfg = {
+    # Start from the existing provider and overwrite only what the prompts
+    # collected. Rebuilding from a fixed key set silently drops protocol,
+    # models_url, models_id_field, models_keep_task and any other key a
+    # template or a hand-edit put there, which turns a working provider into
+    # one that speaks the wrong dialect or discovers nothing.
+    cfg = dict(ex)
+    cfg.update({
         "base_url": base_url.rstrip("/"),
         "api_key": api_key,
         "model_filter": model_filter,
-    }
+    })
+    # A cleared answer must remove the key: leaving the old value in place makes
+    # "none" / an empty admin key a no-op, so the setting cannot be turned off.
     if admin_api_key:
         cfg["admin_api_key"] = admin_api_key
+    else:
+        cfg.pop("admin_api_key", None)
     if monthly_budget is not None:
         cfg["monthly_budget_usd"] = monthly_budget
         if warn_fraction is not None:
             cfg["budget_warn_fraction"] = warn_fraction
+    else:
+        cfg.pop("monthly_budget_usd", None)
+        cfg.pop("budget_warn_fraction", None)
     if local is not None:
         cfg["local"] = local
+    elif ex.get("local") is not None and is_local_url(base_url):
+        # Answer equals what the URL implies: the key is redundant, so drop it
+        # and let detection keep following the URL.
+        cfg.pop("local", None)
     if "free_tier_enabled" in ex:
         cfg["free_tier_enabled"] = ex["free_tier_enabled"]
     return cfg
@@ -434,13 +451,18 @@ def _edit_server(existing: dict) -> dict:
     except ValueError:
         stream_timeout = DEFAULT_SERVER_CONFIG["stream_timeout"]
 
-    return {
+    # Carry every key the prompts did not ask about: a server block can hold an
+    # auth token, TLS paths or CORS settings, and rebuilding from the five
+    # prompted keys would delete them from config.json.
+    cfg = dict(existing)
+    cfg.update({
         "host": host,
         "port": port,
         "log_level": log_level,
         "request_timeout": req_timeout,
         "stream_timeout": stream_timeout,
-    }
+    })
+    return cfg
 
 
 # ---------------------------------------------------------------------------

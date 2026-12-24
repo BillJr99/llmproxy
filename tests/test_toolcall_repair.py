@@ -1019,3 +1019,23 @@ def test_stream_qwen_compact_literal_parameter_mention_still_parses(text, args, 
     out, _rw = _run(pieces, tools={**TOOLS, **GEO})
     assert [json.loads(c["function"]["arguments"]) for c in _calls(out)] == [args]
     assert _content(out) == ""
+
+
+# ── review fix round 5: the DSML guard looked for the wrong tag ─────────────
+
+def test_dsml_truncated_parameter_is_rejected_quickly():
+    """A DSML parameter with no closer must be refused, and without retrying.
+
+    The guard counted the bare ``</parameter>`` a DSML body never contains, so
+    it never fired and the non-greedy finditer retried from every opening tag.
+    """
+    import time
+
+    n = 400
+    body = "".join(f"<｜DSML｜parameter name=\"p{i}\">v{i}" for i in range(n))
+    text = f"<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\">{body}</｜DSML｜invoke></｜DSML｜function_calls>"
+    start = time.perf_counter()
+    out, calls, _fams = t.extract_tool_calls(text, TOOLS)
+    elapsed = time.perf_counter() - start
+    assert calls == [] and out == text
+    assert elapsed < 5.0, f"DSML scan took {elapsed:.2f}s"

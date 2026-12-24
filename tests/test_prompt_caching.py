@@ -364,6 +364,29 @@ def test_openrouter_marks_the_newest_tool_result():
     assert out["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
+def test_generic_server_tool_string_content_is_not_rewritten():
+    """inject_markers on a generic OpenAI-compatible server keeps tool content a string.
+
+    The OpenAI chat schema requires a tool message's content to be a string;
+    turning it into a parts array makes such a server answer 400, so the marker
+    is left off the tool message (OpenRouter, which takes the array, still gets
+    it).
+    """
+    generic = {"base_url": "http://local.example/v1", "api_key": "k"}
+    body = _chat(model="m")
+    body["messages"] += [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "t", "type": "function", "function": {"name": "a", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t", "content": "tool output"},
+    ]
+    out, _ = C.apply("openai", generic, body, {}, ON)
+    assert isinstance(out["messages"][-1]["content"], str)
+    assert _markers(out["messages"][-1]) == []
+    # The generic path leaves the body to the upstream's own caching: the point
+    # is that the tool message is not reshaped into a parts array.
+    assert _markers(out) == []
+
+
 def test_non_chat_endpoints_are_never_shaped():
     body = {"model": "e", "input": "text"}
     out, _ = C.apply("openai", OPENROUTER, body, {}, ON, endpoint="embeddings")

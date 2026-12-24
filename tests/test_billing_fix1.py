@@ -2387,3 +2387,42 @@ def test_malformed_event_type_never_breaks_metering():
     m.feed_bytes(b'data: {"choices": "oops"}\n\n')
     m.feed_chunk_safe({"choices": [None, 5, {"delta": {"content": "ok"}}]})
     assert m.tokens is not None
+
+
+def test_flush_pending_spend_never_raises_on_a_ledger_failure(monkeypatch, tmp_path):
+    """The docstring promises "Never raises"; a request path depends on it.
+
+    replay_journal and the marker writes sit outside the per-entry guard, so a
+    ledger that raises there would otherwise fail an already-served request.
+    """
+    from llmproxy import state
+
+    st = state.InMemoryState()
+
+    class BoomLedger:
+        def replay_journal(self, busy_ms=None):
+            raise RuntimeError("corrupt journal")
+
+        def mark_unsaved(self, entries, error=""):
+            raise RuntimeError("cannot mark")
+
+        def clear_unsaved(self):
+            raise RuntimeError("cannot clear")
+
+    st.attach_billing_ledger(BoomLedger())
+    st.record_monthly_spend("2026-11", "openai", computed_cost=1.0)
+    assert st.flush_pending_spend() == "RuntimeError: corrupt journal"
+
+    class BoomMarker:
+        def replay_journal(self, busy_ms=None):
+            return None
+
+        def mark_unsaved(self, entries, error=""):
+            raise RuntimeError("cannot mark")
+
+    st2 = state.InMemoryState()
+    st2.attach_billing_ledger(BoomMarker())
+    st2._billing_ledger.record_monthly_spend = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("write failed"))
+    st2.record_monthly_spend("2026-11", "openai", computed_cost=1.0)
+    assert st2.flush_pending_spend() == "RuntimeError: cannot mark"

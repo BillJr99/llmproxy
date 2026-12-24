@@ -42,6 +42,18 @@ def test_non_loopback_denied_without_token(monkeypatch, tmp_path):
     assert resp.status_code == 403
 
 
+def test_forwarded_loopback_header_denied_without_token(monkeypatch, tmp_path):
+    """A forwarding header that claims 127.0.0.1 is still a forwarded request.
+
+    remote_addr is already loopback here, so the only thing standing between a
+    remote client and the admin API is the header check; a loopback *value* must
+    not be read as "local".
+    """
+    c = _client(monkeypatch, tmp_path)
+    resp = c.get("/admin/api/config", headers={"X-Forwarded-For": "127.0.0.1"})
+    assert resp.status_code == 403
+
+
 def test_ui_shell_public_even_remote(monkeypatch, tmp_path):
     c = _client(monkeypatch, tmp_path)
     resp = c.get("/admin", environ_base={"REMOTE_ADDR": "8.8.8.8"})
