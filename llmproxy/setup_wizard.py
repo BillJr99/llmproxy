@@ -378,14 +378,25 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
         "api_key": api_key,
         "model_filter": model_filter,
     })
+    # A cleared answer must remove the key: leaving the old value in place makes
+    # "none" / an empty admin key a no-op, so the setting cannot be turned off.
     if admin_api_key:
         cfg["admin_api_key"] = admin_api_key
+    else:
+        cfg.pop("admin_api_key", None)
     if monthly_budget is not None:
         cfg["monthly_budget_usd"] = monthly_budget
         if warn_fraction is not None:
             cfg["budget_warn_fraction"] = warn_fraction
+    else:
+        cfg.pop("monthly_budget_usd", None)
+        cfg.pop("budget_warn_fraction", None)
     if local is not None:
         cfg["local"] = local
+    elif ex.get("local") is not None and is_local_url(base_url):
+        # Answer equals what the URL implies: the key is redundant, so drop it
+        # and let detection keep following the URL.
+        cfg.pop("local", None)
     if "free_tier_enabled" in ex:
         cfg["free_tier_enabled"] = ex["free_tier_enabled"]
     return cfg

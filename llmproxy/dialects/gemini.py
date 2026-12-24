@@ -39,6 +39,20 @@ _FINISH_MAP_OUT = {
 }
 
 
+def _first_error(data):
+    """The error object in a Gemini reply, or None when the reply is not an error.
+
+    Gemini usually answers ``{"error": {...}}``; some endpoints answer a list of
+    them. A list has no ``.get``, so both shapes are read here.
+    """
+    candidates = data if isinstance(data, list) else [data]
+    for item in candidates:
+        err = item.get("error") if isinstance(item, dict) else None
+        if isinstance(err, dict):
+            return err
+    return None
+
+
 def _text_of(content) -> str:
     """Flatten OpenAI message content (str or list of parts) to plain text."""
     if isinstance(content, str):
@@ -196,8 +210,8 @@ def _usage(meta: dict | None) -> dict | None:
     return out
 
 
-def _prompt_was_blocked(data: dict) -> bool:
-    if data.get("candidates"):
+def _prompt_was_blocked(data) -> bool:
+    if not isinstance(data, dict) or data.get("candidates"):
         return False
     feedback = data.get("promptFeedback")
     reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
@@ -235,8 +249,8 @@ class GeminiOutbound(OutboundAdapter):
             return content
         # An upstream error body must reach the client as an error. Translating
         # it would produce content=null with finish_reason "stop", which reads
-        # as a valid empty answer.
-        if data.get("error"):
+        # as a valid empty answer. Gemini sends one as a list of error objects.
+        if _first_error(data) is not None:
             return content
         candidates = data.get("candidates") or [{}]
         cand = candidates[0]
@@ -269,11 +283,12 @@ class GeminiOutbound(OutboundAdapter):
                 obj = json.loads(data)
             except (ValueError, TypeError):
                 continue
-            if obj.get("error"):
+            err = _first_error(obj)
+            if err is not None:
                 # Same as translate_response: a Gemini error payload is not a
                 # candidate, and translating it would look like an empty answer.
-                err = obj["error"]
-                yield {"object": "chat.completion.chunk", "model": obj.get("modelVersion", ""),
+                yield {"object": "chat.completion.chunk",
+                       "model": obj.get("modelVersion", "") if isinstance(obj, dict) else "",
                        "choices": [{"index": 0, "delta": {"content": None},
                                     "finish_reason": None}],
                        "error": {"message": err.get("message") or "upstream error",

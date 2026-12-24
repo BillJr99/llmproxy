@@ -77,10 +77,10 @@ def test_public_config_block_filters_nested_secret_names():
     }
     from llmproxy import server as server_mod
     out = server_mod._public_config_block(block)
-    # The credential keys are gone; harmless siblings survive, and a parent
-    # whose every child was a secret disappears with them.
+    # The credential keys are gone and harmless siblings survive. "proxy" is
+    # itself a credential-shaped name, so it hides its harmless children too.
     assert out["auth"] == {"realm": "proxy"}
-    assert "proxy" not in out
+    assert out["proxy"] == {"url": "http://p:8080"}
     assert out["host"] == "0.0.0.0"
     assert out["tls"] == {"cert": "/etc/cert.pem"}
 

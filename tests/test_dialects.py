@@ -539,3 +539,21 @@ def test_selected_model_header_on_the_openai_identity_path(monkeypatch, server):
                     json={"model": "oai__gpt-x", "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 200
     assert r.headers["X-LLMProxy-Selected-Model"] == "oai/gpt-x"
+
+
+# ── Gemini upstream error shapes ────────────────────────────────────────────
+
+def test_gemini_translate_response_passes_a_list_error_through():
+    """Some Gemini endpoints answer a list of error objects, not a dict."""
+    from llmproxy.dialects.gemini import GeminiOutbound
+
+    err = b'[{"error": {"message": "boom", "code": 400}}]'
+    assert GeminiOutbound().translate_response(err) == err
+
+
+def test_gemini_parse_stream_renders_a_list_error():
+    from llmproxy.dialects.gemini import GeminiOutbound
+
+    frames = list(GeminiOutbound().parse_stream([b'data: [{"error": {"message": "boom", "code": 400}}]\n\n']))
+    err = [c for c in frames if c and c.get("error")]
+    assert err and err[0]["error"]["message"] == "boom"

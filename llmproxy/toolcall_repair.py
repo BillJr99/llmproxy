@@ -294,6 +294,7 @@ _DSML_STRING_ATTR = re.compile(r"string\s*=\s*\"(true|false)\"")
 # A parameter opening inside a parameter value: the previous parameter lost its
 # closing tag, so the non-greedy match swallowed the next parameter.
 _DSML_PARAM_OPEN = re.compile(rf"<{_BAR}\s*DSML\s*{_BAR}\s*parameter\b")
+_DSML_PARAM_CLOSE = re.compile(rf"</{_BAR}\s*DSML\s*{_BAR}\s*parameter\s*>")
 
 _DS_START = re.compile(rf"<{_BAR}tool{_SP}calls?{_SP}begin{_BAR}>")
 _DS_END = re.compile(rf"<{_BAR}tool{_SP}calls{_SP}end{_BAR}>")
@@ -388,7 +389,8 @@ def _parse_dsml(text: str, tools: dict, final: bool):
             return FAIL
         # Same guard as the Qwen parser: a parameter with no closing tag makes
         # the non-greedy finditer retry from each opening to the end of the body.
-        if body.count("</parameter>") == 0 and "<parameter" in body:
+        # DSML tags carry the bar prefix, so look for the real opening tag.
+        if _DSML_PARAM_CLOSE.search(body) is None and _DSML_PARAM_OPEN.search(body):
             return FAIL
         params = list(_DSML_PARAM.finditer(body))
         if params:
@@ -520,11 +522,9 @@ def _parse_qwen(text: str, tools: dict, final: bool):
             if name not in tools:
                 return FAIL
             inner = fn.group(2)
-            # A missing closing tag makes the non-greedy regex below retry from
-            # every opening and scan to the end each time (quadratic). Counting
-            # the closers against the openings catches it, while a *literal*
-            # mention of "<parameter=...>" inside a value still parses: the
-            # closer it pairs with is the one the value's own tag opened.
+            # A missing closing tag makes the regex below retry from every
+            # opening (quadratic). Counting closers catches it; a literal mention
+            # of the tag inside a value still parses.
             if inner.count("</parameter>") == 0 and "<parameter=" in inner:
                 return FAIL
             if _QWEN_PARAM.sub("", inner).strip():

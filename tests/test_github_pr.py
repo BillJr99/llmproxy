@@ -131,8 +131,12 @@ def test_existing_branch_is_force_updated_and_pr_reused():
     responses.add(responses.POST, f"{base}/git/blobs", json={"sha": "blob1"}, status=201)
     responses.add(responses.POST, f"{base}/git/trees", json={"sha": "newtree"}, status=201)
     responses.add(responses.POST, f"{base}/git/commits", json={"sha": "newcommit"}, status=201)
-    # Branch already exists → 422 on create, then PATCH succeeds.
+    # Branch already exists → 422 on create, then PATCH succeeds. The ref sits
+    # at the base this run built on, which is how a restarted process proves the
+    # branch is this automation's own.
     responses.add(responses.POST, f"{base}/git/refs", json={"message": "exists"}, status=422)
+    responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
+                  json={"object": {"sha": "basesha"}}, status=200)
     responses.add(responses.PATCH, f"{base}/git/refs/heads/auto/providers", json={}, status=200)
     # PR already exists → 422, then GET lists it.
     responses.add(responses.POST, f"{base}/pulls", json={"message": "exists"}, status=422)
@@ -168,11 +172,68 @@ def test_existing_foreign_branch_is_not_force_updated():
     # The existing ref is someone else's work, not the base this run built on.
     responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
                   json={"object": {"sha": "someoneelsessha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/someoneelsessha",
+                  json={"commit": {"message": "a teammate's commit"}}, status=200)
 
-    create_or_update_pr._last_shas = {}  # a fresh process has no record
     with pytest.raises(RuntimeError, match="refusing to force-update"):
         create_or_update_pr(
             token="t", owner=OWNER, repo=REPO, base="main", branch="auto/providers",
+            files={"llmproxy/providers.json": "{}"}, title="x", body="y",
+        )
+    assert not any(c.request.method == "PATCH" for c in responses.calls)
+
+
+@responses.activate
+def test_existing_branch_at_our_last_commit_is_force_updated():
+    """After a restart the automation's own branch still refreshes.
+
+    Its head is the commit the previous run wrote, whose message is this
+    automation's title — so the ref is moved rather than refused.
+    """
+    base = f"{API}/repos/{OWNER}/{REPO}"
+    responses.add(responses.GET, f"{base}/git/ref/heads/main",
+                  json={"object": {"sha": "basesha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/basesha",
+                  json={"tree": {"sha": "basetree"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/trees/basetree",
+                  json={"tree": [], "truncated": False}, status=200)
+    responses.add(responses.POST, f"{base}/git/blobs", json={"sha": "blob1"}, status=201)
+    responses.add(responses.POST, f"{base}/git/trees", json={"sha": "newtree"}, status=201)
+    responses.add(responses.POST, f"{base}/git/commits", json={"sha": "newcommit"}, status=201)
+    responses.add(responses.POST, f"{base}/git/refs", json={"message": "exists"}, status=422)
+    responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
+                  json={"object": {"sha": "ourlastsha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/ourlastsha",
+                  json={"commit": {"message": "x"}}, status=200)
+    responses.add(responses.PATCH, f"{base}/git/refs/heads/auto/providers", json={}, status=200)
+    responses.add(responses.POST, f"{base}/pulls", json={"html_url": "u"}, status=201)
+
+    url = create_or_update_pr(
+        token="t", owner=OWNER, repo=REPO, base="main", branch="auto/providers",
+        files={"llmproxy/providers.json": "{}"}, title="x", body="y",
+    )
+    assert url == "u"
+    assert any(c.request.method == "PATCH" for c in responses.calls)
+
+
+@responses.activate
+def test_branch_named_as_the_base_is_refused():
+    """branch == base would move the base branch; refuse before any PATCH."""
+    base = f"{API}/repos/{OWNER}/{REPO}"
+    responses.add(responses.GET, f"{base}/git/ref/heads/main",
+                  json={"object": {"sha": "basesha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/basesha",
+                  json={"tree": {"sha": "basetree"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/trees/basetree",
+                  json={"tree": [], "truncated": False}, status=200)
+    responses.add(responses.POST, f"{base}/git/blobs", json={"sha": "blob1"}, status=201)
+    responses.add(responses.POST, f"{base}/git/trees", json={"sha": "newtree"}, status=201)
+    responses.add(responses.POST, f"{base}/git/commits", json={"sha": "newcommit"}, status=201)
+    responses.add(responses.POST, f"{base}/git/refs", json={"message": "exists"}, status=422)
+
+    with pytest.raises(RuntimeError, match="names the base branch"):
+        create_or_update_pr(
+            token="t", owner=OWNER, repo=REPO, base="main", branch="main",
             files={"llmproxy/providers.json": "{}"}, title="x", body="y",
         )
     assert not any(c.request.method == "PATCH" for c in responses.calls)

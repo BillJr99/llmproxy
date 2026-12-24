@@ -373,12 +373,11 @@ def test_sync_does_not_clobber_an_edit_made_while_it_polls(
     assert not any(e.startswith("ollama/") for e in saved["believed_free"])
 
 
-def test_sync_keeps_reasoning_for_a_passthrough_local_id(monkeypatch, config_with_polluted_local):
-    """A local id containing "/" is a passthrough, not a native local model.
+def test_sync_adds_no_reasoning_for_a_cloud_passthrough_id(monkeypatch, config_with_polluted_local):
+    """A "/" id outside a runner namespace is cloud-backed, not local.
 
-    is_local_native_model_id rejects it, so the old prune compared against the
-    native set only and deleted its model_reasoning entry even though the
-    provider still serves it — breaking /local/<level> routing for it.
+    Tagging it would let /local/<level> route a paid cloud model, so the sync
+    adds nothing for it. An entry a person put there stays.
     """
     server_mod = _load_server(monkeypatch, config_with_polluted_local)
     import threading as _real_threading
@@ -397,4 +396,5 @@ def test_sync_keeps_reasoning_for_a_passthrough_local_id(monkeypatch, config_wit
             server_mod._sync_local_provider_models_once()
 
     saved = _synced(config_with_polluted_local)
-    assert "ollama/openai/gpt-4o" in saved["model_reasoning"]
+    assert "ollama/openai/gpt-4o" not in saved["model_reasoning"]
+    assert "ollama/llama3.2-3b" in saved["model_reasoning"]

@@ -130,6 +130,7 @@ from .providers import (
     REASONING_LEVELS,
     capabilities_from_listing,
     get_provider_free_info,
+    is_local_native_model_id,
 )
 from .signals import (
     SOURCE_NEUTRAL,
@@ -3227,12 +3228,13 @@ def _sync_local_provider_models_once() -> None:
                 continue
 
             prefix = f"{provider_key}/"
-            # Reasoning entries are added and pruned against every live qualified
-            # id, not only the locally-native ones: a provider that serves an id
-            # with a "/" in it (openai/gpt-4o) is advertised as a passthrough, and
-            # dropping its reasoning tier would break /local/<level> routing for a
-            # model the provider still returns.
-            live_qualified = {f"{prefix}{mid}" for mid in live_ids}
+            # Reasoning entries are added and pruned only for ids the provider
+            # serves itself. A "/" id outside a runner namespace (openai/gpt-4o
+            # piped through OpenWebUI) is cloud-backed: tagging it "local" would
+            # let /local/<level> route a paid cloud model. A person's own entry
+            # for such an id is left alone.
+            live_native = {f"{prefix}{mid}" for mid in live_ids
+                           if is_local_native_model_id(mid)}
 
             # Prune ALL believed_free entries for this provider — local models
             # never belong here (one-time cleanup for historically polluted configs).
@@ -3255,16 +3257,14 @@ def _sync_local_provider_models_once() -> None:
 
             # Prune stale model_reasoning entries that this provider previously
             # contributed but no longer serves.
-            stale_mr = [k for k in existing_mr if k.startswith(prefix) and k not in live_qualified]
+            stale_mr = [k for k in existing_mr if k.startswith(prefix) and k not in live_native]
             for k in stale_mr:
                 drop_mr.add(k)
                 modified = True
                 logger.info("[local-sync] Pruned stale model_reasoning: %s", k)
 
             # Add new model_reasoning entries so /local/<level> routing works.
-            # Every live id counts, not only the locally-native ones: a passthrough
-            # id with a "/" in it is advertised just the same and needs its tier.
-            for qualified in sorted(live_qualified):
+            for qualified in sorted(live_native):
                 if qualified not in existing_mr:
                     model_id = qualified[len(prefix):]
                     add_mr[qualified] = _infer_local_reasoning_level(model_id)
@@ -14457,6 +14457,10 @@ def _looks_secret(name: str) -> bool:
     lowered = name.lower()
     if lowered.endswith(("_set", "_is_env", "_count")):
         return False
+    # "proxy" alone is a settings container (server.proxy.url); only its
+    # credential-shaped children are secret, so it is not matched here.
+    if lowered == "proxy":
+        return False
     return any(hint in lowered for hint in _SECRET_KEY_HINTS)
 
 
@@ -14476,9 +14480,7 @@ def _public_config_block(block: dict) -> dict:
         # name (auth.api_key, server.proxy.password) is still a credential, and
         # a shallow copy would publish the whole subtree unchanged.
         if isinstance(v, dict):
-            filtered = _public_config_block(v)
-            if filtered:
-                out[k] = filtered
+            out[k] = _public_config_block(v)
             continue
         if isinstance(v, list):
             out[k] = [
