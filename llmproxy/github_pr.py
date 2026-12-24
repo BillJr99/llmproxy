@@ -167,12 +167,32 @@ def create_or_update_pr(
     # 4. Create or force-update the branch ref.
     create_ref = _gh("POST", f"{_API}/repos/{owner}/{repo}/git/refs", token,
                       json={"ref": f"refs/heads/{branch}", "sha": new_sha})
-    if create_ref.status_code == 422:  # already exists → fast-forward/force
+    if create_ref.status_code == 422:  # already exists
+        # A force update of a ref this automation did not create rewrites
+        # whatever was on it: with branch == base, or a teammate's branch, that
+        # is a moved default branch or lost commits. Only a ref that already
+        # sits at the commit this run is built on (the branch this automation
+        # made last time) may be force-updated.
+        # Only a ref this automation created before may be moved. The recorded
+        # sha is the commit the previous run wrote; a fresh process has no
+        # record, so it must prove the ref still sits at the base it built on.
+        prev = getattr(create_or_update_pr, "_last_shas", {})
+        if branch not in prev:
+            existing = _gh("GET", f"{_API}/repos/{owner}/{repo}/git/ref/heads/{branch}", token)
+            current = existing.json().get("object", {}).get("sha") if existing.ok else None
+            if current != base_sha:
+                raise RuntimeError(
+                    f"ref refs/heads/{branch} already exists and is not one this "
+                    "automation created; refusing to force-update it"
+                )
         upd = _gh("PATCH", f"{_API}/repos/{owner}/{repo}/git/refs/heads/{branch}", token,
                   json={"sha": new_sha, "force": True})
         upd.raise_for_status()
     else:
         create_ref.raise_for_status()
+    prev = getattr(create_or_update_pr, "_last_shas", {})
+    prev[branch] = new_sha
+    create_or_update_pr._last_shas = prev
 
     # 5. Open the PR (reuse an existing one for this branch).
     pr = _gh("POST", f"{_API}/repos/{owner}/{repo}/pulls", token,

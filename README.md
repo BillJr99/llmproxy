@@ -1476,7 +1476,7 @@ Config is stored at `~/.config/llmproxy/config.json` (or the path in
     "stream_buffer_max_bytes": 8388608,
     "budget_escalation": true,
     "budget_escalation_factor": 16,
-    "budget_escalation_ceiling": 65535,
+    "budget_escalation_ceiling": 4096,
     "budget_escalation_max_retries": 4,
     "free_tier_cache_affinity": false,
     "toolcall_repair": true,
@@ -2356,7 +2356,7 @@ budget rather than failing over, because the model that reasons hardest is
 usually the one you most want an answer from. At the defaults:
 
 ```
-max_tokens: 5   ->   80   ->   1280   ->   20480
+max_tokens: 5   ->   80   ->   1280   ->   4096
 ```
 
 which is why a five-token ping can take thirty seconds and make three upstream
@@ -2374,7 +2374,7 @@ next candidate. You are never handed an empty `200`.
 | --- | --- | --- |
 | `budget_escalation` | `true` | Master switch. `false` returns the empty body immediately and lets ordinary failover handle it. |
 | `budget_escalation_factor` | `16` | Multiplier per retry. A value of `1` or less makes no progress and is treated as "do not bump". |
-| `budget_escalation_ceiling` | `65535` | Never ask for more than this, before the per-model clamp below. |
+| `budget_escalation_ceiling` | `4096` | Never ask for more than this, before the per-model clamp below. |
 | `budget_escalation_max_retries` | `4` | At most this many retries. `0` is the same as switching it off. |
 
 The factor is deliberately steep rather than a gentle ramp: a reasoning model
@@ -2382,10 +2382,10 @@ starved at 8 tokens is starved at 32 and at 128 too, so small increments just
 buy more empty replies at full latency.
 
 > **The ceiling is clamped to the model's context window** when one is known.
-> 65535 is higher than most models will accept, and asking for more comes back
-> as a `400` — which walks to the next candidate safely enough, but spends a
-> round trip and loses the answer the retry existed to recover. A model whose
-> window is known to be 8192 is never asked for more, whatever the ceiling says.
+> The default of 4096 is below almost every model's output cap, so the bump
+> cannot ask for more than a model can give; an operator may raise it, and a
+> known window still wins. A model whose window is known to be 2048 is never
+> asked for more, whatever the ceiling says.
 > An unknown window is neutral and the configured ceiling applies, matching how
 > [context-fit ordering](#context_aware_routing) treats missing metadata. Set
 > `model_context` to correct a gateway that misreports its window.

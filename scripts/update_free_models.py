@@ -774,12 +774,18 @@ def _merge_pricing(sidecar: dict, updates: dict, litellm_ran: bool) -> bool:
     # cover, but a live source still wins, because it is fresher and provider-
     # specific where these are hand-transcribed.
     merged = {**baseline, **_PINNED_PRICING, **overrides}
-    # Strip any model that is currently believed_free — their cost accounting
-    # belongs in the free-tier path, not the paid pricing block.
+    # Strip any model that is believed_free — their cost accounting belongs in
+    # the free-tier path, not the paid pricing block. The updates' `add` list is
+    # included: this runs before apply_updates, so a model that *becomes* free in
+    # this run would otherwise keep (or gain) a paid price and land in
+    # cost_observed_free_tier, the exact outcome the strip exists to prevent.
     free_models: set[str] = set()
     for prov_data in sidecar.get("providers", {}).values():
         free_models.update(m.lower() for m in prov_data.get("believed_free", []))
+    for change in updates.values():
+        free_models.update(m.lower() for m in change.get("add", []))
     merged = {k: v for k, v in merged.items() if k not in free_models}
+
     final = dict(sorted(merged.items()))
     if final == existing:
         return False

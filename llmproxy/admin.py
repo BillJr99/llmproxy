@@ -231,7 +231,9 @@ def enforce_admin_auth():
     # No token configured: loopback-only. A request that arrived through a
     # reverse proxy carries forwarding headers, in which case remote_addr is the
     # proxy (often 127.0.0.1) and cannot be trusted as "local" — require a token
-    # instead of silently exposing the API to forwarded external clients.
+    # instead of silently exposing the API to forwarded external clients. A
+    # forwarding header is refused whatever value it claims: a header that says
+    # "127.0.0.1" is exactly what a remote client would send to look local.
     forwarded = any(request.headers.get(h) for h in _FORWARDING_HEADERS)
     if not forwarded and _is_loopback(request.remote_addr):
         return None

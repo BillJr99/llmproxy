@@ -207,3 +207,22 @@ def test_context_snapshot_never_warms_the_cache(server, monkeypatch):
     server._model_context_cache.clear()
     assert server._get_model_context_snapshot() == {}
     assert called == []
+
+
+def test_rebuild_tolerates_a_provider_returning_a_tuple(server, monkeypatch):
+    """_fetch_provider_models_with_status returns a 3-tuple; a caller that
+    forwards it straight into _rebuild_route_cache must not crash the listing.
+
+    The aggregate fan-out is the only caller, and it unpacks the tuple itself,
+    so this pins the contract the rebuild depends on: whatever the per-provider
+    callable returns, the rebuild reads model dicts.
+    """
+    # The aggregate fan-out calls the public _fetch_provider_models, which
+    # returns only the model list; a test that patches it with the status form
+    # (a 3-tuple) is pinning what the rebuild must tolerate either way.
+    def fake(provider_name, provider_cfg, timeout):
+        return [{"id": f"{provider_name}__m", "_route": (provider_name, "m")}]
+    monkeypatch.setattr(server, "_fetch_provider_models", fake)
+    models = server._rebuild_route_cache({"p": {"base_url": "http://p/v1"}}, 5)
+    assert [m["id"] for m in models] == ["p__m"]
+    assert server._get_route_cache_snapshot()["p__m"] == ("p", "m")

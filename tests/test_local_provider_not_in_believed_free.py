@@ -371,3 +371,30 @@ def test_sync_does_not_clobber_an_edit_made_while_it_polls(
     # and it still did its own job
     assert "ollama/llama3.2-3b" in saved["model_reasoning"]
     assert not any(e.startswith("ollama/") for e in saved["believed_free"])
+
+
+def test_sync_keeps_reasoning_for_a_passthrough_local_id(monkeypatch, config_with_polluted_local):
+    """A local id containing "/" is a passthrough, not a native local model.
+
+    is_local_native_model_id rejects it, so the old prune compared against the
+    native set only and deleted its model_reasoning entry even though the
+    provider still serves it — breaking /local/<level> routing for it.
+    """
+    server_mod = _load_server(monkeypatch, config_with_polluted_local)
+    import threading as _real_threading
+
+    class _ImmediateThread:
+        def __init__(self, target, daemon=False, name=""):
+            self._target = target
+        def start(self):
+            self._target()
+
+    with patch.object(server_mod, "requests") as req_mock:
+        req_mock.get.return_value = _fake_ollama_models_resp(
+            ["llama3.2-3b", "openai/gpt-4o"])
+        server_mod._local_sync_done = False
+        with patch.object(_real_threading, "Thread", _ImmediateThread):
+            server_mod._sync_local_provider_models_once()
+
+    saved = _synced(config_with_polluted_local)
+    assert "ollama/openai/gpt-4o" in saved["model_reasoning"]

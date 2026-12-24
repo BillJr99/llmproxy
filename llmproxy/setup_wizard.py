@@ -367,11 +367,17 @@ def _edit_provider(name: str, existing: dict | None = None) -> dict:
     admin_api_key = _prompt_admin_api_key(name, ex)
     monthly_budget, warn_fraction = _prompt_budget(ex)
 
-    cfg = {
+    # Start from the existing provider and overwrite only what the prompts
+    # collected. Rebuilding from a fixed key set silently drops protocol,
+    # models_url, models_id_field, models_keep_task and any other key a
+    # template or a hand-edit put there, which turns a working provider into
+    # one that speaks the wrong dialect or discovers nothing.
+    cfg = dict(ex)
+    cfg.update({
         "base_url": base_url.rstrip("/"),
         "api_key": api_key,
         "model_filter": model_filter,
-    }
+    })
     if admin_api_key:
         cfg["admin_api_key"] = admin_api_key
     if monthly_budget is not None:
@@ -434,13 +440,18 @@ def _edit_server(existing: dict) -> dict:
     except ValueError:
         stream_timeout = DEFAULT_SERVER_CONFIG["stream_timeout"]
 
-    return {
+    # Carry every key the prompts did not ask about: a server block can hold an
+    # auth token, TLS paths or CORS settings, and rebuilding from the five
+    # prompted keys would delete them from config.json.
+    cfg = dict(existing)
+    cfg.update({
         "host": host,
         "port": port,
         "log_level": log_level,
         "request_timeout": req_timeout,
         "stream_timeout": stream_timeout,
-    }
+    })
+    return cfg
 
 
 # ---------------------------------------------------------------------------

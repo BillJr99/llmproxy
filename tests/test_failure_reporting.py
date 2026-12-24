@@ -96,6 +96,16 @@ def test_the_exhausted_pool_status_is_only_sanitised_when_it_misleads(S, statuse
     assert S._exhausted_pool_status(attempted) == expected
 
 
+def test_a_mixture_with_a_stateless_failure_is_not_relayed(S):
+    """A 400 plus a candidate that raised before answering is not unanimity.
+
+    Relaying the 400 tells the client the request is invalid and it may stop
+    retrying, when one candidate never produced a status at all.
+    """
+    assert S._exhausted_pool_status([("p0", "m0", 400), ("p1", "m1", None)]) == 502
+    assert S._exhausted_pool_status([("p0", "m0", None), ("p1", "m1", None)]) == 502
+
+
 def test_a_relayed_404_becomes_502_so_the_client_still_retries(S, monkeypatch):
     """The exact failure Hermes hit, end to end through the cycling loop."""
     body = {"error": {"message": "No endpoints found that support tool use."}}

@@ -58,6 +58,10 @@ def _to_gemini_request(payload: dict) -> dict:
     """Build a Gemini generateContent body from a canonical OpenAI payload."""
     contents: list[dict] = []
     system_parts: list[dict] = []
+    # Gemini matches a functionResponse to its functionCall by name, and the
+    # canonical tool message often carries only tool_call_id, so remember the
+    # name each id was issued for while walking the assistant turns.
+    id_to_name: dict[str, str] = {}
     for msg in payload.get("messages", []):
         role = msg.get("role")
         if role == "system":
@@ -69,10 +73,14 @@ def _to_gemini_request(payload: dict) -> dict:
                 resp = json.loads(msg.get("content") or "null")
             except (ValueError, TypeError):
                 resp = msg.get("content")
+            call_id = msg.get("tool_call_id") or ""
+            # functionResponse.name must be the functionCall's name; the id is
+            # only a fallback for a message that names neither.
+            name = msg.get("name") or id_to_name.get(call_id) or call_id or "tool"
             contents.append({
                 "role": "user",
                 "parts": [{"functionResponse": {
-                    "name": msg.get("name") or msg.get("tool_call_id") or "tool",
+                    "name": name,
                     "response": {"result": resp},
                 }}],
             })
@@ -87,7 +95,10 @@ def _to_gemini_request(payload: dict) -> dict:
                 args = json.loads(fn.get("arguments") or "{}")
             except (ValueError, TypeError):
                 args = {}
-            parts.append({"functionCall": {"name": fn.get("name"), "args": args}})
+            call_name = fn.get("name")
+            if tc.get("id"):
+                id_to_name[tc["id"]] = call_name
+            parts.append({"functionCall": {"name": call_name, "args": args}})
         if not parts:
             parts.append({"text": ""})
         contents.append({"role": "model" if role == "assistant" else "user", "parts": parts})
@@ -122,6 +133,27 @@ def _to_gemini_request(payload: dict) -> dict:
             decls.append(decl)
     if decls:
         body["tools"] = [{"functionDeclarations": decls}]
+        # Gemini defaults to AUTO; a required tool or an explicit function would
+        # be silently ignored without translating the caller's choice.
+        choice = payload.get("tool_choice")
+        mode = None
+        allowed = None
+        if choice == "required":
+            mode = "ANY"
+        elif choice == "none":
+            mode = "NONE"
+        elif choice == "auto":
+            mode = "AUTO"
+        elif isinstance(choice, dict):
+            fn = choice.get("function") or {}
+            if fn.get("name"):
+                mode = "ANY"
+                allowed = [fn["name"]]
+        if mode:
+            fcc: dict = {"mode": mode}
+            if allowed:
+                fcc["allowedFunctionNames"] = allowed
+            body["toolConfig"] = {"functionCallingConfig": fcc}
     return body
 
 
@@ -201,6 +233,11 @@ class GeminiOutbound(OutboundAdapter):
             data = json.loads(content)
         except (ValueError, TypeError):
             return content
+        # An upstream error body must reach the client as an error. Translating
+        # it would produce content=null with finish_reason "stop", which reads
+        # as a valid empty answer.
+        if data.get("error"):
+            return content
         candidates = data.get("candidates") or [{}]
         cand = candidates[0]
         text, tool_calls = _parts_to_message((cand.get("content") or {}).get("parts", []))
@@ -232,6 +269,16 @@ class GeminiOutbound(OutboundAdapter):
                 obj = json.loads(data)
             except (ValueError, TypeError):
                 continue
+            if obj.get("error"):
+                # Same as translate_response: a Gemini error payload is not a
+                # candidate, and translating it would look like an empty answer.
+                err = obj["error"]
+                yield {"object": "chat.completion.chunk", "model": obj.get("modelVersion", ""),
+                       "choices": [{"index": 0, "delta": {"content": None},
+                                    "finish_reason": None}],
+                       "error": {"message": err.get("message") or "upstream error",
+                                 "type": err.get("code") and str(err.get("code")) or "upstream_error"}}
+                return
             cand = (obj.get("candidates") or [{}])[0]
             text, tool_calls = _parts_to_message((cand.get("content") or {}).get("parts", []))
             delta: dict = {}

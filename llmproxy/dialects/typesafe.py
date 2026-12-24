@@ -98,11 +98,14 @@ def _question_for(name: str, spec: dict) -> tuple[str, dict]:
         return _choice(name, instructions, spec["enum"], [None] * len(spec["enum"]))
 
     if ftype == "integer" and isinstance(spec.get("minimum"), int) and isinstance(spec.get("maximum"), int):
-        levels = list(range(spec["minimum"], spec["maximum"] + 1))
-        if not 2 <= len(levels) <= _MAX_LEVELS:
+        # Compute the span without materializing it: range(0, 10**9) would build
+        # a multi-gigabyte list before the length check below ever ran.
+        span = spec["maximum"] - spec["minimum"] + 1
+        if not 2 <= span <= _MAX_LEVELS:
             raise ValueError(
                 f"field '{name}': an integer range becomes a score of 2 to {_MAX_LEVELS} "
-                f"levels, but minimum..maximum spans {len(levels)}")
+                f"levels, but minimum..maximum spans {span}")
+        levels = list(range(spec["minimum"], spec["maximum"] + 1))
         return (json.dumps([_SCORE, name, levels]),
                 {"type": "score", "instructions": instructions, "criteria": [str(v) for v in levels]})
 

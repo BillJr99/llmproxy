@@ -7,13 +7,12 @@ candidate with a larger budget twice (5 -> 80 -> 1280) before it answered.
 
 That behaviour is right — the alternative is handing the caller nothing — but
 the three values governing it were hardcoded constants with no way to tune them.
-They are `server` keys now, and the ceiling rose from 4096 to 65535.
+They are `server` keys now, and the ceiling stays 4096.
 
-That raise needs the clamp these tests pin. At 4096 the ceiling sat below almost
-every model's output cap, so it could not ask for more than a model could give.
-65535 is above what most models accept, and asking for more comes back as a 400
-— which walks to the next candidate safely enough, but spends a round trip and
-loses the answer the escalation existed to recover.
+4096 is below almost every model's output cap, so the escalation cannot ask for
+more than a model can give. The per-model clamp these tests pin still matters:
+an operator may raise the ceiling, and a model whose window is known must never
+be asked past it.
 """
 
 from __future__ import annotations
@@ -74,13 +73,13 @@ def test_the_factor_and_first_steps_are_unchanged(S):
     assert _ladder(S, 5)[:3] == [5, 80, 1280]
 
 
-def test_the_raised_ceiling_is_reachable(S):
-    """4096 was the old stopping point; it is not the stopping point now."""
-    assert max(_ladder(S, 5)) > 4096
+def test_the_ceiling_is_the_stopping_point(S):
+    """The ladder stops at the ceiling, and never past it."""
+    assert max(_ladder(S, 5)) == S._BUDGET_BUMP_CEILING
 
 
 def test_the_ceiling_is_the_configured_default(S):
-    assert _ladder(S, 5)[-1] == S._BUDGET_BUMP_CEILING == 65535
+    assert _ladder(S, 5)[-1] == S._BUDGET_BUMP_CEILING == 4096
 
 
 def test_an_uncapped_request_is_never_bumped(S):
@@ -103,25 +102,24 @@ def test_max_completion_tokens_is_bumped_too(S):
 # ── the per-model clamp ─────────────────────────────────────────────────────
 
 def test_a_known_window_caps_the_bump(tmp_path, monkeypatch):
-    """The guard that makes a 65535 ceiling safe. A model whose window is 8192
-    must never be asked for more, however high the ceiling is set."""
-    S = _server(tmp_path, monkeypatch, model_context={"p1/small": 8192})
+    """A model whose window is below the ceiling must never be asked past it."""
+    S = _server(tmp_path, monkeypatch, model_context={"p1/small": 2048})
     ladder = _ladder(S, 5, "p1", "small")
-    assert max(ladder) == 8192
-    assert all(step <= 8192 for step in ladder)
+    assert max(ladder) == 2048
+    assert all(step <= 2048 for step in ladder)
 
 
 def test_an_unknown_window_leaves_the_ceiling_alone(tmp_path, monkeypatch):
     """GUARD: absent metadata is neutral, matching how context fit treats a
     missing context_length. It must never make things worse."""
     S = _server(tmp_path, monkeypatch, model_context={"p1/other": 8192})
-    assert max(_ladder(S, 5, "p1", "unknown-model")) == 65535
+    assert max(_ladder(S, 5, "p1", "unknown-model")) == S._BUDGET_BUMP_CEILING
 
 
 def test_no_provider_name_leaves_the_ceiling_alone(S):
     """GUARD: callers that pass no provider (and every pre-existing test) keep
     the unclamped behaviour."""
-    assert max(_ladder(S, 5, None, "m1")) == 65535
+    assert max(_ladder(S, 5, None, "m1")) == S._BUDGET_BUMP_CEILING
 
 
 def test_a_bare_model_key_clamps_on_every_provider(tmp_path, monkeypatch):

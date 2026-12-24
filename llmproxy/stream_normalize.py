@@ -404,6 +404,10 @@ def normalize_sse_stream(byte_iter: Iterable[bytes], model: str = "") -> Iterato
     for chunk in byte_iter:
         if not chunk:
             continue
+        # A streaming source may yield str (Werkzeug encodes it); the buffer and
+        # every downstream step are bytes.
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "replace")
         buf += chunk
         for event in _split_events(buf):
             out = _normalize_event(event, state)

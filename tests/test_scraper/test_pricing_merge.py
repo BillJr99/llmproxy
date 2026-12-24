@@ -100,3 +100,21 @@ def test_a_live_source_still_beats_a_pinned_rate(monkeypatch):
     monkeypatch.setattr(ufm, "fetch_pricing_map", lambda *a, **k: {})
     _merge_pricing(sidecar, updates, litellm_ran=True)
     assert sidecar["pricing"]["typesafe/jev-1.13.0"] == live
+
+
+def test_a_model_newly_added_to_believed_free_loses_its_price(monkeypatch):
+    """The strip must use the post-update free set, not the pre-update one.
+
+    _merge_pricing runs before apply_updates, so a model this run promotes into
+    believed_free is not yet in sidecar['providers'][*]['believed_free']. Without
+    counting updates[*]['add'] it keeps its paid price, and compute_cost then
+    charges free-tier requests for it.
+    """
+    monkeypatch.setattr(ufm, "fetch_pricing_map", lambda *a, **k: {})
+    sidecar = _sidecar({"p/m": _B})
+    ev = [Evidence(provider="p", model_id="p/m", is_free=True, source="openrouter",
+                   confidence="high", url="u")]
+    updates = aggregate(ev, sidecar, catalog_succeeded=set())
+    assert updates["p"]["add"] == ["p/m"]
+    assert _merge_pricing(sidecar, updates, litellm_ran=True) is True
+    assert "p/m" not in sidecar["pricing"]

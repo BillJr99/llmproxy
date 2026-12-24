@@ -366,11 +366,18 @@ def add_anthropic_breakpoints(body: dict, ttl: str = "5m") -> dict:
     return out
 
 
-def _mark_chat_message(msg: dict, marker: dict) -> bool:
+def _mark_chat_message(msg: dict, marker: dict, allow_tool_string: bool = False) -> bool:
     """Mark one OpenAI chat message's last text part, converting a string."""
     content = msg.get("content")
     if isinstance(content, str):
         if not content:
+            return False
+        # A tool message's content is a string by the OpenAI chat schema, and
+        # add_chat_breakpoints is reached with inject_markers on a *generic*
+        # OpenAI-compatible server too. Turning that string into a parts array
+        # makes such a server reject the whole request, so the marker is only
+        # applied where the caller asked for it (OpenRouter's own schema).
+        if msg.get("role") == "tool" and not allow_tool_string:
             return False
         msg["content"] = [{"type": "text", "text": content, "cache_control": dict(marker)}]
         return True
@@ -382,13 +389,17 @@ def _mark_chat_message(msg: dict, marker: dict) -> bool:
     return False
 
 
-def add_chat_breakpoints(body: dict, ttl: str = "5m") -> dict:
+def add_chat_breakpoints(body: dict, ttl: str = "5m", allow_tool_string: bool = True) -> dict:
     """OpenAI chat body -> a copy with content-part ``cache_control`` markers.
 
     The OpenRouter form: a marker on the last text part of the last system
     message and of the newest user or tool-result message, so an agent loop
     keeps extending the cache through its tool iterations. Assistant turns are
     left alone.
+
+    ``allow_tool_string`` is False on a generic OpenAI-compatible server: there
+    a tool message's ``content`` must stay a string, so the marker is left off
+    it instead of rewriting the content into a parts array.
     """
     if has_client_markers(body):
         return body
@@ -404,7 +415,7 @@ def add_chat_breakpoints(body: dict, ttl: str = "5m") -> dict:
             break
     for msg in reversed(messages):
         if isinstance(msg, dict) and msg.get("role") in ("user", "tool"):
-            if _mark_chat_message(msg, marker):
+            if _mark_chat_message(msg, marker, allow_tool_string=allow_tool_string):
                 break
     out["messages"] = messages
     return out
@@ -464,7 +475,11 @@ def apply(
             inject == "auto" and _is_openrouter(base_url) and _is_claude_model(model)
         )
         if wants_markers:
-            body = add_chat_breakpoints(body, ttl)
+            # OpenRouter accepts a parts array as a tool message's content; a
+            # generic OpenAI-compatible server does not, and there the marker
+            # moves off the tool message rather than reshaping it.
+            body = add_chat_breakpoints(
+                body, ttl, allow_tool_string=_is_openrouter(base_url))
 
     if protocol in ("openai", "responses") and _is_openai(base_url):
         extra: dict = {}

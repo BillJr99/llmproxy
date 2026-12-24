@@ -102,6 +102,13 @@ def test_bounded_integer_becomes_a_score_and_non_string_enum_a_json_choice():
     assert "stars" in q[_qid("s", "stars", [1, 2, 3, 4, 5])]["instructions"]
 
 
+def test_wide_integer_range_is_rejected_without_materializing_it():
+    """A 10**9-wide range must fail on the span, not build a billion-element list."""
+    with pytest.raises(ValueError, match="levels"):
+        to_systemone_request({**_CHAT, "response_format": _schema(
+            {"score": {"type": "integer", "minimum": 0, "maximum": 1000000000}})})
+
+
 def test_nullable_type_list_is_accepted():
     body = to_systemone_request({**_CHAT, "response_format": _schema(
         {"ok": {"type": ["boolean", "null"]}})})

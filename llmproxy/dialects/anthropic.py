@@ -180,7 +180,13 @@ def _openai_to_anthropic_messages(messages: list[dict]) -> tuple[list, list[dict
             marker = _last_marker(msg.get("content"))
             if marker:
                 result["cache_control"] = marker
-            out.append({"role": "user", "content": [result]})
+            # Anthropic requires roles to alternate, and one assistant turn with
+            # N tool calls is answered by N tool messages: folding them into one
+            # user turn keeps assistant,user,user from being rejected.
+            if out and out[-1].get("role") == "user" and isinstance(out[-1].get("content"), list):
+                out[-1]["content"].append(result)
+            else:
+                out.append({"role": "user", "content": [result]})
             continue
         if role == "assistant":
             blocks: list[dict] = _canonical_text_blocks(msg.get("content"))
@@ -244,6 +250,19 @@ def _to_anthropic_request(payload: dict) -> dict:
             tools.append(entry)
     if tools:
         body["tools"] = tools
+        # Anthropic defaults to "auto"; a required tool or an explicit function
+        # would be silently ignored without translating the caller's choice.
+        choice = payload.get("tool_choice")
+        if choice == "required":
+            body["tool_choice"] = {"type": "any"}
+        elif choice == "none":
+            body["tool_choice"] = {"type": "none"}
+        elif choice == "auto":
+            body["tool_choice"] = {"type": "auto"}
+        elif isinstance(choice, dict):
+            fn = choice.get("function") or {}
+            if fn.get("name"):
+                body["tool_choice"] = {"type": "tool", "name": fn["name"]}
     return body
 
 
@@ -562,6 +581,19 @@ class AnthropicOutbound(OutboundAdapter):
             elif etype == "message_delta":
                 finish = _STOP_TO_FINISH.get((obj.get("delta") or {}).get("stop_reason"), "stop")
                 usage.update(obj.get("usage") or {})
+            elif etype == "error":
+                # Without this branch the error event falls through and the stream
+                # ends with finish_reason "stop": the client sees an empty
+                # successful completion instead of the upstream failure.
+                err = obj.get("error") or {}
+                yield {"object": "chat.completion.chunk", "model": model, "choices": [{
+                    "index": 0, "delta": {"content": None},
+                    "finish_reason": None,
+                }], "error": {
+                    "message": err.get("message") or "upstream error",
+                    "type": err.get("type") or "upstream_error",
+                }}
+                return
             elif etype == "message_stop":
                 break
         final = {"object": "chat.completion.chunk", "model": model,

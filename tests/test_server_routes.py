@@ -67,6 +67,24 @@ def test_models_endpoint_registered(client):
     assert "data" in body, f"expected 'data' key in response, got keys={list(body.keys())}"
 
 
+def test_public_config_block_filters_nested_secret_names():
+    """A credential under a harmless parent name must not be published."""
+    block = {
+        "host": "0.0.0.0",
+        "auth": {"api_key": "sk-secret-value", "realm": "proxy"},
+        "proxy": {"password": "hunter2", "url": "http://p:8080"},
+        "tls": {"cert": "/etc/cert.pem"},
+    }
+    from llmproxy import server as server_mod
+    out = server_mod._public_config_block(block)
+    # The credential keys are gone; harmless siblings survive, and a parent
+    # whose every child was a secret disappears with them.
+    assert out["auth"] == {"realm": "proxy"}
+    assert "proxy" not in out
+    assert out["host"] == "0.0.0.0"
+    assert out["tls"] == {"cert": "/etc/cert.pem"}
+
+
 def test_models_rechecks_disk_before_no_providers_warning(server, monkeypatch):
     """/v1/models must re-read config from disk before declaring it empty.
 
