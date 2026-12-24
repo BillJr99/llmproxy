@@ -5332,7 +5332,8 @@ because each was written around a failure mode rather than around a function:
 
 CI runs the same checks on every push and pull request — see
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). It runs:
-- `pytest` on Python 3.12, the version the Docker image runs, split across six file shards.
+- `pytest` on Python 3.12, the version the Docker image runs, split across six shards.
+  Three slow calls in `tests/test_admin_api.py` run on other shards and are deselected from that file.
   The job named `test (3.12)` passes only when every shard passed, the junit count equals
   `pytest --collect-only` (a count of zero fails), and the summary prints the combined coverage report.
   Each shard also prints its own coverage report.

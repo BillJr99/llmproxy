@@ -57,9 +57,13 @@ def collected_count(text: str) -> int:
     if verbose:
         return verbose[-1]
     file_counts = [int(n) for n in _FILE_COUNT.findall(text)]
-    if not file_counts:
-        raise ValueError("no pytest collected count")
-    return sum(file_counts)
+    if file_counts:
+        return sum(file_counts)
+    # pytest 8 --collect-only -q prints one node id per line and no total.
+    nodes = [line for line in text.splitlines() if ".py::" in line]
+    if nodes:
+        return len(nodes)
+    raise ValueError("no pytest collected count")
 
 
 def junit_totals(path: Path) -> tuple[int, int, int]:
@@ -91,6 +95,34 @@ def check_shards(directory: Path, shards: int, collected: int) -> str | None:
     return None
 
 
+# Measured on run 51483918222. They share one file, so file sharding ran them
+# in series and that shard took 7m47s. Each one is pinned to another shard.
+SLOW_ADMIN = (
+    "tests/test_admin_api.py::test_routing_metadata_never_lists_a_normalized_join_key",
+    "tests/test_admin_api.py::test_routing_metadata_pages_and_filters_server_side",
+    "tests/test_admin_api.py::test_routing_metadata_reports_effective_values_and_their_layers",
+)
+SLOW_FILE = "tests/test_admin_api.py"
+
+
+def shard_args(groups: list[list[str]]) -> list[list[str]]:
+    """Pytest args for each shard. The slow admin calls are not run with their file."""
+    if len(groups) < len(SLOW_ADMIN) + 1 or not any(SLOW_FILE in group for group in groups):
+        return [list(group) for group in groups]
+    owner = next(i for i, group in enumerate(groups) if SLOW_FILE in group)
+    pin_at = [i for i in range(len(groups)) if i != owner][: len(SLOW_ADMIN)]
+    args: list[list[str]] = []
+    for i, group in enumerate(groups):
+        tokens = list(group)
+        if i == owner:
+            tokens = [f"--deselect={node}" for node in SLOW_ADMIN] + tokens
+        for node, shard in zip(SLOW_ADMIN, pin_at, strict=True):
+            if shard == i:
+                tokens.append(node)
+        args.append(tokens)
+    return args
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
@@ -100,7 +132,7 @@ def _cmd_paths(args: argparse.Namespace) -> int:
     if args.shard < 0 or args.shard >= args.shards:
         print(f"shard {args.shard} is outside 0..{args.shards - 1}", file=sys.stderr)
         return 2
-    paths = groups[args.shard]
+    paths = shard_args(groups)[args.shard]
     if not paths:
         print(f"shard {args.shard} has no test files", file=sys.stderr)
         return 2

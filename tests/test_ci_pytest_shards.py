@@ -5,11 +5,14 @@ from pathlib import Path
 import pytest
 
 from scripts.ci_pytest_shards import (
+    SLOW_ADMIN,
+    SLOW_FILE,
     assign,
     check_shards,
     collected_count,
     junit_totals,
     list_test_files,
+    shard_args,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +27,23 @@ def test_real_tree_is_a_partition():
         assert sorted(got) == expect
         assert len(got) == len(set(got))
         assert all(groups)
+
+
+def test_slow_admin_calls_leave_their_file():
+    files = list_test_files(ROOT)
+    groups = assign(files, ROOT, 6)
+    args = shard_args(groups)
+    owner = next(i for i, group in enumerate(groups) if SLOW_FILE in group)
+    homes = []
+    for node in SLOW_ADMIN:
+        found = [i for i, tokens in enumerate(args) if node in tokens]
+        assert found != [owner]
+        assert len(found) == 1
+        assert f"--deselect={node}" in args[owner]
+        assert node not in args[owner]
+        homes.append(found[0])
+    assert len(set(homes)) == 3
+    assert owner not in homes
 
 
 def test_pytest_file_patterns_are_both_included(tmp_path: Path):
@@ -53,6 +73,7 @@ def test_collected_count_reads_the_last_line():
     assert collected_count("1 test collected in 0.01s\n") == 1
     assert collected_count("collected 4 items in 0.02s\n") == 4
     assert collected_count("tests/test_a.py: 2\ntests/test_b.py: 5\n") == 7
+    assert collected_count("tests/test_a.py::test_one\ntests/test_a.py::test_two\n") == 2
     with pytest.raises(ValueError):
         collected_count("no tests collected\n")
 
