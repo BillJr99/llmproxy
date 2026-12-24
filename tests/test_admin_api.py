@@ -406,7 +406,7 @@ def test_routing_metadata_reports_effective_values_and_their_layers(client):
                             "free_limits", "layers", "grades"}
 
 
-def test_routing_metadata_never_lists_a_normalized_join_key(client, cfg_path):
+def test_routing_metadata_never_lists_a_normalized_join_key(client, cfg_path, monkeypatch):
     """Rows must be routing targets, not the learned layer's join keys.
 
     The learned layer is keyed by normalize_model_id on purpose, so one entry
@@ -427,6 +427,19 @@ def test_routing_metadata_never_lists_a_normalized_join_key(client, cfg_path):
     }), encoding="utf-8")
     from llmproxy import server
     server._reset_routing_sidecar_cache()
+
+    # Each page rebuilds every row and then slices. The assertions only need
+    # the ids, so reuse the first full build for the later pages.
+    import llmproxy.admin as admin_mod
+    real_rows = admin_mod._routing_rows
+    built: dict[str, list] = {}
+
+    def _rows_once(config, q=""):
+        if q not in built:
+            built[q] = real_rows(config, q)
+        return built[q]
+
+    monkeypatch.setattr(admin_mod, "_routing_rows", _rows_once)
 
     # The page is capped at 500 rows and sorted by id, so the bundled catalog
     # growing past 500 models pushes a "groq/..." row off the first page. Pull
