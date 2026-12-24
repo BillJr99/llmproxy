@@ -17,12 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_real_tree_is_a_partition():
     files = list_test_files(ROOT)
-    groups = assign(files, ROOT, 3)
-    got = [path for group in groups for path in group]
     expect = sorted(path.relative_to(ROOT).as_posix() for path in files)
-    assert sorted(got) == expect
-    assert len(got) == len(set(got))
-    assert all(groups)
+    for n in (3, 6):
+        groups = assign(files, ROOT, n)
+        got = [path for group in groups for path in group]
+        assert sorted(got) == expect
+        assert len(got) == len(set(got))
+        assert all(groups)
 
 
 def test_pytest_file_patterns_are_both_included(tmp_path: Path):
@@ -50,8 +51,15 @@ def test_collected_count_reads_the_last_line():
     text = "tests/test_a.py::test_one\n2 tests collected in 0.01s\n"
     assert collected_count(text) == 2
     assert collected_count("1 test collected in 0.01s\n") == 1
+    assert collected_count("collected 4 items in 0.02s\n") == 4
+    assert collected_count("tests/test_a.py: 2\ntests/test_b.py: 5\n") == 7
     with pytest.raises(ValueError):
         collected_count("no tests collected\n")
+
+
+def test_collected_count_sums_pytest9_file_lines():
+    text = "tests/test_a.py: 2\ntests/test_scraper/test_b.py: 5\n"
+    assert collected_count(text) == 7
 
 
 def _write_junit(directory: Path, shard: int, tests: int, failures: int = 0) -> None:

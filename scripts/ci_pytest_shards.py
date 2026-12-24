@@ -14,7 +14,11 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-_COLLECTED = re.compile(r"(?m)^(\d+) tests? collected\b")
+# Verbose pytest: "2 tests collected" or "collected 2 items".
+# Quiet pytest (--collect-only -q, which CI uses): "tests/test_a.py: 2".
+_COLLECTED_LINE = re.compile(r"(?m)^(?:(\d+) tests? collected|collected (\d+) items?)\b")
+# pytest --collect-only -q prints "tests/test_a.py: 12" and no total line.
+_FILE_COUNT = re.compile(r"(?m)^.+\.py:\s+(\d+)\s*$")
 
 
 def list_test_files(root: Path) -> list[Path]:
@@ -49,10 +53,13 @@ def assign(files: list[Path], root: Path, shards: int) -> list[list[str]]:
 
 
 def collected_count(text: str) -> int:
-    matches = _COLLECTED.findall(text)
-    if not matches:
+    verbose = [int(a or b) for a, b in _COLLECTED_LINE.findall(text)]
+    if verbose:
+        return verbose[-1]
+    file_counts = [int(n) for n in _FILE_COUNT.findall(text)]
+    if not file_counts:
         raise ValueError("no pytest collected count")
-    return int(matches[-1])
+    return sum(file_counts)
 
 
 def junit_totals(path: Path) -> tuple[int, int, int]:

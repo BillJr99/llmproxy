@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The suite is one 9 minute pytest process. Three shards run it at once.
+  # The suite is one pytest process. Six shards run it at once.
   # "test (3.12)" stays the summary name so the old check still means the suite passed.
   test-shard:
     name: test shard ${{ matrix.shard }}
@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
 
@@ -40,7 +40,7 @@ jobs:
       - name: Run pytest
         run: |
           set -euo pipefail
-          python scripts/ci_pytest_shards.py paths --shards 3 --shard ${{ matrix.shard }} > shard-paths.txt
+          python scripts/ci_pytest_shards.py paths --shards 6 --shard ${{ matrix.shard }} > shard-paths.txt
           mapfile -t paths < shard-paths.txt
           if [ "${#paths[@]}" -eq 0 ]; then
             echo "shard ${{ matrix.shard }} has no test files"
@@ -48,7 +48,7 @@ jobs:
           fi
           # Visible name: upload-artifact@v4 skips dotfiles, so .coverage never arrives.
           COVERAGE_FILE=coverage.data \
-            pytest --cov=llmproxy --cov=scripts --cov-report=term-missing -ra \
+            pytest --cov=llmproxy --cov=scripts --cov-report=term-missing -ra --durations=20 \
             --junitxml=shard-results.xml "${paths[@]}"
 
       - name: Upload shard results
@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           pytest --collect-only -q > collect.txt
-          python scripts/ci_pytest_shards.py check --shards 3 --collected collect.txt shard-results
+          python scripts/ci_pytest_shards.py check --shards 6 --collected collect.txt shard-results
           if [ "${{ needs.test-shard.result }}" != "success" ]; then
             echo "a test shard failed"
             exit 1
@@ -116,8 +116,8 @@ jobs:
             cp "$data" "coverage-parts/.coverage.$i"
             i=$((i + 1))
           done < <(find coverage-files -name coverage.data | sort)
-          if [ "$i" -ne 3 ]; then
-            echo "expected 3 coverage files, found $i"
+          if [ "$i" -ne 6 ]; then
+            echo "expected 6 coverage files, found $i"
             exit 1
           fi
           python -m coverage combine coverage-parts
