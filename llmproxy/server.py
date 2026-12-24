@@ -11587,18 +11587,33 @@ def routing_layer_index(
     entries that is 5,800 string lowers per key, per row, to test a three-element
     id set — seconds of CPU for one page.
 
-    The index turns each test into a set intersection against a set built once.
-    It is derived only from the same layers, so the answer per row is unchanged.
+<longcat_arg_value>    The index turns each test into a set intersection against a set built once.
+
+    Both sides of every intersection are lowered, so the comparison is the same
+    case-insensitive one ``_model_fact_keys`` produces for a real lookup: an id
+    is filed lowercase, and a hand-written mixed-case key still matches it. A
+    non-list/non-dict value contributes nothing, exactly as the old per-row
+    ``isinstance`` checks skipped it, so a string value cannot be iterated into
+    single characters that false-positive on a short id.
+
+    Derived only from the same layers, so the answer per row is unchanged.
     """
     index: dict[str, tuple] = {}
     for name, layer in layers:
-        lists = {key: frozenset(
-                     e.lower() for e in (layer.get(key) or [])
-                     if isinstance(e, str))
-                 for key in _ROUTING_LIST_KEYS}
-        dicts = {key: frozenset(k.lower() for k in (layer.get(key) or {})
-                                if isinstance(k, str) and k != "_note")
-                 for key in _ROUTING_DICT_KEYS}
+        raw_lists = []
+        for key in _ROUTING_LIST_KEYS:
+            value = layer.get(key)
+            raw_lists.append(frozenset(
+                e.lower() for e in value if isinstance(e, str))
+                if isinstance(value, list) else frozenset())
+        lists = dict(zip(_ROUTING_LIST_KEYS, raw_lists, strict=True))
+        raw_dicts = []
+        for key in _ROUTING_DICT_KEYS:
+            value = layer.get(key)
+            raw_dicts.append(frozenset(
+                k.lower() for k in value if isinstance(k, str) and k != "_note")
+                if isinstance(value, dict) else frozenset())
+        dicts = dict(zip(_ROUTING_DICT_KEYS, raw_dicts, strict=True))
         index[name] = (lists, dicts)
     return index
 
@@ -11622,7 +11637,11 @@ def routing_fact_sources(
     """
     out: dict[str, list[str]] = {}
     upstream = model_id.split("/", 1)[1] if "/" in model_id and provider_name else model_id
-    forms = set(_model_fact_keys(provider_name or model_id.split("/", 1)[0], upstream))
+    # Lowered here as well as in the index, so both sides of every intersection
+    # are normalized: _model_fact_keys already lowers, but the model_id form did
+    # not before it reached a lowered index.
+    forms = {f.lower() for f in
+             _model_fact_keys(provider_name or model_id.split("/", 1)[0], upstream)}
     forms.add(model_id.lower())
     chosen = layers if layers is not None else routing_layers(config, config_path)
     idx = index if index is not None else routing_layer_index(chosen)
