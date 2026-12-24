@@ -398,3 +398,55 @@ def test_sync_adds_no_reasoning_for_a_cloud_passthrough_id(monkeypatch, config_w
     saved = _synced(config_with_polluted_local)
     assert "ollama/openai/gpt-4o" not in saved["model_reasoning"]
     assert "ollama/llama3.2-3b" in saved["model_reasoning"]
+
+
+# ─── 4. A passthrough id keeps a hand-written tier while the host lists it ─────
+
+def _run_sync(monkeypatch, config_path, listed_ids):
+    """Run the local sync once against a fake Ollama catalog."""
+    server_mod = _load_server(monkeypatch, config_path)
+    import threading as _real_threading
+
+    class _ImmediateThread:
+        def __init__(self, target, daemon=False, name=""):
+            self._target = target
+        def start(self):
+            self._target()
+
+    with patch.object(server_mod, "requests") as req_mock:
+        req_mock.get.return_value = _fake_ollama_models_resp(listed_ids)
+        server_mod._local_sync_done = False
+        with patch.object(_real_threading, "Thread", _ImmediateThread):
+            server_mod._sync_local_provider_models_once()
+    return _synced(config_path)
+
+
+def test_a_listed_passthrough_id_keeps_its_hand_written_tier(monkeypatch, tmp_path):
+    """A "/" id the host still lists keeps a person's model_reasoning entry.
+
+    The sync never adds one for it (cloud-backed), but pruning it while the host
+    lists it would silently remove a tier a person chose.
+    """
+    cfg = {
+        "providers": {"ollama": {"base_url": "http://localhost:11434/v1",
+                                 "api_key": "ollama", "model_filter": None}},
+        "server": {"host": "127.0.0.1", "port": 8080, "log_level": "ERROR",
+                   "request_timeout": 5, "stream_timeout": 5},
+    }
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps(cfg))
+    # Seed the entry the person wrote, in the sidecar's curated section.
+    side = tmp_path / "routing_metadata.json"
+    side.write_text(json.dumps({"curated": {
+        "model_reasoning": {"ollama/openai/gpt-4o": "flagship"},
+        "believed_free": [], "free_limits": {},
+    }}))
+
+    saved = _run_sync(monkeypatch, p, ["llama3.2-3b", "openai/gpt-4o"])
+    assert saved["model_reasoning"].get("ollama/openai/gpt-4o") == "flagship"
+    # The sync's own addition still happens for the native id.
+    assert "ollama/llama3.2-3b" in saved["model_reasoning"]
+
+    # Once the host stops listing it, the entry is stale and goes.
+    saved = _run_sync(monkeypatch, p, ["llama3.2-3b"])
+    assert "ollama/openai/gpt-4o" not in saved["model_reasoning"]

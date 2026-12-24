@@ -173,7 +173,8 @@ def test_existing_foreign_branch_is_not_force_updated():
     responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
                   json={"object": {"sha": "someoneelsessha"}}, status=200)
     responses.add(responses.GET, f"{base}/git/commits/someoneelsessha",
-                  json={"commit": {"message": "a teammate's commit"}}, status=200)
+                  json={"sha": "someoneelsessha", "message": "a teammate's commit",
+                        "tree": {"sha": "t"}}, status=200)
 
     with pytest.raises(RuntimeError, match="refusing to force-update"):
         create_or_update_pr(
@@ -204,7 +205,7 @@ def test_existing_branch_at_our_last_commit_is_force_updated():
     responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
                   json={"object": {"sha": "ourlastsha"}}, status=200)
     responses.add(responses.GET, f"{base}/git/commits/ourlastsha",
-                  json={"commit": {"message": "x"}}, status=200)
+                  json={"sha": "ourlastsha", "message": "x", "tree": {"sha": "t"}}, status=200)
     responses.add(responses.PATCH, f"{base}/git/refs/heads/auto/providers", json={}, status=200)
     responses.add(responses.POST, f"{base}/pulls", json={"html_url": "u"}, status=201)
 
@@ -237,3 +238,32 @@ def test_branch_named_as_the_base_is_refused():
             files={"llmproxy/providers.json": "{}"}, title="x", body="y",
         )
     assert not any(c.request.method == "PATCH" for c in responses.calls)
+
+
+@responses.activate
+def test_own_branch_with_a_multiline_title_matches_on_the_first_line():
+    """The commit message carries the title plus a body; the first line counts."""
+    base = f"{API}/repos/{OWNER}/{REPO}"
+    responses.add(responses.GET, f"{base}/git/ref/heads/main",
+                  json={"object": {"sha": "basesha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/basesha",
+                  json={"tree": {"sha": "basetree"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/trees/basetree",
+                  json={"tree": [], "truncated": False}, status=200)
+    responses.add(responses.POST, f"{base}/git/blobs", json={"sha": "blob1"}, status=201)
+    responses.add(responses.POST, f"{base}/git/trees", json={"sha": "newtree"}, status=201)
+    responses.add(responses.POST, f"{base}/git/commits", json={"sha": "newcommit"}, status=201)
+    responses.add(responses.POST, f"{base}/git/refs", json={"message": "exists"}, status=422)
+    responses.add(responses.GET, f"{base}/git/ref/heads/auto/providers",
+                  json={"object": {"sha": "ourlastsha"}}, status=200)
+    responses.add(responses.GET, f"{base}/git/commits/ourlastsha",
+                  json={"sha": "ourlastsha", "message": "x\n\nbody", "tree": {"sha": "t"}},
+                  status=200)
+    responses.add(responses.PATCH, f"{base}/git/refs/heads/auto/providers", json={}, status=200)
+    responses.add(responses.POST, f"{base}/pulls", json={"html_url": "u"}, status=201)
+
+    url = create_or_update_pr(
+        token="t", owner=OWNER, repo=REPO, base="main", branch="auto/providers",
+        files={"llmproxy/providers.json": "{}"}, title="x", body="y",
+    )
+    assert url == "u"

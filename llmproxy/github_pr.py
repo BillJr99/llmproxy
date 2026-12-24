@@ -182,8 +182,9 @@ def create_or_update_pr(
         current = existing.json().get("object", {}).get("sha") if existing.ok else None
         if current != base_sha:
             head = _gh("GET", f"{_API}/repos/{owner}/{repo}/git/commits/{current}", token) if current else None
-            message = head.json().get("commit", {}).get("message") if head is not None and head.ok else None
-            if message != title:
+            # The commit endpoint answers with "message" at the top level.
+            message = head.json().get("message") if head is not None and head.ok else None
+            if (message or "").splitlines()[0:1] != [title]:
                 raise RuntimeError(
                     f"ref refs/heads/{branch} already exists and is not one this "
                     "automation created; refusing to force-update it"

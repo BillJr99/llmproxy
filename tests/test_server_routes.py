@@ -77,8 +77,9 @@ def test_public_config_block_filters_nested_secret_names():
     }
     from llmproxy import server as server_mod
     out = server_mod._public_config_block(block)
-    # The credential keys are gone and harmless siblings survive. "proxy" is
-    # itself a credential-shaped name, so it hides its harmless children too.
+    # The credential keys are gone and harmless siblings survive. "proxy" is a
+    # settings container here, so its harmless children are published with the
+    # credential-shaped one dropped.
     assert out["auth"] == {"realm": "proxy"}
     assert out["proxy"] == {"url": "http://p:8080"}
     assert out["host"] == "0.0.0.0"
@@ -532,3 +533,27 @@ def test_provider_hint_is_unchanged_when_providers_exist(client, server):
     """The no-providers short-circuit must not swallow the pool-shaped hints."""
     hint = server._virtual_model_hint("llmproxy__vision")
     assert "No providers are configured" not in hint
+
+
+def test_public_config_block_hides_a_string_proxy_url():
+    """A proxy given as a bare URL string is a credential, not a container."""
+    from llmproxy import server as server_mod
+
+    out = server_mod._public_config_block(
+        {"proxy": "http://user:pass@host:8080", "host": "0.0.0.0"})
+    assert "proxy" not in out
+    assert out["host"] == "0.0.0.0"
+
+
+def test_public_config_block_strips_url_credentials():
+    """user:password@ is dropped from any published URL, dict, list or string."""
+    from llmproxy import server as server_mod
+
+    out = server_mod._public_config_block({
+        "url": "http://u:p@h:8080/v1",
+        "endpoints": ["http://u:p@h:8080/a", "http://plain:8080/b"],
+        "nested": {"url": "http://u:p@h:8080/v1"},
+    })
+    assert out["url"] == "http://u@h:8080/v1"
+    assert out["endpoints"] == ["http://u@h:8080/a", "http://plain:8080/b"]
+    assert out["nested"] == {"url": "http://u@h:8080/v1"}

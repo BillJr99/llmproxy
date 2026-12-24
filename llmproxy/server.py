@@ -265,19 +265,17 @@ _VIRTUAL_RETRY_BACKOFF: float = 0.5
 # Factor 16 rather than a gentler ramp because the models that hit this are
 # reasoning models: one starved at 8 tokens is starved at 32 and at 128 too, so
 # the intermediate rungs are pure waste — three full round trips to learn what
-# the first one already implied. Sixteen reaches the ceiling in at most three
-# bumps from any starting budget (8 -> 128 -> 2048 -> 4096; from 256, one), so
-# the fourth retry is margin for an unusually small budget rather than a step
-# that normally fires: _bumped_budget returns None at the ceiling and the loop
-# exits without spending a call.
+# the first one already implied. Sixteen reaches the ceiling in at most four
+# bumps from any starting budget (8 -> 128 -> 2048 -> 32768 -> 65535), so a
+# later retry is margin for an unusually small budget rather than a step that
+# normally fires: _bumped_budget returns None at the ceiling and the loop exits
+# without spending a call.
 #
-# The ceiling stays 4096 deliberately. Nothing in llmproxy knows any model's
-# real maximum output, so a higher ceiling risks asking for more than the model
-# allows — and a provider answers that with a 400, which turns a recoverable
-# empty completion into a hard failure. Raising it would need per-model output
-# caps first.
+# The ceiling is high on purpose, and is clamped per model below: nothing in
+# llmproxy knows a model's real maximum output, so a model whose context window
+# is known never gets a budget past it. An unknown window is left alone.
 _BUDGET_BUMP_FACTOR: int = 16
-_BUDGET_BUMP_CEILING: int = 4096
+_BUDGET_BUMP_CEILING: int = 65535
 _BUDGET_BUMP_MAX_RETRIES: int = 4
 # Stable per-process timestamp used as the OpenAI-standard ``created`` fallback
 # for models whose upstream listing omits it (and for synthetic virtual models).
@@ -3255,9 +3253,12 @@ def _sync_local_provider_models_once() -> None:
                 modified = True
                 logger.info("[local-sync] Removed %s from free_limits.", k)
 
-            # Prune stale model_reasoning entries that this provider previously
-            # contributed but no longer serves.
-            stale_mr = [k for k in existing_mr if k.startswith(prefix) and k not in live_native]
+            # Prune only the entries for ids the host no longer lists. An id the
+            # host still serves keeps its tier even when it is a cloud-backed
+            # passthrough: a person may have put it there on purpose.
+            live_qualified = {f"{prefix}{mid}" for mid in live_ids}
+            stale_mr = [k for k in existing_mr
+                        if k.startswith(prefix) and k not in live_qualified]
             for k in stale_mr:
                 drop_mr.add(k)
                 modified = True
@@ -8786,12 +8787,12 @@ def _budget_ceiling_for(provider_name: str | None, upstream_id: str | None,
                         config: dict | None = None) -> int:
     """The escalation ceiling for one model: configured, clamped to its window.
 
-    The default ceiling is 4096, which is below almost every model's output cap,
-    so it cannot ask for more than a model can give. An operator may raise it;
-    when a model's window is known, the window still caps the bump, because
-    asking past it comes back as a 400 — degrading safely, since 4xx walks to the
-    next candidate, but spending a round trip and losing the very answer the
-    escalation exists to recover.
+    The configured ceiling alone was safe while it was 4096, which is below
+    almost every model's output cap. It is 65535 now, which is above what most
+    models will accept, and asking for more than a model can give comes back as
+    a 400 — degrading safely, since 4xx walks to the next candidate, but
+    spending a round trip and losing the very answer the escalation exists to
+    recover.
 
     So a KNOWN context window caps the bump. An unknown one is neutral and the
     configured ceiling stands, matching how ``_order_by_context_fit`` treats a
@@ -14447,7 +14448,15 @@ _SECRET_KEY_HINTS = ("key", "token", "secret", "password", "passwd", "credential
                      "authorization", "passphrase", "cookie", "proxy", "bearer")
 
 
-def _looks_secret(name: str) -> bool:
+_URL_CREDENTIALS = re.compile(r"(://)([^/@:\s]+):([^/@:\s]+)@")
+
+
+def _strip_url_credentials(value: str) -> str:
+    """Drop ``user:password`` from a URL, keeping the scheme and host."""
+    return _URL_CREDENTIALS.sub(r"\1\2@", value)
+
+
+def _looks_secret(name: str, value=None) -> bool:
     """True when a config field name suggests it holds a credential.
 
     ``api_key_set`` and friends are deliberately NOT caught: the suffix marks a
@@ -14457,9 +14466,9 @@ def _looks_secret(name: str) -> bool:
     lowered = name.lower()
     if lowered.endswith(("_set", "_is_env", "_count")):
         return False
-    # "proxy" alone is a settings container (server.proxy.url); only its
-    # credential-shaped children are secret, so it is not matched here.
-    if lowered == "proxy":
+    # "proxy" is a settings container (server.proxy.url), not a credential: it is
+    # a secret only when the value is the URL string itself.
+    if lowered == "proxy" and not isinstance(value, str):
         return False
     return any(hint in lowered for hint in _SECRET_KEY_HINTS)
 
@@ -14474,7 +14483,7 @@ def _public_config_block(block: dict) -> dict:
     """
     out: dict = {}
     for k, v in block.items():
-        if not isinstance(k, str) or _looks_secret(k):
+        if not isinstance(k, str) or _looks_secret(k, v):
             continue
         # Nested dicts are filtered too: a credential stored under a harmless
         # name (auth.api_key, server.proxy.password) is still a credential, and
@@ -14482,13 +14491,16 @@ def _public_config_block(block: dict) -> dict:
         if isinstance(v, dict):
             out[k] = _public_config_block(v)
             continue
+        # A URL under any harmless name may still carry user:password@; publish
+        # the URL without the credential.
         if isinstance(v, list):
             out[k] = [
-                _public_config_block(item) if isinstance(item, dict) else item
+                _public_config_block(item) if isinstance(item, dict)
+                else _strip_url_credentials(item) if isinstance(item, str) else item
                 for item in v
             ]
             continue
-        out[k] = v
+        out[k] = _strip_url_credentials(v) if isinstance(v, str) else v
     return out
 
 
