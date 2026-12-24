@@ -13,21 +13,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  # The suite is one pytest process. Six shards run it at once.
+  # "test (3.12)" stays the summary name so the old check still means the suite passed.
+  test-shard:
+    name: test shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # 3.12 only: it is what the Docker image runs (python:3.12-slim), and a
-        # second interpreter doubled the longest CI job for no deployed target.
-        python-version: ["3.12"]
+        shard: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
@@ -37,7 +38,90 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Run pytest
-        run: pytest --cov=llmproxy --cov=scripts --cov-report=term-missing -ra
+        run: |
+          set -euo pipefail
+          python scripts/ci_pytest_shards.py paths --shards 6 --shard ${{ matrix.shard }} > shard-paths.txt
+          mapfile -t paths < shard-paths.txt
+          if [ "${#paths[@]}" -eq 0 ]; then
+            echo "shard ${{ matrix.shard }} has no test files"
+            exit 1
+          fi
+          # Visible name: upload-artifact@v4 skips dotfiles, so .coverage never arrives.
+          COVERAGE_FILE=coverage.data \
+            pytest --cov=llmproxy --cov=scripts --cov-report=term-missing -ra --durations=20 \
+            --junitxml=shard-results.xml "${paths[@]}"
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-shard-${{ matrix.shard }}
+          path: shard-results.xml
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload shard coverage
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-cov-${{ matrix.shard }}
+          path: coverage.data
+          retention-days: 7
+          if-no-files-found: error
+
+  test:
+    name: test (3.12)
+    needs: test-shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Download shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pytest-shard-*
+          path: shard-results
+
+      - name: Download shard coverage
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pytest-cov-*
+          path: coverage-files
+
+      - name: Add up the shards
+        run: |
+          set -euo pipefail
+          pytest --collect-only -q > collect.txt
+          python scripts/ci_pytest_shards.py check --shards 6 --collected collect.txt shard-results
+          if [ "${{ needs.test-shard.result }}" != "success" ]; then
+            echo "a test shard failed"
+            exit 1
+          fi
+          mkdir -p coverage-parts
+          i=0
+          while IFS= read -r data; do
+            cp "$data" "coverage-parts/.coverage.$i"
+            i=$((i + 1))
+          done < <(find coverage-files -name coverage.data | sort)
+          if [ "$i" -ne 6 ]; then
+            echo "expected 6 coverage files, found $i"
+            exit 1
+          fi
+          python -m coverage combine coverage-parts
+          python -m coverage report --show-missing
 
   lint:
     runs-on: ubuntu-latest
