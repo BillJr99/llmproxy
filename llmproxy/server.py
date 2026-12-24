@@ -11587,7 +11587,7 @@ def routing_layer_index(
     entries that is 5,800 string lowers per key, per row, to test a three-element
     id set — seconds of CPU for one page.
 
-<longcat_arg_value>    The index turns each test into a set intersection against a set built once.
+    The index turns each test into a set intersection against a set built once.
 
     Both sides of every intersection are lowered, so the comparison is the same
     case-insensitive one ``_model_fact_keys`` produces for a real lookup: an id
