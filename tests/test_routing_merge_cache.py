@@ -199,3 +199,58 @@ def test_a_hand_written_entry_never_enters_the_provenance_set(S):
     config = dict(S.load_config())
     config["believed_free"] = ["a-bare-model"]
     assert "a-bare-model" not in S._provider_scoped_ids(config)
+
+
+# ── the layer list is memoized too, and must not go stale ────────────────────
+#
+# `_routing_rows` asks for `routing_layers` once per page. Memoizing it means a
+# page built after an edit has to see the edit; a stale layer list would show a
+# row that contradicts the router.
+
+def test_the_layer_list_is_reused_within_a_generation(S):
+    config = S.load_config()
+    first = S.routing_layers(config)
+    assert S.routing_layers(config) is first
+
+
+def test_a_capability_snapshot_change_rebuilds_the_layer_list(S):
+    """The listing layer is built from the snapshot, so a rebuild must invalidate."""
+    config = S.load_config()
+    _caps(S, "p1/m1", {"tools"})
+    assert S.routing_layers(config)[2][1]["model_capabilities"]["p1/m1"] == ["tools"]
+
+    _caps(S, "p1/m1", {"tools", "vision"})
+    after = S.routing_layers(config)[2][1]["model_capabilities"]["p1/m1"]
+    assert sorted(after) == ["tools", "vision"]
+
+
+def test_a_sidecar_rewritten_on_disk_rebuilds_the_layer_list(S, tmp_path):
+    """An outside edit caught by the path+mtime in the key (the learned layer)."""
+    config = S.load_config()
+    path = get_routing_metadata_path(str(tmp_path / "config.json"))
+    path.write_text(json.dumps(
+        {"curated": {"model_reasoning": {"p1/m1": "deep"}}}), encoding="utf-8")
+    os.utime(path, (1_000_000, 1_000_000))
+    S._reset_routing_sidecar_cache()
+    assert S.routing_layers(config)[3][1]["model_reasoning"]["p1/m1"] == "deep"
+
+    path.write_text(json.dumps(
+        {"curated": {"model_reasoning": {"p1/m1": "flagship"}}}), encoding="utf-8")
+    os.utime(path, (2_000_000, 2_000_000))
+    assert S.routing_layers(config)[3][1]["model_reasoning"]["p1/m1"] == "flagship"
+
+
+def test_routing_keys_carried_by_config_itself_are_part_of_the_layer_key(S):
+    """Two configs differing only in a routing key must not share a layer list."""
+    a = dict(S.load_config())
+    a["believed_free"] = ["p1/free-a"]
+    b = dict(S.load_config())
+    b["believed_free"] = ["p1/free-b"]
+    la = S.routing_layers(a)
+    lb = S.routing_layers(b)
+    assert la is not lb
+    curated = dict(la)["curated"]["believed_free"]
+    other = dict(lb)["curated"]["believed_free"]
+    assert "p1/free-a" in curated
+    assert "p1/free-b" in other
+    assert "p1/free-a" not in other

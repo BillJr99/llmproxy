@@ -11582,21 +11582,89 @@ def _listing_layer() -> dict:
 ROUTING_LAYER_NAMES = ("providers.json", "learned", "listing", "curated")
 
 
+# Memoized routing layers. ``_routing_rows`` builds a row per known model,
+# thousands of them, and each row asked for the four layers again through
+# ``layers_for_ids``. Rebuilding ``providers.json``'s five flattened keys (about
+# 5,800 reasoning entries alone) per row cost most of the listing's CPU.
+#
+# Same invalidation as ``_merged_routing_config``: a generation counter bumped
+# wherever an input changes, plus the sidecar's path+mtime in the key so an edit
+# made outside this process is picked up. The result is read-only downstream, so
+# sharing one list across callers is safe.
+_routing_layers_cache: tuple[tuple, list[tuple[str, dict]]] | None = None
+
+
 def routing_layers(config: dict | None = None,
                    config_path: str | None = None) -> list[tuple[str, dict]]:
-    """Each routing-metadata layer, weakest first, paired with its name."""
-    return list(zip(ROUTING_LAYER_NAMES, (
+    """Each routing-metadata layer, weakest first, paired with its name.
+
+    Memoized per generation + sidecar mtime; see ``_routing_layers_cache``.
+    """
+    global _routing_layers_cache
+    key = (_routing_sidecar_key(config_path), _routing_layer_generation,
+           _config_routing_fingerprint(config if config is not None else {}))
+    with _routing_merge_lock:
+        cached = _routing_layers_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    layers = list(zip(ROUTING_LAYER_NAMES, (
         _defaults_layer(),
         _learned_layer(config_path),
         _listing_layer(),
         _curated_layer(config, config_path),
     ), strict=True))
+    with _routing_merge_lock:
+        _routing_layers_cache = (key, layers)
+    return layers
+
+
+def routing_layer_index(
+    layers: list[tuple[str, dict]],
+) -> dict[str, tuple]:
+    """Per layer, which ids each fact key holds — computed once, not per row.
+
+    ``routing_fact_sources`` answers "which layers mention this id?" for one id at
+    a time, so it rebuilt ``{entry.lower() for entry in layer[key]}`` and
+    ``set(layer[key])`` for all five keys on every call. At ~5,800 reasoning
+    entries that is 5,800 string lowers per key, per row, to test a three-element
+    id set — seconds of CPU for one page.
+
+    The index turns each test into a set intersection against a set built once.
+
+    Both sides of every intersection are lowered, so the comparison is the same
+    case-insensitive one ``_model_fact_keys`` produces for a real lookup: an id
+    is filed lowercase, and a hand-written mixed-case key still matches it. A
+    non-list/non-dict value contributes nothing, exactly as the old per-row
+    ``isinstance`` checks skipped it, so a string value cannot be iterated into
+    single characters that false-positive on a short id.
+
+    Derived only from the same layers, so the answer per row is unchanged.
+    """
+    index: dict[str, tuple] = {}
+    for name, layer in layers:
+        raw_lists = []
+        for key in _ROUTING_LIST_KEYS:
+            value = layer.get(key)
+            raw_lists.append(frozenset(
+                e.lower() for e in value if isinstance(e, str))
+                if isinstance(value, list) else frozenset())
+        lists = dict(zip(_ROUTING_LIST_KEYS, raw_lists, strict=True))
+        raw_dicts = []
+        for key in _ROUTING_DICT_KEYS:
+            value = layer.get(key)
+            raw_dicts.append(frozenset(
+                k.lower() for k in value if isinstance(k, str) and k != "_note")
+                if isinstance(value, dict) else frozenset())
+        dicts = dict(zip(_ROUTING_DICT_KEYS, raw_dicts, strict=True))
+        index[name] = (lists, dicts)
+    return index
 
 
 def routing_fact_sources(
     model_id: str, provider_name: str = "", config: dict | None = None,
     config_path: str | None = None,
     layers: list[tuple[str, dict]] | None = None,
+    index: dict[str, tuple] | None = None,
 ) -> dict[str, list[str]]:
     """Which layers have something to say about *model_id*, per fact.
 
@@ -11604,22 +11672,28 @@ def routing_fact_sources(
     every contributing layer is listed, because they union; for the
     single-valued facts the LAST name is the one in effect.
 
-    *layers* lets a caller building many rows assemble them once. Rebuilding
-    four layers per row is most of the cost of listing a few thousand models.
+    *layers* lets a caller building many rows assemble them once, and *index*
+    (from ``routing_layer_index``) lets that caller also build the per-layer id
+    sets once. Without *index* this rebuilds those sets per row, which at a few
+    thousand rows is seconds of CPU for one page.
     """
     out: dict[str, list[str]] = {}
     upstream = model_id.split("/", 1)[1] if "/" in model_id and provider_name else model_id
-    forms = set(_model_fact_keys(provider_name or model_id.split("/", 1)[0], upstream))
+    # Lowered here as well as in the index, so both sides of every intersection
+    # are normalized: _model_fact_keys already lowers, but the model_id form did
+    # not before it reached a lowered index.
+    forms = {f.lower() for f in
+             _model_fact_keys(provider_name or model_id.split("/", 1)[0], upstream)}
     forms.add(model_id.lower())
-    for name, layer in (layers if layers is not None else routing_layers(config, config_path)):
-        for key in _ROUTING_LIST_KEYS:
-            entries = layer.get(key)
-            if isinstance(entries, list) and forms & {e.lower() for e in entries
-                                                      if isinstance(e, str)}:
+    chosen = layers if layers is not None else routing_layers(config, config_path)
+    idx = index if index is not None else routing_layer_index(chosen)
+    for name, _layer in chosen:
+        lists, dicts = idx[name]
+        for key, entries in lists.items():
+            if forms & entries:
                 out.setdefault(key, []).append(name)
-        for key in _ROUTING_DICT_KEYS:
-            mapping = layer.get(key)
-            if isinstance(mapping, dict) and forms & set(mapping):
+        for key, ids in dicts.items():
+            if forms & ids:
                 out.setdefault(key, []).append(name)
     return out
 

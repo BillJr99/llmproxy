@@ -665,3 +665,50 @@ def test_from_template_rejects_a_protocol_the_template_does_not_offer(client):
         "template_key": "openai", "name": "oai-bad", "api_key": "k", "protocol": "gemini",
     })
     assert resp.status_code == 400
+
+
+def test_routing_layer_index_matches_the_per_row_lookup(client):
+    """The precomputed index must answer exactly what the per-row scan answered.
+
+    ``routing_fact_sources`` used to lower every entry of every key on each call.
+    The index lowers them once. A layer whose key is not a list/dict, or whose
+    entry has mixed case, must behave as it did then: a non-list entry contributes
+    nothing and a mixed-case id only matches a lowercase form.
+    """
+    from llmproxy import server
+    layers = [("defaults", {
+        "believed_free": ["OpenAI/GPT-X"],       # mixed case: no match
+        "cost_observed_free_tier": "abc",         # not a list: must contribute nothing
+        "model_reasoning": {"openai/gpt-x": "deep"},
+        "model_capabilities": {"openai/gpt-x": ["tools"]},
+        "free_limits": {},
+    })]
+    idx = server.routing_layer_index(layers)
+    assert idx["defaults"][0]["believed_free"] == {"openai/gpt-x"}
+    assert idx["defaults"][0]["cost_observed_free_tier"] == frozenset()
+    # The lowered list entry still matches (the old scan lowered it too), and the
+    # string-valued key contributes nothing rather than its characters.
+    assert server.routing_fact_sources("openai/gpt-x", "openai",
+                                       layers=layers, index=idx) == {
+        "believed_free": ["defaults"],
+        "model_reasoning": ["defaults"],
+        "model_capabilities": ["defaults"],
+    }
+    # A single-character id against a string-valued key must not false-positive.
+    assert "cost_observed_free_tier" not in server.routing_fact_sources(
+        "a", "p", layers=layers, index=idx)
+
+
+def test_routing_fact_sources_without_an_index_agrees_with_the_index(client):
+    """Both paths give the same answer, so hoisting cannot change a row."""
+    from llmproxy import server
+    config = {"providers": {"openai": {"base_url": "https://x/v1", "api_key": "k",
+                                       "model_filter": None}}}
+    layers = server.routing_layers(config)
+    idx = server.routing_layer_index(layers)
+    for model_id, provider in (("openai/gpt-x", "openai"),
+                               ("openai/free-thing", "openai"),
+                               ("aionlabsaion30mini", "openai")):
+        assert (server.routing_fact_sources(model_id, provider, layers=layers)
+                == server.routing_fact_sources(model_id, provider,
+                                               layers=layers, index=idx))

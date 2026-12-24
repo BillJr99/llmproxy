@@ -1292,16 +1292,24 @@ def layers_for_ids(config: dict):
 
 
 def _routing_rows(config: dict, q: str = "") -> list[dict]:
-    """One row per known model: what is in effect, and which layers said so."""
+    """One row per known model: what is in effect, and which layers said so.
+
+    Every per-row input is assembled once: the layers (and an id index over them),
+    the effective facts, and the capability map as key -> set. Each of those used
+    to be rebuilt inside the loop — the capability map is ~5,000 entries copied
+    per row, and the layer scan lowered every one of ~5,800 reasoning keys per
+    row. At a few thousand models that was tens of seconds for a single page.
+    """
     from . import server
 
     layers = layers_for_ids(config)
+    layer_index = server.routing_layer_index(layers)
 
     eff = _effective_routing(config)
     believed = {m.lower() for m in eff.get("believed_free") or []}
     observed_cost = {m.lower() for m in eff.get("cost_observed_free_tier") or []}
     reasoning = eff.get("model_reasoning") or {}
-    caps = eff.get("model_capabilities") or {}
+    caps = {k: set(v or ()) for k, v in (eff.get("model_capabilities") or {}).items()}
     limits = eff.get("free_limits") or {}
 
     # Rows are ROUTING TARGETS and ids a person actually typed — never the
@@ -1315,7 +1323,7 @@ def _routing_rows(config: dict, q: str = "") -> list[dict]:
     except Exception as e:  # noqa: BLE001 — a cold route cache is not an error
         print(f"[admin:_routing_rows] {e}")
         traceback.print_exc()
-    for layer_name, layer in layers_for_ids(config):
+    for layer_name, layer in layers:
         if layer_name == "learned":
             continue
         for key in server._ROUTING_LIST_KEYS:
@@ -1344,11 +1352,10 @@ def _routing_rows(config: dict, q: str = "") -> list[dict]:
             "cost_observed": model_id in observed_cost,
             "reasoning": server._lookup_model_fact(reasoning, provider, upstream),
             "capabilities": sorted(
-                server._lookup_capabilities(
-                    {k: set(v or ()) for k, v in caps.items()}, provider, upstream)),
+                server._lookup_capabilities(caps, provider, upstream)),
             "free_limits": server._lookup_model_fact(limits, provider, upstream) or {},
             "layers": server.routing_fact_sources(model_id, provider, config,
-                                                  layers=layers),
+                                                  layers=layers, index=layer_index),
             "grades": server.learned_fact_grades(key),
         })
     return rows
