@@ -5332,8 +5332,11 @@ because each was written around a failure mode rather than around a function:
 
 CI runs the same checks on every push and pull request — see
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). It runs:
-- `pytest` on Python 3.12, the version the Docker image runs (new files under `tests/` are collected
-  automatically via the `testpaths` setting in `pyproject.toml`),
+- `pytest` on Python 3.12, the version the Docker image runs, split across three file shards.
+  The job named `test (3.12)` passes only when every shard passed, the junit count equals
+  `pytest --collect-only`, and the summary prints the combined coverage report.
+  Each shard also prints its own coverage report.
+  A new file under `tests/` is picked up by `scripts/ci_pytest_shards.py`,
 - `ruff` lint,
 - `bash -n test.sh`, since that script ships with the repo and is a documented
   entry point but is never executed in CI (it needs a live server),

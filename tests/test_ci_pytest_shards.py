@@ -1,0 +1,80 @@
+"""The CI shard split covers every test file once, and the summary rejects a bad run."""
+
+from pathlib import Path
+
+import pytest
+
+from scripts.ci_pytest_shards import (
+    assign,
+    check_shards,
+    collected_count,
+    junit_totals,
+    list_test_files,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_real_tree_is_a_partition():
+    files = list_test_files(ROOT)
+    groups = assign(files, ROOT, 3)
+    got = [path for group in groups for path in group]
+    expect = sorted(path.relative_to(ROOT).as_posix() for path in files)
+    assert sorted(got) == expect
+    assert len(got) == len(set(got))
+    assert all(groups)
+
+
+def test_largest_file_lands_on_the_first_empty_shard(tmp_path: Path):
+    root = tmp_path
+    tests = root / "tests"
+    tests.mkdir()
+    (tests / "test_big.py").write_text("x" * 50, encoding="utf-8")
+    (tests / "test_small.py").write_text("x", encoding="utf-8")
+    groups = assign(list_test_files(root), root, 2)
+    assert groups[0] == ["tests/test_big.py"]
+    assert groups[1] == ["tests/test_small.py"]
+
+
+def test_collected_count_reads_the_last_line():
+    text = "tests/test_a.py::test_one\n2 tests collected in 0.01s\n"
+    assert collected_count(text) == 2
+    assert collected_count("1 test collected in 0.01s\n") == 1
+    with pytest.raises(ValueError):
+        collected_count("no tests collected\n")
+
+
+def _write_junit(directory: Path, shard: int, tests: int, failures: int = 0) -> None:
+    folder = directory / f"pytest-shard-{shard}"
+    folder.mkdir(parents=True)
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites><testsuite name="pytest" tests="{tests}" failures="{failures}" '
+        'errors="0" skipped="0"></testsuite></testsuites>'
+    )
+    (folder / "shard-results.xml").write_text(xml, encoding="utf-8")
+
+
+def test_junit_totals_sum_testsuites(tmp_path: Path):
+    _write_junit(tmp_path, 0, 4, failures=1)
+    tests, failures, errors = junit_totals(tmp_path / "pytest-shard-0" / "shard-results.xml")
+    assert (tests, failures, errors) == (4, 1, 0)
+
+
+def test_check_shards_accepts_a_complete_green_run(tmp_path: Path):
+    _write_junit(tmp_path, 0, 3)
+    _write_junit(tmp_path, 1, 5)
+    assert check_shards(tmp_path, 2, 8) is None
+
+
+def test_check_shards_rejects_a_missing_shard_a_failure_and_a_short_count(tmp_path: Path):
+    _write_junit(tmp_path, 0, 3)
+    assert check_shards(tmp_path, 2, 3) == "found 1 shard results, want 2"
+    _write_junit(tmp_path, 1, 2, failures=1)
+    assert check_shards(tmp_path, 2, 5) == "failures=1 errors=0"
+    (tmp_path / "pytest-shard-1" / "shard-results.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<testsuite name="pytest" tests="1" failures="0" errors="0"></testsuite>',
+        encoding="utf-8",
+    )
+    assert check_shards(tmp_path, 2, 5) == "ran 4 tests, collected 5"
