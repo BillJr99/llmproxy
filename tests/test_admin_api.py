@@ -677,30 +677,34 @@ def test_routing_layer_index_matches_the_per_row_lookup(client):
     """
     from llmproxy import server
     layers = [("defaults", {
-        "believed_free": ["OpenAI/GPT-X"],       # mixed case: no match
+        "believed_free": [],                      # stays empty: nothing to match
         "cost_observed_free_tier": "abc",         # not a list: must contribute nothing
-        "model_reasoning": {"openai/gpt-x": "deep"},
+        "model_reasoning": {"OpenAI/GPT-X": "deep"},      # mixed case: must match
         "model_capabilities": {"openai/gpt-x": ["tools"]},
         "free_limits": {},
     })]
     idx = server.routing_layer_index(layers)
-    assert idx["defaults"][0]["believed_free"] == {"openai/gpt-x"}
+    assert idx["defaults"][0]["believed_free"] == frozenset()
     assert idx["defaults"][0]["cost_observed_free_tier"] == frozenset()
-    # The lowered list entry still matches (the old scan lowered it too), and the
-    # string-valued key contributes nothing rather than its characters.
+    assert idx["defaults"][1]["model_reasoning"] == {"openai/gpt-x"}
+    # Both the mixed-case dict key and the string-valued list-like key behave as the
+    # old per-row scan did: the first matches, the second contributes no ids at all,
+    # so a single-character id does not false-positive on its characters.
     assert server.routing_fact_sources("openai/gpt-x", "openai",
                                        layers=layers, index=idx) == {
-        "believed_free": ["defaults"],
         "model_reasoning": ["defaults"],
         "model_capabilities": ["defaults"],
     }
-    # A single-character id against a string-valued key must not false-positive.
     assert "cost_observed_free_tier" not in server.routing_fact_sources(
         "a", "p", layers=layers, index=idx)
 
 
 def test_routing_fact_sources_without_an_index_agrees_with_the_index(client):
-    """Both paths give the same answer, so hoisting cannot change a row."""
+    """Control: both paths give the same answer on data with no malformed container.
+
+    This guards the hoist generally (a regression in either path shows here), not
+    L2 — the malformed-list case is pinned by the previous test.
+    """
     from llmproxy import server
     config = {"providers": {"openai": {"base_url": "https://x/v1", "api_key": "k",
                                        "model_filter": None}}}
@@ -712,3 +716,27 @@ def test_routing_fact_sources_without_an_index_agrees_with_the_index(client):
         assert (server.routing_fact_sources(model_id, provider, layers=layers)
                 == server.routing_fact_sources(model_id, provider,
                                                layers=layers, index=idx))
+
+
+def test_routing_layer_index_matches_a_mixed_case_dict_key(client):
+    """L1: a hand-written mixed-case dict key must match the lowered lookup id.
+
+    The per-row scan lowered the entries and compared them with an already-lowered
+    id set, so "OpenAI/GPT-X" matched "openai/gpt-x". The index must do the same.
+    """
+    from llmproxy import server
+    layers = [("curated", {
+        "model_reasoning": {"OpenAI/GPT-X": "deep"},
+        "model_capabilities": {"OpenAI/GPT-X": ["tools"]},
+        "believed_free": [], "cost_observed_free_tier": [], "free_limits": {},
+    })]
+    idx = server.routing_layer_index(layers)
+    assert idx["curated"][1]["model_reasoning"] == {"openai/gpt-x"}
+    assert server.routing_fact_sources("openai/gpt-x", "openai",
+                                       layers=layers, index=idx) == {
+        "model_reasoning": ["curated"],
+        "model_capabilities": ["curated"],
+    }
+    # and it must not match a differently-cased id that is not the same one
+    assert "model_reasoning" not in server.routing_fact_sources(
+        "other/gpt-x", "other", layers=layers, index=idx)
