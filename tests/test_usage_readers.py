@@ -319,3 +319,30 @@ def test_usage_poll_can_be_turned_off_globally(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_poll_provider_usage", lambda *a: called.append(1))
     server._maybe_fire_usage_poll(server.load_config())
     assert called == []
+
+
+def test_a_missing_selector_is_a_status_not_a_call(monkeypatch):
+    """Fireworks needs an account id; without it there is no read, and no request."""
+    seen = []
+    monkeypatch.setattr(ur.requests, "get", lambda *a, **k: seen.append(a) or _Resp({}))
+    monkeypatch.delenv("FIREWORKS_ACCOUNT_ID", raising=False)
+    out = ur.fetch(_config(None, "fireworks", "https://api.fireworks.ai/inference/v1"),
+                   "fireworks", "k")
+    assert out["status"] == "scope_required", out
+    assert seen == [], "no request is made without the selector"
+
+
+def test_the_selector_reaches_the_url_and_not_the_row(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("FIREWORKS_ACCOUNT_ID", "acct-12345")
+    def fake_get(url, **kwargs):
+        seen["url"] = url
+        return _Resp({"serverlessCosts": 1, "costNanoUsd": 250})
+
+    monkeypatch.setattr(ur.requests, "get", fake_get)
+    out = ur.fetch(_config(None, "fireworks", "https://api.fireworks.ai/inference/v1"),
+                   "fireworks", "k")
+    assert seen["url"].endswith("/v1/accounts/acct-12345/billingUsage"), seen["url"]
+    assert out["status"] == "ok"
+    # The selector is a place in the URL, never a field in the stored row.
+    assert "acct-12345" not in json.dumps(out["rows"])

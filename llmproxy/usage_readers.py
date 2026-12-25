@@ -302,12 +302,33 @@ _NORMAL_KEY_READERS = {
                ("balance", "token_pass.remaining", "total_used"), "USD", "organization"),
     "xkiro": ("api.xkiro.com", "/v1/usage",
               ("wallet.balance_usd", "free_tokens.remaining"), "USD", "account"),
+    "minimax": ("api.minimax.io", "/backend/account/token_plan/remains_percent",
+                ("current_interval_used_percent", "current_weekly_used_percent"),
+                "percent", "key"),
+    "opencode-console": ("opencode.ai", "/inference/go/v1/usage",
+                         ("usage.rolling.percent", "usage.weekly.percent",
+                          "usage.monthly.percent"), "percent", "key"),
+    # Fireworks needs the account id, which is a separate variable, so its
+    # reader takes the id rather than a bare key; registered below with it.
+}
+
+# Readers whose endpoint needs more than the key: a named variable from the
+# sidecar's own provider entry, read at run time.
+_EXTRA_KEY_READERS = {
+    "fireworks": ("api.fireworks.ai", "/v1/accounts/{account_id}/billingUsage",
+                  ("serverlessCosts", "promptTokens", "completionTokens", "costNanoUsd"),
+                  "USD", "account", "FIREWORKS_ACCOUNT_ID"),
 }
 
 
 def _register_normal_key_readers() -> None:
     """Add the normal-key readers to the table, once."""
     for name, (host, path, fields, unit, scope) in _NORMAL_KEY_READERS.items():
+        _READERS[name] = Reader(
+            name, host, f"https://{host}{path}", fields=fields, unit=unit, scope=scope,
+            parse=_flat_reader(fields, unit, scope),
+        )
+    for name, (host, path, fields, unit, scope, _var) in _EXTRA_KEY_READERS.items():
         _READERS[name] = Reader(
             name, host, f"https://{host}{path}", fields=fields, unit=unit, scope=scope,
             parse=_flat_reader(fields, unit, scope),
@@ -365,6 +386,23 @@ def _key_for(config: dict, provider_name: str) -> str:
     return provider_api_key(providers.get(provider_name) or {})
 
 
+def _extra_for(config: dict, provider_name: str) -> dict:
+    """The named variables an endpoint needs besides the key, read at run time.
+
+    Fireworks' billing endpoint takes an account id, which is a selector and not
+    a credential: it comes from ``FIREWORKS_ACCOUNT_ID`` and is never stored.
+    """
+    import os
+
+    reader = _READERS.get(provider_name)
+    spec = _EXTRA_KEY_READERS.get(provider_name)
+    if reader is None or spec is None:
+        return {}
+    var = spec[5]
+    value = os.environ.get(var)
+    return {var: value} if value else {}
+
+
 def _backoff_seconds(status: int, retry_after) -> float:
     if status in (401, 403):
         return AUTH_BACKOFF_S
@@ -386,9 +424,23 @@ def fetch(config: dict, provider_name: str, key: str) -> dict:
         return {"status": UNAVAILABLE, "rows": [], "reason": "no reader for this provider"}
     if not key:
         return {"status": SCOPE_REQUIRED, "rows": [], "reason": "no key configured"}
+    extra = _extra_for(config, provider_name)
+    url = reader.endpoint
+    for name, value in extra.items():
+        # The placeholder is the variable's own name in lower case with the
+        # provider prefix dropped (FIREWORKS_ACCOUNT_ID -> {account_id}).
+        placeholder = name.lower()
+        if placeholder.startswith(provider_name + "_"):
+            placeholder = placeholder[len(provider_name) + 1:]
+        url = url.replace("{" + placeholder + "}", str(value))
+    if "{" in url:
+        # A placeholder with no value: the read cannot be made, and that is a
+        # reported status rather than a call to a URL that would 404.
+        return {"status": SCOPE_REQUIRED, "rows": [],
+                "reason": "the endpoint needs a selector that is not set"}
     try:
         resp = requests.get(
-            reader.endpoint, headers=reader.headers(key), timeout=TIMEOUT_S,
+            url, headers=reader.headers(key), timeout=TIMEOUT_S,
             allow_redirects=False,
         )
     except Exception as exc:  # noqa: BLE001 -- every failure is a reported status
