@@ -3756,14 +3756,41 @@ curl http://localhost:8080/v1/usage | jq
   from being repeatedly re-added (and re-opening a providers PR) every restart,
   without needing the cost probe.
 
-`POST /v1/usage/reset` clears the counters for the current worker; it is gated by
-the same auth policy as the [admin API](#security--localhost-only-by-default)
-(loopback-only unless an admin token is set).
+`POST /v1/usage/reset` clears the counters; it is gated by the same auth policy
+as the [admin API](#security--localhost-only-by-default) (loopback-only unless an
+admin token is set). What it clears is covered under the ledger note below.
 
-> **Per-worker accounting.** Like the load-balancer counters, usage/cost is
-> in-memory and per worker process. Under a multi-worker gunicorn deployment each
-> worker reports only the requests it served, and the totals reset on restart.
-> Run a single worker if you need one consolidated view.
+> **Per-worker live counters, one durable ledger.** The `models` block above is
+> this worker's live counters, exactly as it was: under a multi-worker gunicorn
+> deployment each worker reports only the requests it served, and those totals
+> reset on restart. Run a single worker if that is the view you want.
+>
+> The durable part is separate and deployment-wide. Every request also adds one
+> row to `usage_ledger` in the shared state file (`shared_state.db`, or
+> `billing.db` beside `config.json` when the state is not shared): one row per
+> **UTC day, provider, account label and model**, holding requests, failed
+> requests, requests with no usage block, prompt/completion/total tokens, cost and
+> the `cost_sources` tally. It is written in batches, at most every five seconds
+> and at worker exit, so a request never waits on the disk; a restart keeps every
+> day, and rows older than 400 days are pruned on each write. A write that fails
+> (a full disk, a broken file) leaves the rows buffered, records
+> `usage_write_error` on the endpoint, and never fails a served request.
+>
+> Ask for it with `?period=day|week|month|all`, or `?since=YYYY-MM-DD`:
+>
+> ```bash
+> curl 'http://localhost:8080/v1/usage?period=week' | jq '.ledger'
+> ```
+>
+> Each row carries `day`, `provider`, `account` (empty for a single-credential
+> provider), `model`, the counters above and `cost_sources`. The provider's
+> rate-limit headers are kept the same way, per provider and account, as
+> numbers and absolute times only — `x-ratelimit-*`, `anthropic-ratelimit-*`,
+> `ratelimit-*` and `retry-after`; no other header text is stored.
+>
+> `POST /v1/usage/reset` clears the live counters **and** the ledger, and says
+> so (`ledger_cleared: true`): a reset means "start counting from here", so a
+> row from before it would contradict that.
 
 ### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
 

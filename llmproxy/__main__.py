@@ -225,7 +225,7 @@ def _prepare_billing_ledger() -> str | None:
 
 
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
-                      post_worker_init) -> dict:  # noqa: ANN001 — gunicorn hook
+                      post_worker_init, worker_exit=None) -> dict:  # noqa: ANN001 — gunicorn hook
     """Build the gunicorn settings dict.
 
     Split out of ``main`` so the settings can be asserted on without starting a
@@ -258,6 +258,7 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
         "accesslog": "-",
         "worker_tmp_dir": _gunicorn_worker_tmp_dir(),
         "post_worker_init": post_worker_init,
+        **({"worker_exit": worker_exit} if worker_exit else {}),
     }
 
 
@@ -713,8 +714,17 @@ def main() -> None:
             state.reset_for_worker()
             _run_startup_tasks_once()
 
+        # A worker leaving writes its buffered usage rows, so a deploy that
+        # restarts a worker does not lose the last few seconds of counting.
+        def _worker_exit(server, worker):  # noqa: ANN001 — gunicorn hook signature
+            try:
+                from .server import _maybe_flush_usage
+                _maybe_flush_usage()
+            except Exception:  # noqa: BLE001 — a shutdown flush must never block exit
+                pass
+
         options = _gunicorn_options(server_cfg, host, port, log_level,
-                                    _post_worker_init)
+                                    _post_worker_init, _worker_exit)
         workers = _prepare_shared_state(options["workers"], server_cfg)
         options["workers"] = workers
         threads = options["threads"]

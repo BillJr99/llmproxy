@@ -1504,6 +1504,30 @@ def _reset_usage() -> None:
         _warned_unpriced_models.clear()
 
 
+_USAGE_FLUSH_INTERVAL_S = 5.0
+_last_usage_flush: float = 0.0
+_last_usage_flush_lock = threading.Lock()
+
+
+def _maybe_flush_usage() -> None:
+    """Flush the buffered usage ledger at most every few seconds.
+
+    Called from the request path, so the buffer cannot grow without bound
+    between the timer's ticks on an idle deployment; a flush that cannot write
+    leaves the rows buffered and records why, and never raises into the reply.
+    """
+    global _last_usage_flush
+    now = time.monotonic()
+    with _last_usage_flush_lock:
+        if _last_usage_flush and (now - _last_usage_flush) < _USAGE_FLUSH_INTERVAL_S:
+            return
+        _last_usage_flush = now
+    try:
+        get_backend().flush_usage()
+    except Exception as exc:  # noqa: BLE001 -- a ledger write must never fail a request
+        logger.warning("[usage] ledger flush failed: %s", type(exc).__name__)
+
+
 # ---------------------------------------------------------------------------
 # Local provider startup sync
 # ---------------------------------------------------------------------------
@@ -2123,6 +2147,9 @@ def _log_request() -> None:
     # Check probe / PR frequency intervals on every request (debounced by
     # _PROBE_INTERVAL_GATE_SEC so state files are read at most once per minute).
     _maybe_fire_interval_probes()
+    # Write the buffered usage rows to the ledger at most this often, so a
+    # request never waits on the disk and a restart loses at most this much.
+    _maybe_flush_usage()
     logger.info("→ %s %s", request.method, request.path)
 
 
@@ -6061,6 +6088,53 @@ class _OnceFinalizer:
             logger.error("[stream] finalizer failed: %s: %s", type(exc).__name__, exc)
 
 
+# The header families providers actually use for limits, and the one delay
+# header. A fixed list, matched case-insensitively, so a provider's own header
+# text never reaches storage: only these names, and only a number or a date.
+_RATE_LIMIT_HEADER_SUFFIXES = (
+    "ratelimit-limit", "ratelimit-remaining", "ratelimit-reset",
+    "ratelimit-requests-limit", "ratelimit-requests-remaining",
+    "ratelimit-tokens-limit", "ratelimit-tokens-remaining",
+    "ratelimit-retries-remaining", "ratelimit-requests-reset",
+    "ratelimit-tokens-reset",
+)
+_RATE_LIMIT_HEADER_NAMES = frozenset(
+    f"{prefix}{suffix}"
+    for prefix in ("x-", "anthropic-")
+    for suffix in _RATE_LIMIT_HEADER_SUFFIXES
+) | {"retry-after"}
+
+
+def _record_rate_limits(provider_name: str, account_id: str | None, headers) -> None:
+    """Keep the newest limit / remaining / reset the provider reported.
+
+    Stored per provider and account label, with the time it was seen. Never
+    raises, and never keeps anything but a number or an HTTP date: the header
+    set is provider text, and this is a usage ledger.
+    """
+    if headers is None:
+        return
+    try:
+        found: dict[str, float | int] = {}
+        for name, value in headers.items():
+            key = str(name).strip().lower()
+            if key not in _RATE_LIMIT_HEADER_NAMES:
+                continue
+            text = str(value).strip()
+            if not text:
+                continue
+            if text.isdigit():
+                found[key] = int(text)
+                continue
+            seconds = _parse_retry_after(text)
+            if seconds is not None:
+                found[key] = round(time.time() + seconds, 3)
+        if found:
+            get_backend().record_rate_limits(provider_name, account_id, found)
+    except Exception as exc:  # noqa: BLE001 -- a header must never fail a request
+        logger.warning("[usage] could not read rate-limit headers: %s", type(exc).__name__)
+
+
 def _translated_stream_response(
     upstream_resp,
     outbound,
@@ -6090,6 +6164,11 @@ def _translated_stream_response(
     """
     captured: dict = {}
     meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
+
+    # Rate-limit headers, kept per provider and account so /v1/usage can say
+    # what headroom the provider reported. Numbers and times only: nothing else
+    # from the header set is stored, and the provider's own text never is.
+    _record_rate_limits(provider_name, account_id, upstream_resp.headers)
 
     def _finish() -> None:
         with contextlib.suppress(Exception):
@@ -14389,15 +14468,54 @@ def _build_usage_report() -> dict:
     }
 
 
+_PERIOD_DAYS = {"day": 1, "week": 7, "month": 31, "all": 0}
+
+
+def _usage_period_days(raw: str | None) -> int | None:
+    """Days covered by a ``?period=`` value, or None when absent or unknown.
+
+    Unknown values are ignored rather than rejected: a monitoring client that
+    adds ``?period=`` to an older proxy still gets the whole report.
+    """
+    if not raw:
+        return None
+    return _PERIOD_DAYS.get(raw.strip().lower())
+
+
 @app.route("/v1/usage", methods=["GET"])
 @app.route("/usage/stats", methods=["GET"])
 def usage_stats() -> Response:
-    """Report per-model and aggregate token + cost usage for this worker.
+    """Report per-model and aggregate token + cost usage.
 
-    In-memory and per-process: under a multi-worker WSGI server each worker
-    reports only the requests it served. Resets on restart or POST /v1/usage/reset.
+    The ``models`` block is this worker's live counters, as it always was. With
+    ``?period=day|week|month|all`` (or ``?since=YYYY-MM-DD``) the report also
+    carries ``ledger``, the durable per-day rows for that span, so a restart
+    does not forget what was served. ``usage_write_error`` says why a row
+    could not be saved, and ``memory_only`` marks a deployment whose state is
+    not shared.
     """
-    return jsonify(_build_usage_report())
+    days = _usage_period_days(request.args.get("period"))
+    since = request.args.get("since")
+    if since is not None and (len(since) != 10 or since.count("-") != 2):
+        since = None
+    body = _build_usage_report()
+    if days is not None or since is not None:
+        backend = get_backend()
+        try:
+            rows = backend.usage_ledger_rows(since)
+        except Exception as exc:  # noqa: BLE001 -- the report must still answer
+            rows = []
+            body["ledger_error"] = f"{type(exc).__name__}: {exc}"
+        if days:
+            import datetime as _dt
+
+            cutoff = (_dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            rows = [r for r in rows if r["day"] >= cutoff]
+        body["ledger"] = rows
+        body["ledger_period_days"] = days
+        body["ledger_since"] = since
+        body["usage_write_error"] = getattr(backend, "usage_write_error", None)
+    return jsonify(body)
 
 
 @app.route("/v1/budget", methods=["GET"])
@@ -14754,7 +14872,10 @@ def usage_reset() -> Response:
         return make_response(body, status)
     _reset_usage()
     return jsonify({"object": "usage.reset", "ok": True,
-                    "since": get_backend().usage_since})
+                    "since": get_backend().usage_since,
+                    # The durable ledger goes too: a reset means "start counting
+                    # from here", and a row from before it would contradict that.
+                    "ledger_cleared": True})
 
 
 # ---------------------------------------------------------------------------
