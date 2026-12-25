@@ -433,6 +433,12 @@
       "frequency_days": 0
     }
   },
+  "usage_poll": {
+    "_note": "Ask each configured provider what IT says about usage and balance, with the key llmproxy already holds, so /v1/usage can show the provider's own figure beside this deployment's counting. One poll per provider per interval (default 60 minutes, jittered), one worker at a time. Set enabled false to turn it off, or set {\"enabled\": false} on a single provider to skip that one. A provider whose endpoint needs an admin key reports needs_admin_key rather than being called; see docs/USAGE_SOURCES.md.",
+    "enabled": true,
+    "interval_minutes": 60,
+    "jitter_minutes": 5
+  },
   "flagship_tier": {
     "enabled": true,
     "min_flagship_free_models": 5,

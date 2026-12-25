@@ -3792,6 +3792,51 @@ admin token is set). What it clears is covered under the ledger note below.
 > so (`ledger_cleared: true`): a reset means "start counting from here", so a
 > row from before it would contradict that.
 
+### What the providers themselves say — `GET /v1/usage/providers`
+
+`/v1/usage` counts what llmproxy served. The providers know what they billed, and
+that is the number a bill is made from, so the proxy asks them. `usage_poll` (on
+by default, one provider per hour, jittered, one worker at a time) reads each
+configured provider's own usage or balance endpoint with the key llmproxy already
+holds, and stores the answer beside the traffic counters.
+
+Which endpoints exist is one table, [docs/USAGE_SOURCES.md](docs/USAGE_SOURCES.md):
+all 65 providers, one row each, with the official endpoint, the kind of key it
+needs, the fields it returns, the unit, the scope, the reset and the official page
+it was read from. A provider with no documented read endpoint says so; nothing is
+guessed.
+
+```bash
+curl http://localhost:8080/v1/usage/providers | jq '.rows[] | {provider_id, metric, value, unit, source}'
+```
+
+The rows are shaped like the shared monitor schema (`schema_version: 1`), so a
+monitor can consume them directly: each row names its `source` (`proxy_log`,
+`provider_api`, ...), its `coverage_note` (`measured`, `partial`, `stale`, ...),
+its `scope` and its `error_class`, and every row has `additive: false` — two rows
+are never the same number, so nothing is summed across overlapping views.
+
+Safety, which the tests pin:
+
+- **The key goes only to the host the reader is pinned to.** A provider whose
+  `base_url` points somewhere else gets no reader at all, so the key cannot travel
+  to a host this code did not choose. The host is checked against the sidecar's
+  own `base_url`.
+- **HTTPS only, no redirects, a 10 s timeout, a 256 KB body**, GET (or a
+  documented read-only POST), and nothing that costs money or consumes quota.
+- **Only documented numeric fields survive**, with a unit and a scope. A
+  provider's account name, id, key suffix and raw response text never reach a row.
+- **Unknown is null, never zero**: a provider that does not report a figure is
+  different from one that reports zero.
+- **A failure is a class**, not a number: `needs_admin_key`, `scope_required`,
+  `unavailable`, `invalid_data`. A 401 or 403 waits a day; a 429 or 5xx waits the
+  provider's own reset window; a redirect is refused rather than followed.
+- **An admin key is asked for only where a reader uses it**, and the wizard says
+  which providers those are.
+
+Turn it off globally with `"usage_poll": {"enabled": false}`, or per provider with
+`"usage_poll": {"enabled": false}` on that provider.
+
 ### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
 
 Any provider entry under `providers.<name>` accepts optional monthly budget

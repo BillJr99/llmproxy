@@ -242,6 +242,8 @@ class SharedState(Protocol):
                            headers: dict) -> None: ...
     def rate_limits(self, provider: str | None = None,
                     account_id: str | None = None) -> dict: ...
+    def record_usage_reader(self, provider: str, state: dict) -> None: ...
+    def usage_reader_rows(self) -> dict: ...
 
     # -- believed-free models observed reporting a cost --
     def flag_paid_free(self, key: str, cost: float, source: str) -> bool: ...
@@ -362,6 +364,8 @@ class InMemoryState:
         self._usage_write_error: str | None = None
         self._rate_limits: dict[tuple[str, str], dict] = {}
         self._rate_limit_lock = threading.Lock()
+        self._reader_state: dict[str, dict] = {}
+        self._reader_state_lock = threading.Lock()
 
         self._paid_free: dict[str, dict] = {}
         self._paid_free_lock = threading.Lock()
@@ -609,6 +613,16 @@ class InMemoryState:
                 return {f"{prov}#{acct or ''}": dict(v)
                         for (prov, acct), v in self._rate_limits.items()}
             return {str(provider): dict(self._rate_limits.get((provider, account_id or ""), {}))}
+
+    # — what the providers themselves last reported ——————————————————————————
+
+    def record_usage_reader(self, provider: str, state: dict) -> None:
+        with self._reader_state_lock:
+            self._reader_state[provider] = dict(state)
+
+    def usage_reader_rows(self) -> dict:
+        with self._reader_state_lock:
+            return {k: dict(v) for k, v in self._reader_state.items()}
 
     # — believed-free models that reported a cost ——————————————————————————
 
@@ -1333,7 +1347,7 @@ def reset_for_worker() -> None:
 # Cross-process implementation
 # ---------------------------------------------------------------------------
 
-_SCHEMA_VERSION = 9
+_SCHEMA_VERSION = 10
 
 # The tables this backend owns so far. Everything not listed here still falls
 # through to the in-process storage inherited from InMemoryState, which is
@@ -1488,6 +1502,19 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS ix_usage_ledger_day ON usage_ledger(day);
+
+-- What each provider's own usage endpoint last said: a status, a reason, the
+-- documented rows and when the next read is due. One row per provider, so a
+-- 401 waits its day and a 429 waits the provider's own reset.
+CREATE TABLE IF NOT EXISTS usage_reader (
+  provider   TEXT PRIMARY KEY,
+  status     TEXT NOT NULL DEFAULT '',
+  reason     TEXT NOT NULL DEFAULT '',
+  permission TEXT NOT NULL DEFAULT '',
+  rows       TEXT NOT NULL DEFAULT '[]',
+  observed_at REAL NOT NULL DEFAULT 0,
+  due_at     REAL NOT NULL DEFAULT 0
+) WITHOUT ROWID;
 """
 
 _DDL_STATEMENTS = [st.strip() for st in _DDL.split(";") if st.strip()]
@@ -1579,7 +1606,8 @@ class SqliteState(InMemoryState):
                     for table in ("usage_second", "usage_day", "usage_model",
                                   "outcome", "paid_free", "capability_gap",
                                   "saturation", "oversize", "affinity_pin",
-                                  "lease", "response", "failure", "usage_ledger", "meta"):
+                                  "lease", "response", "failure", "usage_ledger",
+                                  "usage_reader", "meta"):
                         conn.execute(f"DROP TABLE IF EXISTS {table}")
             # Statement by statement, not executescript(): that issues its own
             # COMMIT first, which would silently end the transaction this
@@ -1615,7 +1643,8 @@ class SqliteState(InMemoryState):
         try:
             for table in ("usage_second", "usage_day", "usage_model", "outcome",
                           "paid_free", "capability_gap", "saturation", "oversize",
-                          "affinity_pin", "lease", "response", "failure", "usage_ledger"):
+                          "affinity_pin", "lease", "response", "failure", "usage_ledger",
+                          "usage_reader"):
                 conn.execute(f"DELETE FROM {table}")
             conn.execute("COMMIT")
         except Exception:
@@ -2255,6 +2284,40 @@ class SqliteState(InMemoryState):
         cutoff = (datetime.datetime.now(datetime.UTC)
                   - datetime.timedelta(days=keep_days)).strftime("%Y-%m-%d")
         self._conn().execute("DELETE FROM usage_ledger WHERE day < ?", (cutoff,))
+
+    def record_usage_reader(self, provider: str, state: dict) -> None:
+        import json as _json
+
+        rows = state.get("rows") or []
+        self._write([(
+            "INSERT INTO usage_reader(provider, status, reason, permission, rows, "
+            "  observed_at, due_at) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(provider) DO UPDATE SET status=excluded.status, "
+            "  reason=excluded.reason, permission=excluded.permission, "
+            "  rows=excluded.rows, observed_at=excluded.observed_at, "
+            "  due_at=excluded.due_at",
+            (provider, str(state.get("status") or ""), str(state.get("reason") or ""),
+             str(state.get("permission") or ""), _json.dumps(rows),
+             float(state.get("observed_at") or 0.0), float(state.get("due_at") or 0.0)),
+        )])
+
+    def usage_reader_rows(self) -> dict:
+        import json as _json
+
+        out = {}
+        for r in self._conn().execute(
+            "SELECT provider, status, reason, permission, rows, observed_at, due_at "
+            "FROM usage_reader ORDER BY provider"
+        ).fetchall():
+            try:
+                rows = _json.loads(r["rows"] or "[]")
+            except (TypeError, ValueError):
+                rows = []
+            out[r["provider"]] = {
+                "status": r["status"], "reason": r["reason"], "permission": r["permission"],
+                "rows": rows, "observed_at": r["observed_at"], "due_at": r["due_at"],
+            }
+        return out
 
     def usage_ledger_rows(self, since_day: str | None = None) -> list[dict]:
         """Read the ledger back, oldest day first."""

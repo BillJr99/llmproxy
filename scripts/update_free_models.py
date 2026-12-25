@@ -949,6 +949,17 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
                 "frequency_days": 0,
             },
         },
+        # usage_poll — ask each configured provider what IT says about usage and
+        # balance, with the key llmproxy already holds. One worker polls, one
+        # provider at a time, so /v1/usage can show the provider's own figure
+        # beside this deployment's counting. Which endpoints exist is read from
+        # docs/USAGE_SOURCES.md, which is the one table to update.
+        "usage_poll": {
+            "_note": "Ask each configured provider what IT says about usage and balance, with the key llmproxy already holds, so /v1/usage can show the provider's own figure beside this deployment's counting. One poll per provider per interval (default 60 minutes, jittered), one worker at a time. Set enabled false to turn it off, or set {\"enabled\": false} on a single provider to skip that one. A provider whose endpoint needs an admin key reports needs_admin_key rather than being called; see docs/USAGE_SOURCES.md.",
+            "enabled": True,
+            "interval_minutes": 60,
+            "jitter_minutes": 5,
+        },
         #
         # flagship_tier — the computed top tier (llmproxy/flagship,
         # flagship/free, flagship/local). This block is POLICY only: the
