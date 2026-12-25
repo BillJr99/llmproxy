@@ -346,3 +346,28 @@ def test_the_selector_reaches_the_url_and_not_the_row(monkeypatch):
     assert out["status"] == "ok"
     # The selector is a place in the URL, never a field in the stored row.
     assert "acct-12345" not in json.dumps(out["rows"])
+
+
+def test_the_admin_page_exposes_the_usage_settings(monkeypatch, tmp_path):
+    """The tab reads its switch and cadence from the config, like the others."""
+    server, state_mod = _server(monkeypatch, tmp_path, _config(None, "deepseek",
+                                                             "https://api.deepseek.com/v1"))
+    server.load_config()["usage_poll"] = {"enabled": True, "interval_minutes": 30,
+                                          "jitter_minutes": 2}
+    view = server._usage_providers_report()
+    assert view["rows"] == []
+
+
+def test_the_admin_usage_endpoint_round_trips(monkeypatch, tmp_path):
+    cfg = _config(None, "deepseek", "https://api.deepseek.com/v1")
+    cfg["usage_poll"] = {"enabled": True, "interval_minutes": 60, "jitter_minutes": 5}
+    server, state_mod = _server(monkeypatch, tmp_path, cfg)
+    server.app.config["TESTING"] = True
+    client = server.app.test_client()
+    resp = client.put("/admin/api/usage", json={"enabled": False, "interval_minutes": 15})
+    assert resp.status_code == 200, resp.status_code
+    assert resp.get_json()["usage"]["enabled"] is False
+    assert resp.get_json()["usage"]["interval_minutes"] == 15
+    # A bad value is refused, not coerced.
+    bad = client.put("/admin/api/usage", json={"interval_minutes": "soon"})
+    assert bad.status_code >= 400

@@ -105,6 +105,7 @@
   <button data-tab="models">Models &amp; Categorizations</button>
   <button data-tab="virtual">Virtual Endpoints</button>
   <button data-tab="automation">Automation</button>
+  <button data-tab="usage">Usage</button>
 </nav>
 
 <main>
@@ -233,7 +234,38 @@
       </div>
       <p class="muted">Token needs <code>contents:write</code> + <code>pull_requests:write</code>. Blank = keep the current token; falls back to the <code>GITHUB_TOKEN</code> / <code>GH_TOKEN</code> env var. Works even on a read-only image (mirrors the computed files to your config dir and opens the PR from there).</p>
     </div>
-    <div class="actions"><button class="btn primary" id="mt-save">Save automation settings</button></div>
+      <div class="actions"><button class="btn primary" id="mt-save">Save automation settings</button></div>
+  </section>
+
+  <!-- USAGE -->
+  <section class="tab" id="tab-usage">
+    <h2>Usage</h2>
+    <div class="card">
+      <h3>Ask each provider what it says</h3>
+      <label class="switch"><input type="checkbox" id="up-enabled" /> Read the providers' own usage and balance endpoints <span class="muted">(uses the keys below; one provider per interval, one worker at a time)</span></label>
+      <div class="row">
+        <div><label>Every (minutes)</label><input type="number" id="up-interval_minutes" min="1" /></div>
+        <div><label>Jitter (minutes)</label><input type="number" id="up-jitter_minutes" min="0" /></div>
+      </div>
+      <p class="muted">Which providers have such an endpoint, and what kind of key it needs, is <a href="https://github.com/BillJr99/llmproxy/blob/main/docs/USAGE_SOURCES.md">docs/USAGE_SOURCES.md</a>. A provider that needs an admin key says <code>needs_admin_key</code> rather than being called.</p>
+      <div class="actions"><button class="btn primary" id="up-save">Save usage settings</button></div>
+    </div>
+    <div class="card">
+      <h3>Providers</h3>
+      <div class="row">
+        <div><label>Period</label>
+          <select id="usage-period">
+            <option value="day">Today</option>
+            <option value="week">This week</option>
+            <option value="month">This month</option>
+            <option value="all">All days</option>
+          </select>
+        </div>
+        <div><label>&nbsp;</label><button class="btn" id="usage-refresh">Refresh</button></div>
+      </div>
+      <p class="muted">The table is a point-in-time read. <b>Source</b> says where a number came from: <code>proxy_log</code> is this deployment's own counting, <code>provider_api</code> is what the provider reported. <b>Coverage</b> says how much of the story that row is: <code>measured</code>, <code>priced_only</code> (tokens without a rate), <code>stale</code>, <code>unavailable</code>. An empty value is unknown, never zero.</p>
+      <div id="usage-table" style="margin-top:12px"></div>
+    </div>
   </section>
 </main>
 
@@ -346,6 +378,63 @@ $("#mt-save").addEventListener("click", async () => {
     toast("Automation settings saved"); $("#mt-pr_providers_token").value = ""; bootstrap();
   } catch (e) { toast(e.message, true); }
 });
+
+// ---- Usage ----
+function fillUsage(u) {
+  $("#up-enabled").checked = u.enabled !== false;
+  $("#up-interval_minutes").value = u.interval_minutes ?? 60;
+  $("#up-jitter_minutes").value = u.jitter_minutes ?? 5;
+}
+$("#up-save").addEventListener("click", async () => {
+  const body = {
+    enabled: $("#up-enabled").checked,
+    interval_minutes: Number($("#up-interval_minutes").value || 60),
+    jitter_minutes: Number($("#up-jitter_minutes").value || 0),
+  };
+  try { await api("/usage", { method: "PUT", body: JSON.stringify(body) }); toast("Usage settings saved"); }
+  catch (e) { toast(e.message, true); }
+});
+
+let currentUsage = {};
+const USAGE_COVERAGE = {
+  measured: "measured", priced_only: "priced only", partial: "partial",
+  stale: "stale", freshness_unknown: "freshness unknown", pending: "pending",
+  not_established: "not established", unavailable: "unavailable", unlimited: "unlimited",
+};
+async function loadUsage() {
+  const box = $("#usage-table");
+  const period = $("#usage-period").value;
+  let body;
+  try { body = (await api("/usage")).providers; }
+  catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+  const rows = body.rows || [];
+  if (!rows.length) { box.innerHTML = "<p class=\"muted\">Nothing recorded yet.</p>"; return; }
+  const byProvider = {};
+  for (const r of rows) {
+    byProvider[r.provider_id] = byProvider[r.provider_id] || [];
+    byProvider[r.provider_id].push(r);
+  }
+  let html = "<table><thead><tr><th>Provider</th><th>Metric</th><th>Value</th><th>Unit</th>" +
+    "<th>Source</th><th>Coverage</th><th>Observed</th></tr></thead><tbody>";
+  for (const name of Object.keys(byProvider).sort()) {
+    for (const r of byProvider[name]) {
+      const value = (r.value === null || r.value === undefined) ? "" : esc(String(r.value));
+      const err = r.error_class ? ` (${esc(r.error_class)})` : "";
+      const at = r.observed_at ? new Date(r.observed_at * 1000).toLocaleString() : "";
+      html += `<tr><td>${esc(name)}</td><td>${esc(r.metric)}${err}</td><td>${value}</td>` +
+        `<td>${esc(r.unit)}</td><td>${esc(r.source)}</td>` +
+        `<td>${esc(USAGE_COVERAGE[r.coverage_note] || r.coverage_note)}</td>` +
+        `<td>${at}</td></tr>`;
+    }
+  }
+  box.innerHTML = html + "</tbody></table>";
+  const ledger = body.ledger;
+}
+$("#usage-refresh").addEventListener("click", loadUsage);
+$("#usage-period").addEventListener("change", loadUsage);
+$$(".tabbar button").forEach(b => b.addEventListener("click", () => {
+  if (b.dataset.tab === "usage") { fillUsage(currentUsage); loadUsage(); }
+}));
 
 // ---- Providers ----
 // Mirrors llmproxy.config.is_local_url: the URL-only default for the "local"
@@ -822,6 +911,8 @@ async function bootstrap() {
     setAuthState(true, cfg.admin.token_set ? "token auth" : "localhost");
     fillServer(cfg.server || {});
     fillMaintenance(cfg.maintenance || {});
+    currentUsage = cfg.usage || {};
+    fillUsage(currentUsage);
     TEMPLATES = (await api("/provider-templates")).templates;
     renderTemplateSelect();
     await loadProviders();

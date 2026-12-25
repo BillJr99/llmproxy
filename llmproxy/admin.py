@@ -663,6 +663,25 @@ def _cfg_get(config: dict, path: tuple[str, ...], default=None):
     return cur
 
 
+def _usage_view(config: dict) -> dict:
+    """The ``usage_poll`` settings, and the providers table behind the tab."""
+    block = config.get("usage_poll")
+    block = block if isinstance(block, dict) else {}
+    view = {
+        "enabled": block.get("enabled", True) is not False,
+        "interval_minutes": block.get("interval_minutes", 60),
+        "jitter_minutes": block.get("jitter_minutes", 5),
+    }
+    try:
+        from llmproxy.server import _usage_providers_report
+        view["providers"] = _usage_providers_report()
+    except Exception as exc:  # noqa: BLE001 -- the page still loads without the table
+        view["providers"] = {"schema_version": 1, "synthetic": False,
+                             "observed_at": 0, "rows": [],
+                             "error": f"{type(exc).__name__}: {exc}"}
+    return view
+
+
 def _cfg_set(config: dict, path: tuple[str, ...], value) -> None:
     """Set *value* at a nested *path* in *config*, creating intermediate dicts."""
     cur = config
@@ -728,6 +747,7 @@ def api_get_config():
             "token_set": bool(_admin_token(config)),
         },
         "maintenance": _maintenance_view(config),
+        "usage": _usage_view(config),
         "reserved_provider_names": sorted(RESERVED_PROVIDER_NAMES),
         # Hand-assignable levels, in canonical weakest-to-strongest order (not
         # alphabetical — the order is the routing rank).
@@ -782,6 +802,32 @@ def api_put_server():
         if not _save(config):
             return _err("Failed to persist configuration.", 500)
     return jsonify({"server": server})
+
+
+@bp.route("/admin/api/usage", methods=["PUT"])
+def api_put_usage():
+    """Edit the ``usage_poll`` settings: the switch and its cadence."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _err("Request body must be a JSON object.")
+    with _locked():
+        config = _load()
+        block = config.get("usage_poll")
+        block = dict(block) if isinstance(block, dict) else {}
+        if "enabled" in payload:
+            if not isinstance(payload["enabled"], bool):
+                return _err("enabled must be a boolean.")
+            block["enabled"] = payload["enabled"]
+        for key in ("interval_minutes", "jitter_minutes"):
+            if key in payload:
+                try:
+                    block[key] = max(0, int(payload[key]))
+                except (TypeError, ValueError):
+                    return _err(f"{key} must be a number of minutes.")
+        config["usage_poll"] = block
+        if not _save(config):
+            return _err("Failed to persist configuration.", 500)
+    return jsonify({"usage": _usage_view(config)})
 
 
 @bp.route("/admin/api/maintenance", methods=["PUT"])
