@@ -663,6 +663,15 @@ def _cfg_get(config: dict, path: tuple[str, ...], default=None):
     return cur
 
 
+def _admin_keys_view() -> list:
+    """The providers that need a usage key beyond the inference key, and why.
+
+    Names and pages only: never a value, a length or a prefix.
+    """
+    from .admin_keys import entries
+    return entries()
+
+
 def _usage_view(config: dict) -> dict:
     """The ``usage_poll`` settings, and the providers table behind the tab."""
     block = config.get("usage_poll")
@@ -748,6 +757,7 @@ def api_get_config():
         },
         "maintenance": _maintenance_view(config),
         "usage": _usage_view(config),
+        "admin_keys": _admin_keys_view(),
         "reserved_provider_names": sorted(RESERVED_PROVIDER_NAMES),
         # Hand-assignable levels, in canonical weakest-to-strongest order (not
         # alphabetical — the order is the routing rank).

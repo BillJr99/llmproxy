@@ -562,18 +562,42 @@ else
   [ -n "$API_KEY" ] || { echo "error: this provider requires an API key." >&2; exit 1; }
 fi
 
-# ── Optional Admin API key (billing reconciliation for openai/anthropic) ────
+# ── Optional usage key, for the providers that need one ────────────────────
+# The table is llmproxy/admin_keys.py; this reads it so a provider added there
+# is asked about here too. No provider is asked about unless its usage endpoint
+# needs something beyond the inference key. The two billing-reconciliation keys
+# keep their literal references here, since those are the recommended names.
 ADMIN_API_KEY=""
 case "${TPL_KEY,,}:${PROVIDER_KEY,,}" in
-  openai:*|*:openai)
-    echo "  Recommended: store a reference, \${OPENAI_ADMIN_KEY}, and set that variable where llmproxy runs."
-    read -r -s -p "Admin API key for billing data (optional, Enter to skip; e.g. \${OPENAI_ADMIN_KEY}): " ADMIN_API_KEY; echo
-    ;;
-  anthropic:*|*:anthropic)
-    echo "  Recommended: store a reference, \${ANTHROPIC_ADMIN_KEY}, and set that variable where llmproxy runs."
-    read -r -s -p "Admin API key for billing data (optional, Enter to skip; e.g. \${ANTHROPIC_ADMIN_KEY}): " ADMIN_API_KEY; echo
-    ;;
+  openai:*|*:openai) echo "  For billing reconciliation, \${OPENAI_ADMIN_KEY} is the recommended reference." ;;
+  anthropic:*|*:anthropic) echo "  For billing reconciliation, \${ANTHROPIC_ADMIN_KEY} is the recommended reference." ;;
 esac
+USAGE_KEY_VAR=$(python3 - "$TPL_KEY" "$PROVIDER_KEY" <<'PY'
+import sys
+from llmproxy.admin_keys import env_reference, needs_extra_key
+for name in (sys.argv[1], sys.argv[2]):
+    if name and needs_extra_key(name.lower()):
+        ref = env_reference(name.lower())
+        if ref:
+            print(ref[2:-1])
+            break
+PY
+)
+if [ -n "$USAGE_KEY_VAR" ]; then
+  USAGE_KEY_HINT=$(python3 - "$TPL_KEY" "$PROVIDER_KEY" <<'PY'
+import sys
+from llmproxy.admin_keys import ADMIN_KEY_TABLE
+for name in (sys.argv[1], sys.argv[2]):
+    row = ADMIN_KEY_TABLE.get((name or "").lower())
+    if row:
+        print(row[2])
+        break
+PY
+)
+  echo "  A usage key is optional. What it can do: ${USAGE_KEY_HINT:-usage and balance read}."
+  echo "  Recommended: store a reference, \${$USAGE_KEY_VAR}, and set that variable where llmproxy runs."
+  read -r -s -p "Usage key (optional, Enter to skip; e.g. \${$USAGE_KEY_VAR}): " ADMIN_API_KEY; echo
+fi
 
 # ── Optional monthly budget and warn fraction (available for any provider) ─
 MONTHLY_BUDGET_USD=""

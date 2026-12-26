@@ -249,6 +249,9 @@
       </div>
       <p class="muted">Which providers have such an endpoint, and what kind of key it needs, is <a href="https://github.com/BillJr99/llmproxy/blob/main/docs/USAGE_SOURCES.md">docs/USAGE_SOURCES.md</a>. A provider that needs an admin key says <code>needs_admin_key</code> rather than being called.</p>
       <div class="actions"><button class="btn primary" id="up-save">Save usage settings</button></div>
+      <h3>Usage keys</h3>
+      <p class="muted">The providers below need a key beyond the inference key for their usage endpoint. Recommended as a <code>${VAR}</code> reference, set where llmproxy runs; the reference is stored as written, never the key.</p>
+      <div id="usage-keys"></div>
     </div>
     <div class="card">
       <h3>Providers</h3>
@@ -396,6 +399,18 @@ $("#up-save").addEventListener("click", async () => {
 });
 
 let currentUsage = {};
+function fillUsageKeys(rows) {
+  const box = $("#usage-keys");
+  if (!rows || !rows.length) { box.innerHTML = "<p class=\"muted\">None.</p>"; return; }
+  let html = "<table><thead><tr><th>Provider</th><th>Variable</th><th>Kind</th>" +
+    "<th>What it can do</th><th>Make it at</th></tr></thead><tbody>";
+  for (const r of rows) {
+    html += `<tr><td>${esc(r.provider)}</td><td><code>${esc(r.variable)}</code></td>` +
+      `<td>${esc(r.kind)}</td><td>${esc(r.permission)}</td>` +
+      `<td><a href="${esc(r.page)}" rel="noreferrer">page</a></td></tr>`;
+  }
+  box.innerHTML = html + "</tbody></table>";
+}
 const USAGE_COVERAGE = {
   measured: "measured", priced_only: "priced only", partial: "partial",
   stale: "stale", freshness_unknown: "freshness unknown", pending: "pending",
@@ -913,6 +928,7 @@ async function bootstrap() {
     fillMaintenance(cfg.maintenance || {});
     currentUsage = cfg.usage || {};
     fillUsage(currentUsage);
+    fillUsageKeys(cfg.admin_keys || []);
     TEMPLATES = (await api("/provider-templates")).templates;
     renderTemplateSelect();
     await loadProviders();

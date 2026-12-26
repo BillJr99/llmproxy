@@ -197,8 +197,17 @@ def _divider(char: str = "─", width: int = 60) -> str:
 # ---------------------------------------------------------------------------
 
 def admin_key_env_reference(kind: str) -> str:
-    """The recommended ``${VAR}`` form for a provider's billing admin key."""
-    return "${ANTHROPIC_ADMIN_KEY}" if kind == "anthropic" else "${OPENAI_ADMIN_KEY}"
+    """The recommended ``${VAR}`` form for a provider's extra usage key.
+
+    Read from the one table in ``admin_keys``, so a provider added there is asked
+    about here too. Only a provider whose usage endpoint needs a key beyond the
+    inference key is asked; the reference is stored as written, never the key.
+    """
+    from .admin_keys import env_reference, needs_extra_key
+
+    if not needs_extra_key(kind):
+        return ""
+    return env_reference(kind) or ""
 
 
 def _prompt_admin_api_key(
@@ -207,22 +216,39 @@ def _prompt_admin_api_key(
     *,
     template_key: str | None = None,
 ) -> str | None:
-    """Optionally ask for a billing/costs Admin API key for supported providers."""
+    """Optionally ask for a usage key, for the providers that need one.
+
+    The ask is driven by the one table in ``admin_keys``: a provider whose usage
+    endpoint takes the normal inference key is not asked, and neither is one with
+    no documented endpoint. A provider with no usage-only grant (requesty, xai)
+    is asked with that said plainly, so nobody makes a broad key just to monitor.
+    """
+    from .admin_keys import NORMAL_KEY_PROVIDERS, needs_extra_key
+
+    name = (provider_name or "").lower() or (template_key or "").lower()
     supported = (
-        provider_name.lower() in BILLING_SUPPORTED_PROVIDERS
-        or (template_key or "").lower() in BILLING_SUPPORTED_PROVIDERS
+        name in BILLING_SUPPORTED_PROVIDERS
+        or needs_extra_key(name)
+        or name in NORMAL_KEY_PROVIDERS
     )
     if not supported:
         return None
     ex_key = (existing or {}).get("admin_api_key", "")
-    kind = provider_name.lower() if provider_name.lower() in BILLING_SUPPORTED_PROVIDERS else (
-        (template_key or "").lower()
-    )
+    kind = name
     env_ref = admin_key_env_reference(kind)
+    from .admin_keys import ADMIN_KEY_TABLE
+
+    row = ADMIN_KEY_TABLE.get(kind)
+    what = row[2] if row else "usage and balance read"
     print()
-    print(_dim("  Admin API key is only used to reconcile monthly billing data (optional)."))
-    print(_dim(f"  Recommended: enter the reference {env_ref} and set {env_ref[2:-1]} in"))
-    print(_dim("  llmproxy's environment; a ${VAR} reference is stored as-is, never the key."))
+    print(_dim(f"  A usage key is optional for {kind}. What it can do: {what}."))
+    if row:
+        print(_dim(f"  Make it at {row[3]}"))
+        if row[1] in ("admin", "management"):
+            print(_dim("  Use a read-only scope if the provider offers one."))
+    if env_ref:
+        print(_dim(f"  Recommended: enter the reference {env_ref} and set {env_ref[2:-1]} in"))
+        print(_dim("  llmproxy's environment; a ${VAR} reference is stored as-is, never the key."))
     if ex_key:
         masked = _mask_api_key(ex_key)
         print(f"  Admin API key [{_dim(masked)}] (Enter to keep, 'none' to clear, or paste new key):")

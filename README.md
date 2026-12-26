@@ -3837,6 +3837,49 @@ Safety, which the tests pin:
 Turn it off globally with `"usage_poll": {"enabled": false}`, or per provider with
 `"usage_poll": {"enabled": false}` on that provider.
 
+#### Giving llmproxy the keys
+
+Most providers need nothing but the inference key, and the wizard does not ask
+about them. Eight need something else, and each is one row of the table in
+`llmproxy/admin_keys.py`: openai (`OPENAI_ADMIN_KEY`), anthropic
+(`ANTHROPIC_ADMIN_KEY`), aihubmix (`AIHUBMIX_MANAGEMENT_KEY`), openrouter
+(`OPENROUTER_MANAGEMENT_KEY`), openmathmodel (`OPENMATHMODEL_PLATFORM_API_KEY`,
+plus the non-secret `OPENMATHMODEL_TEAM_ID` selector), fireworks
+(`FIREWORKS_ACCOUNT_ID`, a selector and not a credential), requesty and xai
+(only broad admin keys exist, so the wizard says so and does not recommend
+making one just to monitor). The Usage tab in the admin page shows the same
+table, with the page where each key is made.
+
+**Put the keys in an env file, not in `config.json`.** A `${VAR}` reference is
+stored as written and resolved where llmproxy runs, so the key itself never sits
+in a file a chat or a backup can carry:
+
+```bash
+# one time: put the values somewhere only you can read
+cat > ~/.config/llmproxy/secrets.env <<'EOF'
+OPENAI_ADMIN_KEY=sk-admin-...
+EOF
+chmod 600 ~/.config/llmproxy/secrets.env
+
+# then copy the named variables into config.json, without printing them
+python scripts/import_admin_keys.py --from ~/.config/llmproxy/secrets.env \
+    --config ~/.config/llmproxy/config.json
+```
+
+`import_admin_keys.py` is meant for a person to run, not for an agent. It prints
+the variable name and one of `added` / `already set` / `not found` /
+`provider not in config` / `wrong host`, never a value, a length, a prefix or a
+hash, and not in an error or a traceback either. It backs the file up beside
+itself (`config.json.bak`, mode 0600) and replaces it atomically; `--replace` is
+needed to overwrite a key that is already set, `--dry-run` shows what it would
+do, `--only a,b` limits it and `--map VAR=provider` overrides the table.
+
+**Does a running proxy pick up a changed config?** The wizard and the admin page
+restart nothing: the proxy reads `config.json` at the next request, so a key
+added this way is used on the next poll, and a provider added this way appears
+on the next model listing. A change to `server` settings (host, port, timeouts,
+worker count) needs a restart.
+
 ### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
 
 Any provider entry under `providers.<name>` accepts optional monthly budget
