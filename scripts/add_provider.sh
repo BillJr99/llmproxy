@@ -84,6 +84,23 @@ BUILTIN = OrderedDict([
         "example_model_filter": ["z-ai/glm-5.3", "anthropic/claude-sonnet-5-5", "moonshot-kimi/kimi-k3.1-pro"],
         "expose_to_virtual_models": False,
     }),
+    ("trustedrouter", {
+        "display": "TrustedRouter (paid, opt-in)",
+        "base_url": "https://api.trustedrouter.com/v1",
+        "key_required": True,
+        "key_hint": "Create a paid API key in your TrustedRouter account.",
+        "_note": "Paid, direct requests only. Only chat models advertising tools are eligible.",
+        "expose_to_virtual_models": False,
+    }),
+    ("martllm", {
+        "display": "MartLLM (paid, opt-in)",
+        "base_url": "https://api.martllm.com/v1",
+        "key_required": True,
+        "key_hint": "Create a paid API key in your MartLLM account.",
+        "_note": "Paid, direct requests only. Only the three listed models are eligible, subject to availability and tool support.",
+        "example_model_filter": ["deepseek/deepseek-v4-flash", "google/gemini-3.1-flash-lite", "z-ai/glm-5.3"],
+        "expose_to_virtual_models": False,
+    }),
     ("longcat", {
         "display": "LongCat API Platform",
         "base_url": "https://api.longcat.chat/openai/v1",

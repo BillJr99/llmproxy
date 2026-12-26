@@ -162,6 +162,29 @@ def _cached_data() -> dict:
     return load_data()
 
 
+def direct_catalog(base_url: str) -> str | None:
+    """Identify restricted public catalogs even under a custom provider name."""
+    for key in ("trustedrouter", "martllm"):
+        if base_url == _cached_data()["providers"][key]["base_url"]:
+            return key
+    return None
+
+
+def direct_catalog_allows(catalog: str, model: dict) -> bool:
+    """Require affirmative capability metadata, never a synthesized or bare ID."""
+    uid = model.get("id")
+    params = model.get("supported_parameters")
+    if not isinstance(uid, str) or not uid or not isinstance(params, list) or "tools" not in params:
+        return False
+    if catalog == "trustedrouter":
+        meta = model.get("trustedrouter")
+        return (isinstance(meta, dict) and meta.get("supports_chat") is True
+                and not uid.startswith("trustedrouter/"))
+    return (catalog == "martllm" and model.get("available") is True
+            and model.get("supports_tools") is True
+            and uid in _cached_data()["providers"][catalog]["example_model_filter"])
+
+
 def get_provider_templates(data: dict | None = None) -> list[dict]:
     """Return the provider templates in display order.
 
