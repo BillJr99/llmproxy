@@ -4721,6 +4721,9 @@ The wizard currently offers ready-made templates for these providers:
 | Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
 | Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
 | Hopscotch Labs (paid, opt-in)             | `hopscotch`             | `https://api.hopscotchlabs.ai/v1`                                               |
+| DropRouter (paid, opt-in)             | `droprouter`         | `https://droprouter.com/v1`                                              |
+| TrustedRouter (paid, opt-in)             | `trustedrouter`         | `https://api.trustedrouter.com/v1`                                              |
+| MartLLM (paid, opt-in)                   | `martllm`               | `https://api.martllm.com/v1`                                                    |
 | Bambooed (Panda writing models, opt-in)    | `bambooed`              | `https://bambooed.ai/v1`                                                       |
 | Ollama Cloud                               | `ollama-cloud`          | `https://ollama.com/v1`                                                        |
 | Moonshot AI (Kimi)                         | `moonshot`              | `https://api.moonshot.ai/v1`                                                   |
@@ -4754,6 +4757,22 @@ The wizard currently offers ready-made templates for these providers:
 | Ollama (local)                             | `ollama`                | `http://localhost:11434/v1` (editable)                                         |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**DropRouter, TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
+Select the provider in setup, or configure `api_key` with an environment reference such
+as `${DROPROUTER_API_KEY}`, `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
+Use direct IDs from `/v1/models`; none of these providers join automatic routing, free pools,
+fallbacks or virtual models. A failed catalog lookup cannot enable a model.
+
+[DropRouter](https://droprouter.com/docs) lists live chat models with explicit tool support
+on `/v1/chat/completions`. Use `droprouter/<model-id>` for direct calls. Trial credit is not
+a recurring free tier. Requests pass through third-party suppliers, so avoid sensitive data.
+
+TrustedRouter requires `trustedrouter.supports_chat: true` and `tools` in
+`supported_parameters`. Its automatic routing aliases are excluded. MartLLM requires
+availability and tool support and permits only `martllm/deepseek/deepseek-v4-flash`,
+`martllm/google/gemini-3.1-flash-lite` and `martllm/z-ai/glm-5.3`.
+A local `model_filter` can narrow these choices.
 
 **Hopscotch Labs.** Get a [paid API key](https://platform.hopscotchlabs.ai/keys) and select
 `hopscotch` in the setup wizard. The proxy sends the key as a Bearer token. The template

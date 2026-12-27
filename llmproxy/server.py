@@ -129,6 +129,8 @@ from .providers import (
     OVERLAY_REASONING_LEVELS,
     REASONING_LEVELS,
     capabilities_from_listing,
+    direct_catalog,
+    direct_catalog_allows,
     get_provider_free_info,
     is_local_native_model_id,
 )
@@ -2339,6 +2341,9 @@ def _build_upstream_request(outbound, endpoint, base_url, provider_cfg, payload,
     the buffered path, the streaming path and the cycling loop. See
     ``llmproxy/caching.py`` for what is added per provider.
     """
+    if direct_catalog(base_url):
+        forwarded_headers = {k: v for k, v in forwarded_headers.items()
+                             if k.lower() not in {"http-referer", "x-title"}}
     url, headers, body = outbound.build_request(
         endpoint, base_url, provider_cfg, payload,
         stream=stream, forwarded_headers=forwarded_headers,
@@ -2821,7 +2826,13 @@ def _fetch_provider_models_with_status(
     headers = {"Content-Type": "application/json",
                "User-Agent": _configured_user_agent()}
     api_key = provider_api_key(provider_cfg)
-    if str(provider_cfg.get("protocol") or "").lower() == "anthropic":
+    catalog = direct_catalog(base_url)
+    if catalog:
+        if not api_key.strip() or api_key.strip() == "...":
+            return [], False, "API key not configured"
+        # These catalogs are public. Never send the inference key to discovery.
+        url, id_field = f"{base_url}/models", "id"
+    elif str(provider_cfg.get("protocol") or "").lower() == "anthropic":
         # Anthropic's GET /v1/models answers 401 to a Bearer API key; it takes
         # the same x-api-key + anthropic-version pair as /v1/messages. Its
         # {"data": [{"id": ...}]} body is already the OpenAI shape, but it pages
@@ -2847,7 +2858,11 @@ def _fetch_provider_models_with_status(
         #   - Aion Labs: {"models": [...]}
         #   - Together, GitHub catalog, and others return a bare JSON array: [...]
         raw_models: list[dict]
-        if isinstance(data, list):
+        if catalog:
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ValueError("expected a public data array")
+            raw_models = data["data"]
+        elif isinstance(data, list):
             raw_models = data
         elif isinstance(data, dict):
             # Pick the first key that is actually present rather than the first
@@ -2882,7 +2897,7 @@ def _fetch_provider_models_with_status(
         reachable = False
         fetch_error = f"{type(e).__name__}: {e}"
         model_filter = provider_cfg.get("model_filter")
-        if not model_filter:
+        if catalog or not model_filter:
             return [], reachable, fetch_error
         logger.info(
             "[server:_fetch_provider_models] provider=%s: /models unavailable; "
@@ -2899,6 +2914,8 @@ def _fetch_provider_models_with_status(
         # fetch's try/except, so an unguarded .get()/.lower() here escapes.
         if not isinstance(model, dict):
             logger.info("  skipping non-object model entry from %s", provider_name)
+            continue
+        if catalog and not direct_catalog_allows(catalog, model):
             continue
         upstream_id = model.get(id_field, "")
         if not isinstance(upstream_id, str):
@@ -11155,8 +11172,9 @@ def _capacity_ordered_candidates(
 
 
 def _provider_exposes_to_virtual_models(provider_cfg: dict) -> bool:
-    """Return False only when the provider explicitly opts out via expose_to_virtual_models: false."""
-    return provider_cfg.get("expose_to_virtual_models", True) is not False
+    """Direct-only catalogs never participate, even in hand-written configs."""
+    return (provider_cfg.get("expose_to_virtual_models", True) is not False
+            and not direct_catalog(provider_base_url(provider_cfg)))
 
 
 def _allow_implicit_paid(config: dict) -> bool:
@@ -12011,6 +12029,9 @@ def _free_excluded_providers(config: dict) -> set[str]:
     # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
     excluded.update({"bambooed", "cheaper-inference", "llm7", "longcat", "mistral", "pollinations"})
+    excluded.update({"droprouter", "trustedrouter", "martllm"})
+    excluded.update(name.lower() for name, cfg in config.get("providers", {}).items()
+                    if isinstance(cfg, dict) and direct_catalog(provider_base_url(cfg)))
     if (get_provider(config, "sambanova") or {}).get("free_tier_enabled") is not True:
         excluded.add("sambanova")
     return excluded
@@ -13024,6 +13045,20 @@ def _resolve_provider(model_full: str) -> tuple[str | None, dict | None, str | N
             code="model_not_allowed",
         )
 
+    if direct_catalog(provider_base_url(provider_cfg)):
+        # Cold direct IDs normally bypass discovery. Require the same positive
+        # catalog evidence as /v1/models before permitting paid inference.
+        key = provider_api_key(provider_cfg).strip()
+        allowed = bool(key and key != "...")
+        if allowed and not cached_route:
+            timeout = config.get("server", {}).get("request_timeout", 120)
+            allowed = any(m["_upstream_id"] == upstream_model for m in
+                          _fetch_provider_models(provider_name, provider_cfg, timeout))
+        if not allowed:
+            return None, None, None, _error(
+                "Direct model requires a configured key and an eligible catalog entry.",
+                status=403, code="model_not_allowed",
+            )
     return provider_name, provider_cfg, upstream_model, None
 
 
@@ -13170,7 +13205,7 @@ def _resolve_panel_list(panel_ids: list, config: dict) -> list[tuple[str, dict, 
         if not isinstance(mid, str):
             continue
         pn, pc, uid, err = _resolve_provider(mid)
-        if err is not None or pc is None:
+        if err is not None or pc is None or direct_catalog(provider_base_url(pc)):
             logger.warning("[fusion] panel entry %r could not be resolved; skipping.", mid)
             continue
         key = f"{pn}/{uid}"
@@ -13308,7 +13343,7 @@ def _rank_aux_models(
 
     if explicit:
         pn, pc, uid, err = _resolve_provider(explicit)
-        if err is None and pc is not None:
+        if err is None and pc is not None and not direct_catalog(provider_base_url(pc)):
             _add((pn, pc, uid))
         else:
             logger.warning("[fusion] configured model %r unresolved; auto-picking.", explicit)
@@ -14944,6 +14979,8 @@ def passthrough(subpath: str) -> Response:
             provider_cfg = get_provider(config, provider_name)
             if not provider_cfg:
                 return _error(f"Unknown provider '{provider_name}'.", status=404)
+            if direct_catalog(provider_base_url(provider_cfg)):
+                return _error("An explicit eligible model is required.", status=403)
             upstream_payload = payload
         else:
             return _error(
@@ -14998,6 +15035,8 @@ def passthrough(subpath: str) -> Response:
             return _error(f"Unknown provider '{provider_name}'.", status=404)
 
         base_url = provider_base_url(provider_cfg)
+        if direct_catalog(base_url):
+            return _error("An explicit eligible model is required.", status=403)
         url = f"{base_url}/{subpath}"
         api_key = provider_api_key(provider_cfg)
         # Passthrough, so the client's own forwarded headers apply here too --
