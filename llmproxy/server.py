@@ -53,6 +53,7 @@ to the appropriate upstream base URL.
 
 import contextlib
 import datetime
+import gzip
 import hashlib
 import io
 import itertools
@@ -507,6 +508,84 @@ _DEFAULT_MODELS_CACHE_TTL = 60
 # burst of requests arriving after expiry spawns at most one refresh thread.
 _models_refresh_lock = threading.Lock()
 _models_refresh_active = False
+
+# Rendered GET /v1/models bytes, rebuilt once for each change of the list.
+# Tuple is (cache_tuple, etag, plain_bytes, gzip_bytes), holding a strong ref
+# to the cache tuple so identity comparison is safe. Protected by
+# _models_rendered_lock. The plain bytes are exactly what jsonify produced
+# before this cache existed, so clients without Accept-Encoding: gzip see no
+# change; the ETag is over those plain bytes. No client-specific or key data
+# is in here — the list is the same for every caller.
+_models_rendered: tuple[tuple, str, bytes, bytes] | None = None
+_models_rendered_lock = threading.Lock()
+
+
+def _rendered_models_list(cache_tuple: tuple) -> tuple[str, bytes, bytes]:
+    """Return (etag, plain, gzip) for a _models_list_cache tuple.
+
+    Renders at most once per distinct list: repeated calls with the same cache
+    tuple object reuse the stored bytes, including the compressed form.
+    """
+    global _models_rendered
+    with _models_rendered_lock:
+        if _models_rendered is not None and _models_rendered[0] is cache_tuple:
+            return _models_rendered[1:]
+        data = cache_tuple[0]
+        plain = jsonify({"object": "list", "data": data}).get_data()
+        etag = '"%s"' % hashlib.sha256(plain).hexdigest()
+        gz = gzip.compress(plain)
+        _models_rendered = (cache_tuple, etag, plain, gz)
+        return etag, plain, gz
+
+
+def _client_accepts_gzip() -> bool:
+    """True when the request's Accept-Encoding names gzip with q > 0."""
+    header = request.headers.get("Accept-Encoding", "")
+    for part in header.split(","):
+        pieces = part.strip().split(";")
+        if pieces[0].strip().lower() != "gzip":
+            continue
+        for param in pieces[1:]:
+            name, _, value = param.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    if float(value) <= 0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
+def _etag_matches(header_value: str, etag: str) -> bool:
+    """Weak comparison of an If-None-Match header against our ETag."""
+    if header_value.strip() == "*":
+        return True
+    want = etag.strip().removeprefix("W/").strip('"')
+    for part in header_value.split(","):
+        candidate = part.strip().removeprefix("W/").strip().strip('"')
+        if candidate == want:
+            return True
+    return False
+
+
+def _models_list_response(cache_tuple: tuple):
+    """Serve a cached model list with gzip, ETag and 304 handling."""
+    etag, plain, gz = _rendered_models_list(cache_tuple)
+    inm = request.headers.get("If-None-Match")
+    if inm and _etag_matches(inm, etag):
+        resp = make_response(b"", 304)
+    elif _client_accepts_gzip():
+        resp = make_response(gz)
+        resp.headers["Content-Type"] = "application/json"
+        resp.headers["Content-Encoding"] = "gzip"
+    else:
+        resp = make_response(plain)
+        resp.headers["Content-Type"] = "application/json"
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, max-age=300"
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
 
 # ---------------------------------------------------------------------------
 # Per-model usage tracking (free-tier capacity-aware load balancing + accounting)
@@ -5536,12 +5615,16 @@ def list_models() -> Response:
                 _spawn_models_list_refresh()
             elif age < models_ttl:
                 logger.info("  [models cache] HIT (%.0fs old)", age)
-                return jsonify({"object": "list", "data": cached_data})
+                return _models_list_response(cached)
             logger.info("  [models cache] STALE (%.0fs old) — serving stale, refreshing", age)
             _spawn_models_list_refresh()
-            return jsonify({"object": "list", "data": cached_data})
+            return _models_list_response(cached)
 
     full_list = _build_models_list(providers, config, timeout, models_ttl)
+    with _models_list_cache_lock:
+        built = _models_list_cache
+    if built is not None and built[0] is full_list:
+        return _models_list_response(built)
     return jsonify({"object": "list", "data": full_list})
 
 

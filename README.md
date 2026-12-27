@@ -125,6 +125,17 @@ they all resolve identically:
 So nothing pinned in an existing client config breaks: a request for
 `openrouter/gpt-4o` resolves exactly like the advertised `openrouter__gpt-4o`.
 
+#### Caching the listing
+
+The listing is the same for every caller, so it is rendered once per change
+of the list — plain and gzipped — and reused for every request. A client that
+sends `Accept-Encoding: gzip` gets the gzipped bytes; anyone else gets exactly
+the bytes an uncompressed response always carried. Every listing response
+carries an `ETag` over the content plus `Cache-Control: private, max-age=300`
+and `Vary: Accept-Encoding`. A client holding a listing revalidates with
+`If-None-Match`; when nothing changed it gets `304` with no body. A changed
+list renders new bytes and a new ETag, so a stale copy never revalidates.
+
 #### Classification fields in the model object
 
 Beyond the OpenAI-standard `id` / `object` / `owned_by` / `created`, each entry in
@@ -3112,27 +3123,34 @@ process memory, capped, and expire after six hours.
 > Sticky-until-failure replaces it and behaves the same way on an unranked pool.
 
 <a name="threads"></a>
-### `server.threads` — the lever for concurrency
+### `server.worker_class` and `server.threads` — the levers for concurrency
 
-**If you want to serve more requests at once, raise this, not
+**If you want to serve more requests at once, this section, not
 [`server.workers`](#workers).**
 
-llmproxy spends virtually all of its wall time blocked on an upstream. A streamed
-request holds its gthread thread for that entire duration, so the thread count is
-the ceiling on concurrent in-flight requests: at the default of 4, ten concurrent
-requests queue six deep, which on its own is enough to turn a healthy median into
-a bad p90.
+The default `worker_class` is `gevent`: a request waiting on an upstream parks
+as a greenlet instead of holding a thread, so hundreds of concurrent streams
+share a handful of threads and the thread count never gates concurrency. Under
+gevent `server.threads` is inert (concurrency is bounded by gunicorn's worker
+connections instead); set `"worker_class": "gthread"` for the old one-thread-
+per-request worker, where `threads` is the ceiling.
 
-Raising it is free. Threads share process memory, so every counter, cooldown and
-health window the routing layer keeps is already correct across them — that is
-what the lock on each one is for.
+llmproxy spends virtually all of its wall time blocked on an upstream. Under
+gthread a streamed request holds its thread for that entire duration, so the
+thread count is the ceiling on concurrent in-flight requests: at 64 threads,
+200 concurrent streams start in three waves, which on its own is enough to turn
+a healthy median into a bad p90.
+
+Raising the gthread count is free. Threads share process memory, so every
+counter, cooldown and health window the routing layer keeps is already correct
+across them — that is what the lock on each one is for.
 
 ```json
-"server": { "threads": 32 }
+"server": { "worker_class": "gthread", "threads": 32 }
 ```
 
-One thing it does **not** fix: an upstream's own queue. If a provider takes 60
-seconds to produce a first token, more threads mean more requests waiting 60
+One thing neither worker fixes: an upstream's own queue. If a provider takes 60
+seconds to produce a first token, more concurrency means more requests waiting 60
 seconds in parallel rather than in series. That is an improvement, but the p90
 will not fall below what one request costs.
 
