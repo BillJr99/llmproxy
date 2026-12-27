@@ -3133,7 +3133,7 @@ as a greenlet instead of holding a thread, so hundreds of concurrent streams
 share a handful of threads and the thread count never gates concurrency. Under
 gevent `server.threads` is inert (concurrency is bounded by gunicorn's worker
 connections instead); set `"worker_class": "gthread"` for the old one-thread-
-per-request worker, where `threads` is the ceiling. Measured on minipc
+per-request worker, where `threads` is the ceiling. Measured on a small server
 (200 concurrent 60 s streams against a paced fake upstream): gevent starts
 all 200 within 0.5 s on 11 worker threads; gthread x64 starts them in three
 waves over 180 s. First token is no later than the unqueued gthread case,
