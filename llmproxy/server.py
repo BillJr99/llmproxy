@@ -11913,7 +11913,7 @@ def _free_excluded_providers(config: dict) -> set[str]:
     # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
     excluded.update({"bambooed", "cheaper-inference", "llm7", "longcat", "mistral", "pollinations"})
-    excluded.update({"trustedrouter", "martllm"})
+    excluded.update({"droprouter", "trustedrouter", "martllm"})
     excluded.update(name.lower() for name, cfg in config.get("providers", {}).items()
                     if isinstance(cfg, dict) and direct_catalog(provider_base_url(cfg)))
     if (get_provider(config, "sambanova") or {}).get("free_tier_enabled") is not True:

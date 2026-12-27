@@ -15,6 +15,7 @@ BASE_URLS = {
     "atlara": "https://api.atlara.ai/v1",
     "bambooed": "https://bambooed.ai/v1",
     "hopscotch": "https://api.hopscotchlabs.ai/v1",
+    "droprouter": "https://droprouter.com/v1",
     "trustedrouter": "https://api.trustedrouter.com/v1",
     "martllm": "https://api.martllm.com/v1",
     "lunomi": "https://api.lunomi.io/v1",
@@ -50,7 +51,7 @@ def test_cheaper_inference_is_never_free_even_when_the_id_says_so():
 def test_only_the_opt_in_templates_are_hidden_from_virtual_models():
     hidden = [t["key"] for t in providers.get_provider_templates()
               if t.get("expose_to_virtual_models") is False]
-    assert hidden == [KEY, "bambooed", "hopscotch", "trustedrouter", "martllm"]
+    assert hidden == [KEY, "bambooed", "hopscotch", "droprouter", "trustedrouter", "martllm"]
 
 
 @pytest.mark.parametrize("matches", [True, False])
@@ -132,14 +133,21 @@ def test_shell_script_entry_is_opt_in(tmp_path):
 MART_IDS = ["deepseek/deepseek-v4-flash", "google/gemini-3.1-flash-lite", "z-ai/glm-5.3"]
 
 
-@pytest.mark.parametrize("key", ["trustedrouter", "martllm"])
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
 def test_direct_catalog_policy(monkeypatch, key):
     entry = {"base_url": BASE_URLS[key], "api_key": "test-key"}
     good = {"supported_parameters": ["tools"], "available": True, "supports_tools": True,
             "trustedrouter": {"supports_chat": True}}
+    if key == "droprouter":
+        good = {"type": "chat", "status": "live", "capabilities": {
+            "endpoints": {"/v1/chat/completions": {"tools": True}}}}
     expected = MART_IDS if key == "martllm" else ["vendor/chat"]
     rows: list[dict] = [dict(good, id=uid) for uid in expected]
-    if key == "martllm":
+    if key == "droprouter":
+        rows.extend([dict(good, id="offline", status="offline"), dict(good, id="audio", type="audio"),
+                     dict(good, id="missing", capabilities=None), dict(good, id="bad", capabilities={
+                         "endpoints": {"/v1/chat/completions": {"tools": False}}})])
+    elif key == "martllm":
         rows.append(dict(good, id="other/chat"))
     else:
         rows.extend([dict(good, id="trustedrouter/auto"), dict(good, id="bad", trustedrouter=None)])
@@ -166,6 +174,8 @@ def test_direct_catalog_policy(monkeypatch, key):
         rows[:] = [dict(good, id=expected[0], supported_parameters="tools"),
                    dict(good, id=expected[0], trustedrouter={"supports_chat": 1}, available=False),
                    dict(good, id=expected[0], trustedrouter={}, supports_tools=False)]
+        if key == "droprouter":
+            rows[:] = [dict(good, id=expected[0], capabilities={"endpoints": {"/v1/chat/completions": {"tools": 1}}})]
         assert not server._fetch_provider_models(key, entry, 5)
         error = server._resolve_provider(direct)[-1]
         assert error is not None and error.status_code == 403
@@ -175,7 +185,7 @@ def test_direct_catalog_policy(monkeypatch, key):
         assert error is not None and error.status_code == 403
 
 
-@pytest.mark.parametrize("key", ["trustedrouter", "martllm"])
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
 def test_direct_templates_fail_closed(monkeypatch, key):
     entry = json.loads((REPO / "config.example.json").read_text())["providers"][key]
     assert entry["expose_to_virtual_models"] is _template(key)["expose_to_virtual_models"] is False
@@ -191,7 +201,7 @@ def test_direct_templates_fail_closed(monkeypatch, key):
     models, reachable, error = server._fetch_provider_models_with_status(key, entry, 5)
     assert not models and not reachable and error
 
-@pytest.mark.parametrize("key", ["trustedrouter", "martllm"])
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
 def test_direct_inference_omits_attribution(monkeypatch, key):
     monkeypatch.setattr(server, "load_config", lambda: {})
     entry = {"base_url": BASE_URLS[key], "api_key": "test-key"}
