@@ -200,13 +200,36 @@ DEFAULT_SERVER_CONFIG = {
     "log_level": "INFO",
     "request_timeout": 120,
     "stream_timeout": 300,
-    # The ceiling on concurrent in-flight requests. Listed at its default
-    # because it is the knob to reach for when the proxy feels slow under load:
-    # a streamed request holds its thread for the whole upstream call, and
-    # threads share process memory so raising this costs nothing in
+    # How gunicorn serves: "gevent" parks each request waiting on an
+    # upstream as a greenlet, so hundreds of concurrent streams share a few
+    # threads; "gthread" holds one OS thread per in-flight request (then
+    # "threads" below is the ceiling). Unknown values fall back to gevent.
+    "worker_class": "gevent",
+    # The ceiling on concurrent in-flight requests under the gthread worker
+    # only; ignored under gevent, where worker_connections bounds concurrency
+    # instead. A streamed request holds its gthread for the whole upstream
+    # call, and threads share process memory so raising this costs nothing in
     # correctness. "workers" is deliberately NOT listed -- it buys CPU
     # parallelism this proxy barely needs, and one is almost always right.
     "threads": 4,
+    # Conversation memory for POST /v1/responses (previous_response_id).
+    # Off by default: nothing is kept, even for a request that says
+    # store: true. true keeps transcripts for requests that ask or say
+    # nothing, never for store: false.
+    "store_responses": False,
+    # Client names allowed to keep transcripts while store_responses is
+    # false. Matched against the start of the User-Agent before "/",
+    # case-insensitive; empty means no client.
+    "store_responses_for": [],
+    # Whole-store size cap in MB (default 64), enforced on every save,
+    # oldest-first. Kept beside the 256-conversation count cap and the
+    # 2-hour-unused expiry. A single transcript over the cap is not kept.
+    "store_responses_max_mb": 64,
+    # Daily request-record files. When set, every request record (see
+    # request_log) is also appended to <log_dir>/requests-YYYY-MM-DD.log, a
+    # new file at local midnight, new files mode 0600. Several workers share
+    # one day file safely; llmproxy never deletes these files.
+    "log_dir": None,
 }
 
 # Web admin UI defaults. The UI is enabled by default but, with no token set, is

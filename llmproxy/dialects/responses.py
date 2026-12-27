@@ -84,8 +84,13 @@ class _ResponseStore:
       is truncated at boot, so it matches the single-worker behaviour rather
       than quietly outliving a deploy.
     * **Bounded.** At most ``MAX_STORED_RESPONSES`` conversations, evicted
-      oldest-first, so a long-running proxy cannot grow without limit.
-    * **Opt-out honored.** ``store: false`` on the request skips saving.
+      oldest-first, plus a whole-store size cap in compressed bytes and a
+      2-hour-unused expiry, so a long-running proxy cannot grow without limit.
+      A single transcript over the size cap is not kept.
+    * **Off by default.** ``server.store_responses`` false (the default) keeps
+      nothing, even for ``store: true`` — except for clients named in
+      ``server.store_responses_for``. ``store: false`` on the request always
+      skips saving.
 
     A client that gets ``previous_response_id`` wrong is still told so with a
     clear 400, rather than being answered without its own history — which would
@@ -101,8 +106,8 @@ class _ResponseStore:
         from ..state import get_backend
         return get_backend()
 
-    def save(self, response_id: str, messages: list[dict]) -> None:
-        self._backend().store_response(response_id, messages)
+    def save(self, response_id: str, messages: list[dict]) -> bool:
+        return bool(self._backend().store_response(response_id, messages))
 
     def get(self, response_id: str) -> list[dict] | None:
         return self._backend().load_response(response_id)
@@ -508,15 +513,53 @@ def _build_response_object(
     return obj, text
 
 
-def _remember(response_id: str, assistant_message: dict) -> None:
-    """Persist this turn's transcript so a follow-up can reference it."""
+def effective_store(server_cfg: dict, requested_raw: object, user_agent: str | None) -> bool:
+    """Whether this turn's transcript is kept, from config and request.
+
+    ``server.store_responses`` off (the default) keeps nothing, even when the
+    request says ``store: true`` — except for clients named in
+    ``server.store_responses_for`` (User-Agent prefix before "/", no case).
+    When it is on, a request is kept unless it says ``store: false``.
+    """
+    from ..state import store_client_allowed, store_limits
+
+    requested = None if requested_raw is None else bool(requested_raw)
+    enabled, prefixes, _max_bytes = store_limits(server_cfg)
+    if enabled:
+        return requested is not False
+    if requested is True or requested is None:
+        return store_client_allowed(user_agent, prefixes)
+    return False
+
+
+def apply_store_policy(server_cfg: dict, requested_raw: object, user_agent: str | None) -> bool:
+    """Recompute the pending store flag from server policy.
+
+    The adapter records what the request asked for, but only the server sees
+    the config and the User-Agent, so the server calls this right after the
+    adapter parsed the request. _take_pending clears as it reads, so the
+    messages are carried over and only the flag is replaced. Returns the
+    effective decision, so the server can scope the response cache by it: a
+    cached reply must echo the store outcome of the request that gets it.
+    """
+    messages, _wanted = _take_pending()
+    effective = effective_store(server_cfg, requested_raw, user_agent)
+    _set_pending(messages, effective)
+    return effective
+
+
+def _remember(response_id: str, assistant_message: dict) -> bool:
+    """Persist this turn's transcript so a follow-up can reference it.
+
+    Returns whether the transcript was kept (caps can still refuse it).
+    """
     messages, store = _take_pending()
     if not store:
-        return
+        return False
     full = list(messages)
     if assistant_message:
         full.append(assistant_message)
-    STORE.save(response_id, full)
+    return STORE.save(response_id, full)
 
 
 # ---------------------------------------------------------------------------
@@ -759,7 +802,8 @@ class ResponsesStreamRenderer:
             final["usage"] = usage
         # Record the turn before the terminal event, so a client that
         # immediately follows up with previous_response_id cannot lose the race.
-        _remember(self.response_id, self._assistant_message())
+        # The reply echoes whether the transcript was really kept.
+        final["store"] = _remember(self.response_id, self._assistant_message())
         event = "response.incomplete" if status == "incomplete" else "response.completed"
         yield self._event(event, {"response": final})
 
@@ -803,7 +847,7 @@ class ResponsesInbound(InboundAdapter):
         obj, _text = _build_response_object(data)
         choices = data.get("choices") or []
         message = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
-        _remember(obj["id"], message if isinstance(message, dict) else {})
+        obj["store"] = _remember(obj["id"], message if isinstance(message, dict) else {})
         return json.dumps(obj).encode("utf-8")
 
     def render_stream(self, chunks: Iterator[dict | None]) -> Iterator[bytes]:

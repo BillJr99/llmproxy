@@ -53,6 +53,7 @@ to the appropriate upstream base URL.
 
 import contextlib
 import datetime
+import gzip
 import hashlib
 import io
 import itertools
@@ -199,6 +200,120 @@ if not request_logger.handlers:
     # body-carrying records even with log_level: DEBUG, since propagate is off
     # and this logger's own level would be the one that decides.
     request_logger.setLevel(logging.NOTSET)
+
+
+def _today_str() -> str:
+    """Local calendar day, the daily request file's name. Split out for tests."""
+    return datetime.date.today().isoformat()
+
+
+class _DailyRequestFileHandler(logging.Handler):
+    """Append request records to ``<dir>/requests-YYYY-MM-DD.log``.
+
+    One instance per process. Every worker opens its own file description
+    with O_APPEND, so several workers share one day file: positions never
+    interleave, only whole small writes can. The local date is checked on
+    every emit, so the first record after local midnight opens (creating with
+    mode 0600) the new day file. Files are never deleted or truncated here.
+    """
+
+    def __init__(self, log_dir: str) -> None:
+        super().__init__()
+        self._dir = log_dir
+        self._day: str | None = None
+        self._fh = None
+        self._lock = threading.Lock()
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+    def _open_day(self, day: str) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:  # noqa: BLE001 -- closing a stale day file must not fail a request
+                pass
+            self._fh = None
+        fd = os.open(os.path.join(self._dir, f"requests-{day}.log"),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self._fh = os.fdopen(fd, "a", encoding="utf-8")
+        self._day = day
+
+    def emit(self, record: logging.LogRecord) -> None:
+        day = _today_str()
+        with self._lock:
+            if self._fh is None or day != self._day:
+                self._open_day(day)
+            self._fh.write(self.format(record) + "\n")
+            self._fh.flush()
+
+    def probe(self) -> None:
+        """Open (creating) today's file and close it without writing a record.
+
+        Fails loudly on a missing or unwritable directory, so attach time —
+        not the first real request — is where a bad server.log_dir surfaces.
+        """
+        with self._lock:
+            self._open_day(_today_str())
+            fh, self._fh = self._fh, None
+            self._day = None
+        fh.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except Exception:  # noqa: BLE001 -- see _open_day
+                    pass
+                self._fh = None
+                self._day = None
+        super().close()
+
+
+_UNSET: object = object()
+_request_file_dir: object = _UNSET
+_request_file_handler: _DailyRequestFileHandler | None = None
+_request_file_lock = threading.Lock()
+
+
+def validate_log_dir(server_cfg: dict) -> None:
+    """Refuse a bad request-log directory loudly at startup. See log_dir."""
+    want = server_cfg.get("log_dir")
+    if not want:
+        return
+    if not isinstance(want, str) or not os.path.isdir(want):
+        raise ValueError(f"server.log_dir is not a directory: {want!r}.")
+    if not os.access(want, os.W_OK):
+        raise ValueError(f"server.log_dir is not writable: {want!r}.")
+
+
+def _ensure_request_file_handler(server_cfg: dict) -> None:
+    """Attach (or move) the daily request file to ``server.log_dir``.
+
+    Called on every record: cheap pointer comparison in the steady state, and
+    it follows a config change without a restart. A bad directory is reported
+    once per change and leaves stdout logging untouched.
+    """
+    global _request_file_dir, _request_file_handler
+    # Locked: two first requests racing here used to attach two handlers,
+    # and every record was then written twice.
+    with _request_file_lock:
+        want = server_cfg.get("log_dir")
+        if want == _request_file_dir:
+            return
+        if _request_file_handler is not None:
+            request_logger.removeHandler(_request_file_handler)
+            _request_file_handler.close()
+            _request_file_handler = None
+        _request_file_dir = want
+        if not want:
+            return
+        try:
+            handler = _DailyRequestFileHandler(want)
+            handler.probe()
+            request_logger.addHandler(handler)
+            _request_file_handler = handler
+        except Exception as e:  # noqa: BLE001 -- file logging is best-effort beside stdout
+            print(f"[server:request-log] cannot write request records to {want!r}: {e}")
 
 
 class _StripApiPrefix:
@@ -397,6 +512,84 @@ _DEFAULT_MODELS_CACHE_TTL = 60
 # burst of requests arriving after expiry spawns at most one refresh thread.
 _models_refresh_lock = threading.Lock()
 _models_refresh_active = False
+
+# Rendered GET /v1/models bytes, rebuilt once for each change of the list.
+# Tuple is (cache_tuple, etag, plain_bytes, gzip_bytes), holding a strong ref
+# to the cache tuple so identity comparison is safe. Protected by
+# _models_rendered_lock. The plain bytes are exactly what jsonify produced
+# before this cache existed, so clients without Accept-Encoding: gzip see no
+# change; the ETag is over those plain bytes. No client-specific or key data
+# is in here — the list is the same for every caller.
+_models_rendered: tuple[tuple, str, bytes, bytes] | None = None
+_models_rendered_lock = threading.Lock()
+
+
+def _rendered_models_list(cache_tuple: tuple) -> tuple[str, bytes, bytes]:
+    """Return (etag, plain, gzip) for a _models_list_cache tuple.
+
+    Renders at most once per distinct list: repeated calls with the same cache
+    tuple object reuse the stored bytes, including the compressed form.
+    """
+    global _models_rendered
+    with _models_rendered_lock:
+        if _models_rendered is not None and _models_rendered[0] is cache_tuple:
+            return _models_rendered[1:]
+        data = cache_tuple[0]
+        plain = jsonify({"object": "list", "data": data}).get_data()
+        etag = f'"{hashlib.sha256(plain).hexdigest()}"'
+        gz = gzip.compress(plain)
+        _models_rendered = (cache_tuple, etag, plain, gz)
+        return etag, plain, gz
+
+
+def _client_accepts_gzip() -> bool:
+    """True when the request's Accept-Encoding names gzip with q > 0."""
+    header = request.headers.get("Accept-Encoding", "")
+    for part in header.split(","):
+        pieces = part.strip().split(";")
+        if pieces[0].strip().lower() != "gzip":
+            continue
+        for param in pieces[1:]:
+            name, _, value = param.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    if float(value) <= 0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
+def _etag_matches(header_value: str, etag: str) -> bool:
+    """Weak comparison of an If-None-Match header against our ETag."""
+    if header_value.strip() == "*":
+        return True
+    want = etag.strip().removeprefix("W/").strip('"')
+    for part in header_value.split(","):
+        candidate = part.strip().removeprefix("W/").strip().strip('"')
+        if candidate == want:
+            return True
+    return False
+
+
+def _models_list_response(cache_tuple: tuple):
+    """Serve a cached model list with gzip, ETag and 304 handling."""
+    etag, plain, gz = _rendered_models_list(cache_tuple)
+    inm = request.headers.get("If-None-Match")
+    if inm and _etag_matches(inm, etag):
+        resp = make_response(b"", 304)
+    elif _client_accepts_gzip():
+        resp = make_response(gz)
+        resp.headers["Content-Type"] = "application/json"
+        resp.headers["Content-Encoding"] = "gzip"
+    else:
+        resp = make_response(plain)
+        resp.headers["Content-Type"] = "application/json"
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, max-age=300"
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
 
 # ---------------------------------------------------------------------------
 # Per-model usage tracking (free-tier capacity-aware load balancing + accounting)
@@ -1558,12 +1751,17 @@ _response_cache_lock = threading.Lock()
 _DEFAULT_RESPONSE_CACHE_TTL = 120
 
 
-def _response_cache_key(endpoint: str, payload: dict, auth: str = "") -> str:
-    """Stable hash of the request, scoped by caller identity and excluding 'stream'."""
+def _response_cache_key(endpoint: str, payload: dict, auth: str = "", extra: str = "") -> str:
+    """Stable hash of the request, scoped by caller identity and excluding 'stream'.
+
+    ``extra`` scopes entries that render differently for identical payloads,
+    such as a Responses reply whose echoed ``store`` flag follows server policy.
+    """
     filtered = {k: v for k, v in payload.items() if k != "stream"}
     # The caller's payload is merged first: a client-supplied "_endpoint" or
     # "_auth" key must not be able to overwrite the real scope of the entry.
-    raw = json.dumps({**filtered, "_endpoint": endpoint, "_auth": auth}, sort_keys=True, ensure_ascii=False)
+    raw = json.dumps({**filtered, "_endpoint": endpoint, "_auth": auth, "_extra": extra},
+                     sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -2020,6 +2218,7 @@ def _emit_request_record(
 ) -> None:
     """Write one JSON record for a completed request. Never raises."""
     try:
+        _ensure_request_file_handler(load_config().get("server", {}))
         record: dict = {
             "object": "request.record",
             "id": request_id,
@@ -5420,12 +5619,16 @@ def list_models() -> Response:
                 _spawn_models_list_refresh()
             elif age < models_ttl:
                 logger.info("  [models cache] HIT (%.0fs old)", age)
-                return jsonify({"object": "list", "data": cached_data})
+                return _models_list_response(cached)
             logger.info("  [models cache] STALE (%.0fs old) — serving stale, refreshing", age)
             _spawn_models_list_refresh()
-            return jsonify({"object": "list", "data": cached_data})
+            return _models_list_response(cached)
 
     full_list = _build_models_list(providers, config, timeout, models_ttl)
+    with _models_list_cache_lock:
+        built = _models_list_cache
+    if built is not None and built[0] is full_list:
+        return _models_list_response(built)
     return jsonify({"object": "list", "data": full_list})
 
 
@@ -13610,14 +13813,30 @@ def _proxy_endpoint(
         payload = inbound_adapter.to_canonical_request(raw_body)
     except UnknownPreviousResponse as e:
         # A Responses client referenced a conversation this process does not
-        # hold (different worker, or a restart since). Answering anyway would
-        # silently drop the whole prior transcript and return a confident, wrong
-        # reply, so say so instead and let the client resend its history.
+        # hold (never stored, expired, evicted, a different worker, or a restart
+        # since). Answering anyway would silently drop the whole prior
+        # transcript and return a confident, wrong reply, so say so instead and
+        # let the client resend its history. omp falls back to its full context
+        # on exactly this shape: 400, invalid_request_error, and the id named.
         return _error(
-            f"Unknown previous_response_id '{e}'. llmproxy stores conversation "
-            "state in memory only, so it does not survive a restart and is not "
-            "shared between workers; resend the conversation in 'input'.",
+            f"Unknown previous_response_id '{e}'. llmproxy keeps no conversation "
+            "by default (server.store_responses is off); kept ones expire after "
+            "2 h unused and are evicted oldest-first past the caps. Resend the "
+            "conversation in 'input', or turn storing on for this client.",
             status=400, code="invalid_request_error",
+        )
+    responses_store: bool | None = None
+    if inbound == "responses":
+        # The adapter recorded what the request asked for; the server policy
+        # decides what really happens. Recompute now, before routing renders
+        # and remembers anything.
+        from .dialects.responses import apply_store_policy
+
+        server_cfg = load_config().get("server", {})
+        responses_store = apply_store_policy(
+            server_cfg if isinstance(server_cfg, dict) else {},
+            raw_body.get("store"),
+            request.headers.get("User-Agent"),
         )
 
     # Dialects that carry the model id / stream flag outside the JSON body
@@ -13684,7 +13903,10 @@ def _proxy_endpoint(
     if not is_streaming and not _is_virtual_model(model_full):
         cache_ttl: int = server_cfg.get("response_cache_ttl", _DEFAULT_RESPONSE_CACHE_TTL)
         if cache_ttl > 0:
-            cache_key = _response_cache_key(endpoint, payload, request.headers.get("Authorization", ""))
+            cache_key = _response_cache_key(
+                endpoint, payload, request.headers.get("Authorization", ""),
+                extra=f"store={responses_store}" if responses_store is not None else "",
+            )
             cached = _response_cache_get(cache_key, cache_ttl)
             if cached:
                 content, status, ct, cached_model = cached

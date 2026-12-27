@@ -260,7 +260,7 @@ class SharedState(Protocol):
     def reset_affinity(self) -> None: ...
 
     # — Responses conversation store (previous_response_id) —
-    def store_response(self, response_id: str, messages: list[dict]) -> None: ...
+    def store_response(self, response_id: str, messages: list[dict]) -> bool: ...
     def load_response(self, response_id: str) -> list[dict] | None: ...
     def delete_response(self, response_id: str) -> bool: ...
     def clear_responses(self) -> None: ...
@@ -301,6 +301,79 @@ AFFINITY_PIN_TTL_S: float = 6 * 60 * 60
 # only its newest turn and reference the rest by id. This is the one place
 # llmproxy holds conversation data, and it stays modest about it.
 MAX_STORED_RESPONSES: int = 256
+# Entries a client has not followed up on for this long are dropped on the
+# next save or read, beside the count cap.
+STORE_UNUSED_TTL_S: int = 2 * 3600
+# Fallback whole-store cap in MB when the config carries no usable value.
+STORE_MAX_MB_DEFAULT: int = 64
+
+
+def _parse_store_settings(server_cfg: dict) -> tuple[bool, tuple[str, ...], int]:
+    """Strictly parse the conversation-store settings.
+
+    Returns ``(enabled, client_prefixes, max_bytes)``. Raises ValueError
+    naming the bad setting, so startup can refuse it clearly.
+    """
+    raw_enabled = server_cfg.get("store_responses", False)
+    if not isinstance(raw_enabled, bool):
+        raise ValueError(
+            f"server.store_responses must be true or false, got {raw_enabled!r}.")
+    raw_for = server_cfg.get("store_responses_for", [])
+    if raw_for is None:
+        raw_for = []
+    if not isinstance(raw_for, list) or not all(isinstance(v, str) for v in raw_for):
+        raise ValueError(
+            "server.store_responses_for must be a list of client names, "
+            f"got {raw_for!r}.")
+    raw_mb = server_cfg.get("store_responses_max_mb", STORE_MAX_MB_DEFAULT)
+    try:
+        max_mb = int(raw_mb)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            "server.store_responses_max_mb must be a positive number of "
+            f"megabytes, got {raw_mb!r}.") from e
+    if max_mb <= 0:
+        raise ValueError(
+            "server.store_responses_max_mb must be a positive number of "
+            f"megabytes, got {raw_mb!r}.")
+    return raw_enabled, tuple(v.lower() for v in raw_for), max_mb * 1024 * 1024
+
+
+def validate_store_settings(server_cfg: dict) -> None:
+    """Fail a bad store setting loudly at startup. See _parse_store_settings."""
+    _parse_store_settings(server_cfg)
+
+
+def store_limits(server_cfg: dict | None = None) -> tuple[bool, tuple[str, ...], int]:
+    """Coerced store settings; defaults on bad values.
+
+    With a config block given (the request path, which already holds it),
+    that block is used. Without one, the current config file is read.
+    Startup validation reports bad values and refuses to boot; a config that
+    changes under a running server falls back to the defaults here instead
+    of failing requests.
+    """
+    if server_cfg is None:
+        try:
+            from .config import load_config
+            server_cfg = load_config().get("server", {})
+        except Exception:  # noqa: BLE001 -- no config, no store
+            server_cfg = {}
+    try:
+        return _parse_store_settings(server_cfg if isinstance(server_cfg, dict) else {})
+    except ValueError:
+        return False, (), STORE_MAX_MB_DEFAULT * 1024 * 1024
+
+
+def store_client_allowed(user_agent: str | None, prefixes: tuple[str, ...]) -> bool:
+    """Whether a client may keep transcripts while storing is off by default.
+
+    Matches the start of the User-Agent before "/", case-insensitive.
+    """
+    if not prefixes:
+        return False
+    name = (user_agent or "").split("/", 1)[0].strip().lower()
+    return any(name.startswith(p) for p in prefixes if p)
 
 FAILURE_LOG_MAX: int = 250
 FAILURE_LOG_TTL_S: float = 6 * 60 * 60
@@ -309,6 +382,20 @@ FAILURE_LOG_TTL_S: float = 6 * 60 * 60
 # ---------------------------------------------------------------------------
 # In-process implementation
 # ---------------------------------------------------------------------------
+
+class _StoredTranscript(NamedTuple):
+    """One kept conversation: compressed bytes plus its timestamps.
+
+    ``size`` is the compressed length, which is what the size cap measures.
+    """
+
+    data: bytes
+    stored_at: float
+    last_used: float
+
+    @property
+    def size(self) -> int:
+        return len(self.data)
 
 class InMemoryState:
     """Today's behaviour: the same dicts, under the same locks, in one object.
@@ -381,7 +468,7 @@ class InMemoryState:
         self._cache_epoch_lock = threading.Lock()
 
         from collections import OrderedDict
-        self._responses: OrderedDict[str, list[dict]] = OrderedDict()
+        self._responses: OrderedDict[str, _StoredTranscript] = OrderedDict()
         self._response_lock = threading.Lock()
 
     # — usage —————————————————————————————————————————————————————————————
@@ -957,21 +1044,66 @@ class InMemoryState:
 
     # — Responses conversation store ——————————————————————————————————————
 
-    def store_response(self, response_id: str, messages: list[dict]) -> None:
+    def store_response(self, response_id: str, messages: list[dict]) -> bool:
+        """Save a transcript, enforcing every cap. Returns whether it is kept.
+
+        Transcripts are kept as compressed bytes and measured that way, so the
+        size cap tracks what memory really holds. A single transcript over the
+        whole-store cap is not kept. Eviction is oldest-first by last use,
+        beside the count cap and the unused-expiry.
+        """
         if not response_id:
-            return
+            return False
+        import json
+        import zlib
+
+        _, _, max_bytes = store_limits()
+        raw = json.dumps(messages, ensure_ascii=False).encode("utf-8")
+        data = zlib.compress(raw, 1)
+        if len(data) > max_bytes:
+            return False
+        now = time.time()
         with self._response_lock:
-            self._responses[response_id] = messages
+            self._responses[response_id] = _StoredTranscript(data, now, now)
             self._responses.move_to_end(response_id)
-            while len(self._responses) > MAX_STORED_RESPONSES:
-                self._responses.popitem(last=False)
+            self._prune_responses_locked(now, max_bytes)
+            return response_id in self._responses
+
+    def _prune_responses_locked(self, now: float, max_bytes: int) -> None:
+        while len(self._responses) > MAX_STORED_RESPONSES:
+            self._responses.popitem(last=False)
+        stale = [k for k, v in self._responses.items() if now - v.last_used > STORE_UNUSED_TTL_S]
+        for k in stale:
+            self._responses.pop(k, None)
+        while sum(v.size for v in self._responses.values()) > max_bytes and self._responses:
+            self._responses.popitem(last=False)
 
     def load_response(self, response_id: str) -> list[dict] | None:
+        import json
+        import zlib
+
         with self._response_lock:
             found = self._responses.get(response_id)
-            if found is not None:
-                self._responses.move_to_end(response_id)
-            return list(found) if found is not None else None
+            if found is None:
+                return None
+            if time.time() - found.last_used > STORE_UNUSED_TTL_S:
+                self._responses.pop(response_id, None)
+                return None
+            self._responses[response_id] = _StoredTranscript(
+                found.data, found.stored_at, time.time())
+            self._responses.move_to_end(response_id)
+            try:
+                return json.loads(zlib.decompress(found.data).decode("utf-8"))
+            except zlib.error:
+                # A row saved before compression went in as plain JSON text;
+                # damaged bytes fall through to the plain parse and then to
+                # None below instead of raising a 500.
+                try:
+                    return json.loads(bytes(found.data).decode("utf-8"))
+                except (ValueError, TypeError):
+                    return None
+            except (ValueError, TypeError):
+                return None
 
     def delete_response(self, response_id: str) -> bool:
         with self._response_lock:
@@ -1707,25 +1839,40 @@ class SqliteState(InMemoryState):
 
     # — Responses conversation store ——————————————————————————————————————
 
-    def store_response(self, response_id: str, messages: list[dict]) -> None:
+    def store_response(self, response_id: str, messages: list[dict]) -> bool:
         """Save a transcript where every worker can find it.
 
         This is the one piece of state whose absence is a hard error rather than
         a degradation: a client that sends previous_response_id and lands on a
         worker without it gets a 400, roughly (N-1)/N of the time. Everything
         else here merely routes worse when it is not shared.
+
+        Transcripts are kept as compressed bytes and measured that way. Every
+        cap is enforced on save, oldest-first by last use: the count cap, the
+        unused-expiry, and the whole-store size cap. A single transcript over
+        the size cap is not kept. Returns whether it is kept.
         """
         if not response_id:
-            return
+            return False
         import json
+        import zlib
 
+        _, _, max_bytes = store_limits()
+        data = zlib.compress(json.dumps(messages, ensure_ascii=False).encode("utf-8"), 1)
+        if len(data) > max_bytes:
+            return False
+        now = time.time()
         self._write([
             (
                 "INSERT INTO response(response_id, messages, last_used) "
                 "VALUES(?, ?, ?) "
                 "ON CONFLICT(response_id) DO UPDATE SET messages=excluded.messages, "
                 "last_used=excluded.last_used",
-                (response_id, json.dumps(messages), time.time()),
+                (response_id, data, now),
+            ),
+            (
+                "DELETE FROM response WHERE last_used < ?",
+                (now - STORE_UNUSED_TTL_S,),
             ),
             (
                 "DELETE FROM response WHERE response_id IN ("
@@ -1734,15 +1881,39 @@ class SqliteState(InMemoryState):
                 (MAX_STORED_RESPONSES,),
             ),
         ])
+        self._write([
+            (
+                "DELETE FROM response WHERE response_id IN ("
+                "  SELECT response_id FROM ("
+                "    SELECT response_id, SUM(LENGTH(messages)) OVER ("
+                "      ORDER BY last_used DESC) AS running "
+                "    FROM response) WHERE running > ?)",
+                (max_bytes,),
+            ),
+        ])
+        row = self._conn().execute(
+            "SELECT 1 FROM response WHERE response_id = ?", (response_id,),
+        ).fetchone()
+        return row is not None
 
     def load_response(self, response_id: str) -> list[dict] | None:
         import json
+        import zlib
 
         row = self._conn().execute(
             "SELECT messages, last_used FROM response WHERE response_id = ?",
             (response_id,),
         ).fetchone()
         if row is None:
+            return None
+        if time.time() - row["last_used"] > STORE_UNUSED_TTL_S:
+            try:
+                self._write([(
+                    "DELETE FROM response WHERE response_id = ?",
+                    (response_id,),
+                )])
+            except Exception:  # noqa: BLE001 — a stale row is not worth failing a read
+                pass
             return None
         # An LRU touch on every read would make every read a write transaction.
         # Refreshing only once a minute keeps the eviction order accurate to far
@@ -1755,9 +1926,18 @@ class SqliteState(InMemoryState):
                 )])
             except Exception:  # noqa: BLE001 — a stale LRU stamp is not worth failing a read
                 pass
+        blob = row["messages"]
+        if isinstance(blob, str):
+            blob = blob.encode("utf-8")
         try:
-            return json.loads(row["messages"])
-        except (TypeError, ValueError):
+            try:
+                return json.loads(zlib.decompress(bytes(blob)).decode("utf-8"))
+            except (ValueError, TypeError, zlib.error):
+                # Rows written before compression went in as plain JSON text;
+                # damaged bytes fail this parse too and fall to None below
+                # instead of raising a 500.
+                return json.loads(bytes(blob).decode("utf-8"))
+        except (ValueError, TypeError):
             return None
 
     def delete_response(self, response_id: str) -> bool:

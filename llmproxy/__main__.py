@@ -34,8 +34,62 @@ import tempfile
 import time
 import traceback
 
-from . import __version__
-from .config import (
+# Entry points that boot the server through this module. Anything else
+# importing it (tests, library use) must keep running unpatched.
+_SERVER_ARGV0 = {"__main__.py", "run.py", "llmproxy"}
+
+
+def _maybe_patch_gevent_early() -> bool:
+    """Monkey-patch before the first threading/ssl/requests user is imported.
+
+    Module-level threading.local and Lock objects are bound at import, so a
+    patch in post_worker_init comes too late for everything the master
+    imported before forking. Under gevent all requests share one thread: a
+    native local mixes conversations across requests (the pending transcript
+    in dialects/responses), and a native lock held across a yield freezes the
+    whole worker.
+
+    This runs at the top of the entry point, reads worker_class with stdlib
+    json only, and patches only when this process was started as the server
+    with the gevent worker. The config import below is safe: config and
+    providers are stdlib-only and create no threads, locks or sockets at
+    import. Returns True when it patched.
+    """
+    if "pytest" in sys.modules:
+        return False
+    if os.path.basename(sys.argv[0]) not in _SERVER_ARGV0:
+        return False
+    from .config import get_config_path
+
+    override = None
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--config" and i + 1 < len(argv):
+            override = argv[i + 1]
+        elif arg.startswith("--config="):
+            override = arg.partition("=")[2]
+    worker_class = "gevent"
+    try:
+        with open(get_config_path(override), encoding="utf-8") as fh:
+            server_cfg = json.load(fh).get("server", {})
+        if isinstance(server_cfg, dict):
+            raw = server_cfg.get("worker_class", "gevent")
+            if isinstance(raw, str) and raw.strip():
+                worker_class = raw.strip().lower()
+    except (OSError, ValueError):
+        pass
+    if worker_class != "gevent":
+        return False
+    try:
+        from gevent import monkey
+    except ImportError:
+        return False
+    monkey.patch_all()
+    return True
+
+
+from . import __version__  # noqa: E402 — below the entrypoint early-patch call
+from .config import (  # noqa: E402 — below the entrypoint early-patch call
     get_config_path,
     get_state_dir,
     heal_config,
@@ -43,6 +97,12 @@ from .config import (
     resolve_env_refs,
     save_config,
 )
+
+# The call must stay below every import above (stdlib, version metadata, and
+# config, which are all patch-safe) and above the first import of anything
+# that creates threads, locks, sockets or ssl contexts. Moving an unsafe
+# import above this line reintroduces the mixing H1 fixed.
+_patched_early = _maybe_patch_gevent_early()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -224,6 +284,17 @@ def _prepare_billing_ledger() -> str | None:
     return None
 
 
+def _config_worker_class(server_cfg: dict) -> str:
+    """The gunicorn worker class: gevent (default) or gthread.
+
+    Anything else falls back to the default so a hand-edited config still
+    starts the proxy — the same defensive rule as every other server knob.
+    """
+    raw = server_cfg.get("worker_class", "gevent")
+    name = raw.strip().lower() if isinstance(raw, str) else "gevent"
+    return name if name in ("gthread", "gevent") else "gevent"
+
+
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
                       post_worker_init) -> dict:  # noqa: ANN001 — gunicorn hook
     """Build the gunicorn settings dict.
@@ -232,8 +303,12 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
     server: the only other way to check that ``server.threads`` actually reaches
     gunicorn is to boot one.
 
-    Threads are the concurrency knob; workers are the parallelism knob. This
-    proxy spends virtually all of its wall time blocked on an upstream, and a
+    Under the default gevent worker the waiting itself is async: each request
+    blocked on an upstream parks as a greenlet, so hundreds of concurrent
+    streams share a few threads and no thread count gates concurrency.
+    Threads are the concurrency knob only under ``worker_class: gthread``;
+    workers are the parallelism knob. This proxy spends virtually all of its
+    wall time blocked on an upstream, and a
     streamed request holds its gthread thread for that whole duration
     (``stream_with_context`` around a blocking ``iter_content``), so the thread
     count is the ceiling on concurrent in-flight requests. Raising it is free:
@@ -251,7 +326,7 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
     return {
         "bind": f"{host}:{port}",
         "workers": max(1, _config_int_from(server_cfg, "workers", 1)),
-        "worker_class": "gthread",
+        "worker_class": _config_worker_class(server_cfg),
         "threads": max(1, _config_int_from(server_cfg, "threads", 4)),
         "timeout": max(server_cfg.get("stream_timeout", 300), 120),
         "loglevel": log_level.lower(),
@@ -626,6 +701,18 @@ def main() -> None:
     # before any background work so the remedy is at the top of the log rather
     # than interleaved with the first refresh's output.
     _preflight_state_dir(log)
+
+    # Refuse to boot on bad conversation-store settings: a silent default here
+    # would keep (or drop) transcripts the operator did not ask for.
+    from .server import validate_log_dir
+    from .state import validate_store_settings
+
+    try:
+        validate_store_settings(server_cfg if isinstance(server_cfg, dict) else {})
+        validate_log_dir(server_cfg if isinstance(server_cfg, dict) else {})
+    except ValueError as e:
+        print(f"llmproxy: bad server setting: {e}", file=sys.stderr)
+        sys.exit(2)
     _preflight_bundled_providers(log)
 
     # Report the web admin UI status and warn about insecure exposure. Use the
@@ -699,6 +786,18 @@ def main() -> None:
         # call would not propagate to forked workers; post_worker_init runs in the
         # worker. The task spawns its own daemon thread, so it never blocks boot.
         def _post_worker_init(worker):  # noqa: ANN001 — gunicorn hook signature
+            if _config_worker_class(server_cfg) == "gevent":
+                # Safety net: the entry point already patched before any
+                # llmproxy import, which is what covers the module-level
+                # locals and locks inherited across the fork. Repeating it
+                # here is a no-op in that case and covers exotic boots
+                # (a bare gunicorn CLI that never ran the entry point).
+                # Backends are still built lazily after this
+                # (reset_for_worker below drops the fork-inherited one), so
+                # every threading.local from here on is greenlet-scoped and
+                # each greenlet gets its own sqlite connection.
+                from gevent import monkey
+                monkey.patch_all()
             from . import state
             from .server import _run_startup_tasks_once
             # Drop any config cache state inherited from the pre-fork master so
