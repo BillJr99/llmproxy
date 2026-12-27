@@ -3133,7 +3133,11 @@ as a greenlet instead of holding a thread, so hundreds of concurrent streams
 share a handful of threads and the thread count never gates concurrency. Under
 gevent `server.threads` is inert (concurrency is bounded by gunicorn's worker
 connections instead); set `"worker_class": "gthread"` for the old one-thread-
-per-request worker, where `threads` is the ceiling.
+per-request worker, where `threads` is the ceiling. Measured on minipc
+(200 concurrent 60 s streams against a paced fake upstream): gevent starts
+all 200 within 0.5 s on 11 worker threads; gthread x64 starts them in three
+waves over 180 s. First token is no later than the unqueued gthread case,
+slow readers complete, and worker CPU is lower (1.5 s vs 4.2 s).
 
 llmproxy spends virtually all of its wall time blocked on an upstream. Under
 gthread a streamed request holds its thread for that entire duration, so the
