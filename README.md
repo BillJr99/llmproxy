@@ -1226,6 +1226,15 @@ most `server.store_responses_max_mb` megabytes of compressed transcripts
 for 2 hours are dropped. Transcripts are kept as compressed bytes, and the size
 cap measures those bytes — what memory really holds.
 
+The bigger half of worker memory is not the store but glibc malloc arenas:
+with 64 gthreads the default arena count keeps freed per-request bytes in
+per-thread arenas instead of returning them to the OS (measured 2026-12-27:
+the arenas owned about half of a 162 MiB growth over 500 production-size
+calls, and most of the live 1.8 GB worker — 1545 of 1750 MiB sat in
+per-thread arenas in the production smaps). The image therefore sets
+`MALLOC_ARENA_MAX=2`, which saved 43-88 MiB at that load with no throughput
+change; raise it only if allocator contention shows up as slower calls.
+
 A `previous_response_id` this process does not hold returns a **400** rather than
 answering without the referenced history — silently dropping most of a conversation
 would produce a confident, wrong reply, which is worse than an explicit error.
