@@ -26,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 N_PROVIDERS = 46
 N_MODELS = 87
@@ -49,6 +51,26 @@ class _Upstream(BaseHTTPRequestHandler):
                  "context_length": 128000 if i % 3 else None,
                  "supported_parameters": ["tools"] if i % 2 else []}
                 for i in range(N_MODELS)]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        parts = self.path.strip("/").split("/")
+        if (len(parts) == 4 and parts[2] == "chat" and parts[3] == "completions"
+                and parts[0].startswith("p")):
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            body = json.dumps({
+                "id": "chatcmpl-test", "object": "chat.completion",
+                "choices": [{"index": 0,
+                             "message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -91,7 +113,21 @@ def _get(port: int, path: str, timeout: float) -> tuple[int, bytes, float]:
         return -1, str(e).encode(), time.monotonic() - t0
 
 
-def _make_config(path: Path, fake_port: int) -> None:
+def _post(port: int, path: str, payload: dict, timeout: float) -> tuple[int, bytes, float]:
+    import urllib.request
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), time.monotonic() - t0
+    except Exception as e:  # noqa: BLE001 — latencies of failures count too
+        return -1, str(e).encode(), time.monotonic() - t0
+
+
+def _make_config(path: Path, fake_port: int, worker_class: str = "gevent") -> None:
     providers = {
         f"p{i:02d}": {
             "base_url": f"http://127.0.0.1:{fake_port}/p{i:02d}/v1",
@@ -109,22 +145,28 @@ def _make_config(path: Path, fake_port: int) -> None:
         "server": {"host": "127.0.0.1", "port": 0,
                    "log_level": "ERROR", "request_timeout": 30,
                    "stream_timeout": 60, "workers": 1,
-                   "worker_class": "gevent", "threads": 64,
+                   "worker_class": worker_class, "threads": 64,
                    "store_responses": False, "store_responses_for": [],
                    "log_dir": None},
     }
     path.write_text(json.dumps(cfg))
 
 
-def test_warmup_builds_do_not_starve_health(tmp_path):
-    """Four cold-cache lists must not push any health sample over budget."""
+@pytest.mark.parametrize("worker_class", ["gevent", "gthread"])
+def test_warmup_builds_do_not_starve_health(tmp_path, worker_class):
+    """Cold-cache load must not push any health sample over budget.
+
+    Four chat requests plus two lists against a cold cache, with /health
+    sampled throughout: every sample must answer in under 0.5 s, and all
+    six responses must arrive. Runs on both worker classes.
+    """
     import os
 
     fake = _Fake(("127.0.0.1", 0), _Upstream)
     fake_port = fake.server_address[1]
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     cfg = tmp_path / "config.json"
-    _make_config(cfg, fake_port)
+    _make_config(cfg, fake_port, worker_class)
     port = _free_port()
     env = dict(os.environ)
     env["LLMPROXY_CONFIG"] = str(cfg)
@@ -147,10 +189,18 @@ def test_warmup_builds_do_not_starve_health(tmp_path):
 
         sampler = threading.Thread(target=sample_health, daemon=True)
         sampler.start()
+
+        def chat(i):
+            return _post(port, "/v1/chat/completions", {
+                "model": f"p{i:02d}/m000__v0",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": False}, timeout=600)
+
         try:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                results = list(pool.map(
-                    lambda _: _get(port, "/v1/models", timeout=600), range(4)))
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                lists = list(pool.map(
+                    lambda _: _get(port, "/v1/models", timeout=600), range(2)))
+                chats = list(pool.map(chat, range(4)))
         finally:
             stop = True
             sampler.join(timeout=10)
@@ -158,11 +208,15 @@ def test_warmup_builds_do_not_starve_health(tmp_path):
         assert worst < HEALTH_BUDGET_S, (
             f"/health starved during warm-up builds: worst {worst:.2f}s "
             f"over {len(health_lat)} samples")
-        assert results, "no list responses recorded"
-        for status, body, _dt in results:
+        assert lists, "no list responses recorded"
+        for status, body, _dt in lists:
             assert status == 200, body[:200]
             data = json.loads(body)["data"]
             assert len(data) >= N_PROVIDERS * N_MODELS, len(data)
+        assert chats, "no chat responses recorded"
+        for status, body, _dt in chats:
+            assert status == 200, body[:200]
+            assert b"choices" in body, body[:200]
     finally:
         srv.terminate()
         try:

@@ -521,13 +521,16 @@ _models_refresh_active = False
 # (Under gevent this lock is cooperative, so waiters park the greenlet
 # instead of freezing the worker.)
 _rebuild_lock = threading.Lock()
-# The flat model list of the last completed rebuild, the provider set it
+# The flat model list of the last completed rebuild, the provider settings it
 # was built from, and when it finished. Lets only_if_empty callers return
 # without any fetch when the cache already covers their providers, and lets
 # a full-rebuild caller that queued behind another rebuild share the
 # winner's result instead of refetching every provider a second time.
+# Sharing needs the same provider NAMES and the same SETTINGS: an admin edit
+# of a base URL, key or filter keeps the names, and serving the previous
+# build's list would silently keep routing on the old config.
 _models_last_built: list[dict] = []
-_models_last_built_providers: frozenset = frozenset()
+_models_last_built_config: dict = {}
 _models_last_built_at: float = 0.0
 
 
@@ -3184,11 +3187,12 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
     wipe live routing data; the warm should defer to whoever populated it first.
     The flat model list is still returned either way.
 
-    When the cache already covers these providers, there is no fetch at all:
-    the last built list is returned. And concurrent callers share one rebuild
-    under ``_rebuild_lock`` instead of each fetching every provider.
+    When the cache already covers these providers with the same settings, there
+    is no fetch at all: the last built list is returned. And concurrent
+    callers share one rebuild under ``_rebuild_lock`` instead of each fetching
+    every provider.
     """
-    global _models_last_built, _models_last_built_providers, _models_last_built_at
+    global _models_last_built, _models_last_built_config, _models_last_built_at
     if not providers_cfg:
         with _model_route_cache_lock:
             _model_route_cache.clear()
@@ -3199,13 +3203,13 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
     # appended twice, display-form ids re-looked-up).
     if only_if_empty:
         with _model_route_cache_lock:
-            if _model_route_cache and frozenset(providers_cfg) == _models_last_built_providers:
+            if _model_route_cache and providers_cfg == _models_last_built_config:
                 return copy.deepcopy(_models_last_built)
 
     wait_started = time.monotonic()
     with _rebuild_lock:
         with _model_route_cache_lock:
-            if _model_route_cache and frozenset(providers_cfg) == _models_last_built_providers and (
+            if _model_route_cache and providers_cfg == _models_last_built_config and (
                 only_if_empty or _models_last_built_at >= wait_started
             ):
                 return copy.deepcopy(_models_last_built)
@@ -3284,7 +3288,7 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
             _model_route_cache.clear()
             _model_route_cache.update(new_cache)
             _models_last_built = copy.deepcopy(all_models)
-            _models_last_built_providers = frozenset(providers_cfg)
+            _models_last_built_config = copy.deepcopy(providers_cfg)
             _models_last_built_at = time.monotonic()
             # Includes the startup warm (old_routes empty): the persisted tier may
             # predate this process, and _flagship_refresh_due floors the cost.
