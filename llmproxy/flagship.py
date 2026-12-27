@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from statistics import median
 
@@ -67,8 +68,13 @@ _TRAILING_QUALIFIERS = re.compile(
 )
 
 
+@cache
 def normalize_model_id(model_id: str) -> str:
     """Collapse a provider-qualified id to a key that joins across providers.
+
+    Pure in its argument (module-level patterns only), called tens of
+    thousands of times per listing build over a few thousand distinct ids,
+    so the results are shared process-wide.
 
     ``cloudflare-workers/@cf/zai-org/glm-5.3`` and ``openrouter/z-ai/glm-5.3``
     both reduce to ``glm53``, so a score learned for one provider's listing
@@ -89,6 +95,7 @@ def normalize_model_id(model_id: str) -> str:
     return re.sub(r"[^a-z0-9]", "", s)
 
 
+@cache
 def has_variant_suffix(model_id: str) -> bool:
     """Whether *model_id* names a billing or routing variant of another model.
 
