@@ -62,6 +62,72 @@ def test_local_midnight_starts_a_new_file_and_keeps_the_old(logdir, monkeypatch)
     assert first[0].read_text().splitlines() == ["{\"day\": 1}"]
 
 
+def test_parallel_first_requests_attach_one_handler(tmp_path):
+    """Racing ensures must not orphan a second handler (every record
+    would then be written twice).
+
+    Same-dir first requests serialize on the flag anyway; the real race is
+    two config states arriving together (a change landing mid-first-batch):
+    without the lock both swaps run and the loser's handler stays attached.
+    """
+    import threading
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    cfgs = [{"log_dir": str(dir_a)}, {"log_dir": str(dir_b)}]
+    day = server_mod._today_str()
+
+    def reset():
+        for h in [h for h in server_mod.request_logger.handlers
+                  if isinstance(h, server_mod._DailyRequestFileHandler)]:
+            server_mod.request_logger.removeHandler(h)
+            h.close()
+        server_mod._request_file_handler = None
+        server_mod._request_file_dir = server_mod._UNSET
+
+    def lines_total():
+        total = 0
+        for d in (dir_a, dir_b):
+            p = d / f"requests-{day}.log"
+            if p.exists():
+                total += len(p.read_text().splitlines())
+        return total
+
+    def race_once():
+        barrier = threading.Barrier(9)
+
+        def first(cfg):
+            barrier.wait(timeout=30)
+            server_mod._ensure_request_file_handler(cfg)
+
+        workers = [threading.Thread(target=first, args=(cfgs[i % 2],))
+                   for i in range(8)]
+        for w in workers:
+            w.start()
+        barrier.wait(timeout=30)
+        for w in workers:
+            w.join(timeout=30)
+
+    try:
+        # One racing round can get lucky; twenty cannot. Without the lock a
+        # round routinely ends with the loser's handler still attached.
+        for _ in range(20):
+            reset()
+            race_once()
+            attached = [h for h in server_mod.request_logger.handlers
+                        if isinstance(h, server_mod._DailyRequestFileHandler)]
+            assert len(attached) == 1
+            before = lines_total()
+            rec = logging.LogRecord("llmproxy.requests", logging.INFO,
+                                    __file__, 0, '{"n": 1}', (), None)
+            server_mod.request_logger.handle(rec)
+            assert lines_total() - before == 1
+    finally:
+        reset()
+
+
 def test_two_writers_share_one_day_file(logdir):
     # Two handler instances stand in for two workers: separate fds, O_APPEND.
     first = server_mod._DailyRequestFileHandler(str(logdir))

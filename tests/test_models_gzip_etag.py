@@ -1,8 +1,7 @@
-"""Brief-3.1 (llmproxy-memory-1227): GET /v1/models compresses and caches.
+"""GET /v1/models compresses and caches.
 
-Bill: "enable requesting a compressed model list as an option so that we can
-cache". gzip only when the client sends Accept-Encoding: gzip — everyone
-else gets the same bytes as today. ETag over the content plus
+A compressed model list clients can cache: gzip only when the client sends
+Accept-Encoding: gzip — everyone else gets the same bytes as today. ETag over the content plus
 Cache-Control: private, max-age=300, so a client can cache; If-None-Match
 gives 304 with no body. Vary: Accept-Encoding. The list is built and
 compressed once for each change of the list, not for each request, and the

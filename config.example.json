@@ -507,6 +507,7 @@
     "forced_capability": "restrict"
   },
   "server": {
+    "_note": "worker_class gevent parks waiting requests as greenlets; set gthread to go back to one thread per request. threads bounds concurrency only under gthread.",
     "host": "0.0.0.0",
     "port": 8080,
     "log_level": "INFO",

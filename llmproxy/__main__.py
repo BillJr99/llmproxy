@@ -34,6 +34,62 @@ import tempfile
 import time
 import traceback
 
+# Entry points that boot the server through this module. Anything else
+# importing it (tests, library use) must keep running unpatched.
+_SERVER_ARGV0 = {"__main__.py", "run.py", "llmproxy"}
+
+
+def _maybe_patch_gevent_early() -> bool:
+    """Monkey-patch before the first threading/ssl/requests user is imported.
+
+    Module-level threading.local and Lock objects are bound at import, so a
+    patch in post_worker_init comes too late for everything the master
+    imported before forking. Under gevent all requests share one thread: a
+    native local mixes conversations across requests (the pending transcript
+    in dialects/responses), and a native lock held across a yield freezes the
+    whole worker.
+
+    This runs at the top of the entry point, reads worker_class with stdlib
+    json only, and patches only when this process was started as the server
+    with the gevent worker. The config import below is safe: config and
+    providers are stdlib-only and create no threads, locks or sockets at
+    import. Returns True when it patched.
+    """
+    if "pytest" in sys.modules:
+        return False
+    if os.path.basename(sys.argv[0]) not in _SERVER_ARGV0:
+        return False
+    from .config import get_config_path
+
+    override = None
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--config" and i + 1 < len(argv):
+            override = argv[i + 1]
+        elif arg.startswith("--config="):
+            override = arg.partition("=")[2]
+    worker_class = "gevent"
+    try:
+        with open(get_config_path(override), encoding="utf-8") as fh:
+            server_cfg = json.load(fh).get("server", {})
+        if isinstance(server_cfg, dict):
+            raw = server_cfg.get("worker_class", "gevent")
+            if isinstance(raw, str) and raw.strip():
+                worker_class = raw.strip().lower()
+    except (OSError, ValueError):
+        pass
+    if worker_class != "gevent":
+        return False
+    try:
+        from gevent import monkey
+    except ImportError:
+        return False
+    monkey.patch_all()
+    return True
+
+
+_patched_early = _maybe_patch_gevent_early()
+
 from . import __version__
 from .config import (
     get_config_path,
@@ -727,11 +783,15 @@ def main() -> None:
         # worker. The task spawns its own daemon thread, so it never blocks boot.
         def _post_worker_init(worker):  # noqa: ANN001 — gunicorn hook signature
             if _config_worker_class(server_cfg) == "gevent":
-                # Park instead of block: patch before this worker creates any
-                # thread, local or lock. The backends are built lazily after
-                # this (reset_for_worker below drops the fork-inherited one),
-                # so every threading.local from here on is greenlet-scoped
-                # and each greenlet gets its own sqlite connection.
+                # Safety net: the entry point already patched before any
+                # llmproxy import, which is what covers the module-level
+                # locals and locks inherited across the fork. Repeating it
+                # here is a no-op in that case and covers exotic boots
+                # (a bare gunicorn CLI that never ran the entry point).
+                # Backends are still built lazily after this
+                # (reset_for_worker below drops the fork-inherited one), so
+                # every threading.local from here on is greenlet-scoped and
+                # each greenlet gets its own sqlite connection.
                 from gevent import monkey
                 monkey.patch_all()
             from . import state

@@ -1094,6 +1094,14 @@ class InMemoryState:
             self._responses.move_to_end(response_id)
             try:
                 return json.loads(zlib.decompress(found.data).decode("utf-8"))
+            except zlib.error:
+                # A row saved before compression went in as plain JSON text;
+                # damaged bytes fall through to the plain parse and then to
+                # None below instead of raising a 500.
+                try:
+                    return json.loads(bytes(found.data).decode("utf-8"))
+                except (ValueError, TypeError):
+                    return None
             except (ValueError, TypeError):
                 return None
 
@@ -1924,8 +1932,10 @@ class SqliteState(InMemoryState):
         try:
             try:
                 return json.loads(zlib.decompress(bytes(blob)).decode("utf-8"))
-            except (ValueError, TypeError):
-                # Rows written before compression went in as plain JSON text.
+            except (ValueError, TypeError, zlib.error):
+                # Rows written before compression went in as plain JSON text;
+                # damaged bytes fail this parse too and fall to None below
+                # instead of raising a 500.
                 return json.loads(bytes(blob).decode("utf-8"))
         except (ValueError, TypeError):
             return None

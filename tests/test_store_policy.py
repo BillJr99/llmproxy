@@ -194,3 +194,43 @@ def test_kept_bytes_are_compressed(sbackend):
         kept = row[0]
     assert kept < raw
     assert kept == len(zlib.compress(json.dumps(msgs).encode("utf-8"), 1))
+
+
+def test_plain_json_row_from_before_compression_still_reads(sbackend):
+    """A row saved before transcripts were compressed falls back to
+    plain JSON instead of failing the request with a 500."""
+    import time
+
+    from llmproxy.state import _StoredTranscript
+
+    msgs = [{"role": "user", "content": "hello"}]
+    raw = json.dumps(msgs).encode("utf-8")
+    if sbackend.kind == "memory":
+        now = time.time()
+        sbackend._responses["legacy"] = _StoredTranscript(raw, now, now)
+    else:
+        sbackend._write([(
+            "INSERT INTO response(response_id, messages, last_used)"
+            " VALUES (?,?,?)",
+            ("legacy", raw.decode("utf-8"), time.time()),
+        )])
+    assert sbackend.load_response("legacy") == msgs
+
+
+def test_damaged_row_returns_none_instead_of_500(sbackend):
+    """Bytes that are neither zlib nor JSON read as missing, not a 500."""
+    import time
+
+    from llmproxy.state import _StoredTranscript
+
+    blob = b"\x00\x01\x02not-a-transcript\xff\xfe"
+    if sbackend.kind == "memory":
+        now = time.time()
+        sbackend._responses["damaged"] = _StoredTranscript(blob, now, now)
+    else:
+        sbackend._write([(
+            "INSERT INTO response(response_id, messages, last_used)"
+            " VALUES (?,?,?)",
+            ("damaged", blob, time.time()),
+        )])
+    assert sbackend.load_response("damaged") is None

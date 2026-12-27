@@ -272,6 +272,7 @@ class _DailyRequestFileHandler(logging.Handler):
 _UNSET: object = object()
 _request_file_dir: object = _UNSET
 _request_file_handler: _DailyRequestFileHandler | None = None
+_request_file_lock = threading.Lock()
 
 
 def validate_log_dir(server_cfg: dict) -> None:
@@ -293,23 +294,26 @@ def _ensure_request_file_handler(server_cfg: dict) -> None:
     once per change and leaves stdout logging untouched.
     """
     global _request_file_dir, _request_file_handler
-    want = server_cfg.get("log_dir")
-    if want == _request_file_dir:
-        return
-    if _request_file_handler is not None:
-        request_logger.removeHandler(_request_file_handler)
-        _request_file_handler.close()
-        _request_file_handler = None
-    _request_file_dir = want
-    if not want:
-        return
-    try:
-        handler = _DailyRequestFileHandler(want)
-        handler.probe()
-        request_logger.addHandler(handler)
-        _request_file_handler = handler
-    except Exception as e:  # noqa: BLE001 -- file logging is best-effort beside stdout
-        print(f"[server:request-log] cannot write request records to {want!r}: {e}")
+    # Locked: two first requests racing here used to attach two handlers,
+    # and every record was then written twice.
+    with _request_file_lock:
+        want = server_cfg.get("log_dir")
+        if want == _request_file_dir:
+            return
+        if _request_file_handler is not None:
+            request_logger.removeHandler(_request_file_handler)
+            _request_file_handler.close()
+            _request_file_handler = None
+        _request_file_dir = want
+        if not want:
+            return
+        try:
+            handler = _DailyRequestFileHandler(want)
+            handler.probe()
+            request_logger.addHandler(handler)
+            _request_file_handler = handler
+        except Exception as e:  # noqa: BLE001 -- file logging is best-effort beside stdout
+            print(f"[server:request-log] cannot write request records to {want!r}: {e}")
 
 
 class _StripApiPrefix:

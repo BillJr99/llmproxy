@@ -1012,6 +1012,9 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
         },
 
         "server": server_block or {
+            "_note": "worker_class gevent parks waiting requests as greenlets;"
+            " set gthread to go back to one thread per request. threads"
+            " bounds concurrency only under gthread.",
             "host": "0.0.0.0",
             "port": 8080,
             "log_level": "INFO",
