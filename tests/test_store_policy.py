@@ -10,9 +10,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 

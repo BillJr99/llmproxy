@@ -88,10 +88,8 @@ def _maybe_patch_gevent_early() -> bool:
     return True
 
 
-_patched_early = _maybe_patch_gevent_early()
-
-from . import __version__
-from .config import (
+from . import __version__  # noqa: E402 — below the entrypoint early-patch call
+from .config import (  # noqa: E402 — below the entrypoint early-patch call
     get_config_path,
     get_state_dir,
     heal_config,
@@ -99,6 +97,12 @@ from .config import (
     resolve_env_refs,
     save_config,
 )
+
+# The call must stay below every import above (stdlib, version metadata, and
+# config, which are all patch-safe) and above the first import of anything
+# that creates threads, locks, sockets or ssl contexts. Moving an unsafe
+# import above this line reintroduces the mixing H1 fixed.
+_patched_early = _maybe_patch_gevent_early()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -700,8 +704,8 @@ def main() -> None:
 
     # Refuse to boot on bad conversation-store settings: a silent default here
     # would keep (or drop) transcripts the operator did not ask for.
-    from .state import validate_store_settings
     from .server import validate_log_dir
+    from .state import validate_store_settings
 
     try:
         validate_store_settings(server_cfg if isinstance(server_cfg, dict) else {})

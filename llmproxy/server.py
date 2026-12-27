@@ -536,7 +536,7 @@ def _rendered_models_list(cache_tuple: tuple) -> tuple[str, bytes, bytes]:
             return _models_rendered[1:]
         data = cache_tuple[0]
         plain = jsonify({"object": "list", "data": data}).get_data()
-        etag = '"%s"' % hashlib.sha256(plain).hexdigest()
+        etag = f'"{hashlib.sha256(plain).hexdigest()}"'
         gz = gzip.compress(plain)
         _models_rendered = (cache_tuple, etag, plain, gz)
         return etag, plain, gz

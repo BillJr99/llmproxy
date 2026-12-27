@@ -22,7 +22,6 @@ import json
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -207,7 +206,7 @@ def test_overlapping_stored_responses_keep_their_own_text(tmp_path):
     try:
         _wait_ready(port)
         for rnd in range(ROUNDS):
-            mk = lambda tag: f"{tag}-{rnd}-" + tag * 60  # noqa: E731
+            mk = lambda tag, _r=rnd: f"{tag}-{_r}-" + tag * 60  # noqa: E731
             a_text, b_text = mk("ALPHA"), mk("BETA")
             with ThreadPoolExecutor(max_workers=2) as pool:
                 ra, rb = list(pool.map(lambda t: _post(port, t),
@@ -240,7 +239,11 @@ def test_overlapping_stored_responses_keep_their_own_text(tmp_path):
 
 def _walk_script(argv0: str) -> str:
     return (
-        "import sys, threading\n"
+        "import sys, _thread\n"
+        # threading.Lock is a function on 3.12, a type only from 3.13: take
+        # the native types before the llmproxy import (which patches).
+        "LOCK = type(_thread.allocate_lock())\n"
+        "LOCAL = _thread._local\n"
         f"sys.argv = [{argv0!r}]\n"
         "import llmproxy.__main__\n"
         "import llmproxy.server, llmproxy.state, llmproxy.admin\n"
@@ -254,10 +257,10 @@ def _walk_script(argv0: str) -> str:
         "                continue\n"
         "            seen.add(id(_v))\n"
         "            _m = type(_v).__module__\n"
-        "            if isinstance(_v, threading.Lock)"
+        "            if isinstance(_v, LOCK)"
         " and not _m.startswith('gevent'):\n"
         "                native.append(f'{_mod.__name__}.{_k} Lock')\n"
-        "            if isinstance(_v, threading.local)"
+        "            if isinstance(_v, LOCAL)"
         " and not _m.startswith('gevent'):\n"
         "                native.append(f'{_mod.__name__}.{_k} local')\n"
         "print('NATIVE:' + repr(native))\n"

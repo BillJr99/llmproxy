@@ -328,10 +328,10 @@ def _parse_store_settings(server_cfg: dict) -> tuple[bool, tuple[str, ...], int]
     raw_mb = server_cfg.get("store_responses_max_mb", STORE_MAX_MB_DEFAULT)
     try:
         max_mb = int(raw_mb)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as e:
         raise ValueError(
             "server.store_responses_max_mb must be a positive number of "
-            f"megabytes, got {raw_mb!r}.")
+            f"megabytes, got {raw_mb!r}.") from e
     if max_mb <= 0:
         raise ValueError(
             "server.store_responses_max_mb must be a positive number of "
