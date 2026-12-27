@@ -149,6 +149,13 @@
       ],
       "expose_to_virtual_models": false
     },
+    "droprouter": {
+      "_note": "Paid, direct requests only. Require live chat with tools on /v1/chat/completions.",
+      "base_url": "https://droprouter.com/v1",
+      "api_key": "...",
+      "model_filter": null,
+      "expose_to_virtual_models": false
+    },
     "trustedrouter": {
       "_note": "Paid, direct requests only. Only chat models advertising tools are eligible.",
       "base_url": "https://api.trustedrouter.com/v1",

@@ -4694,6 +4694,7 @@ The wizard currently offers ready-made templates for these providers:
 | Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
 | Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
 | Hopscotch Labs (paid, opt-in)             | `hopscotch`             | `https://api.hopscotchlabs.ai/v1`                                               |
+| DropRouter (paid, opt-in)             | `droprouter`         | `https://droprouter.com/v1`                                              |
 | TrustedRouter (paid, opt-in)             | `trustedrouter`         | `https://api.trustedrouter.com/v1`                                              |
 | MartLLM (paid, opt-in)                   | `martllm`               | `https://api.martllm.com/v1`                                                    |
 | Bambooed (Panda writing models, opt-in)    | `bambooed`              | `https://bambooed.ai/v1`                                                       |
@@ -4730,11 +4731,15 @@ The wizard currently offers ready-made templates for these providers:
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
 
-**TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
+**DropRouter, TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
 Select the provider in setup, or configure `api_key` with an environment reference such
-as `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
-Use direct IDs from `/v1/models`; neither provider joins automatic routing, free pools,
+as `${DROPROUTER_API_KEY}`, `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
+Use direct IDs from `/v1/models`; none of these providers join automatic routing, free pools,
 fallbacks or virtual models. A failed catalog lookup cannot enable a model.
+
+[DropRouter](https://droprouter.com/docs) lists live chat models with explicit tool support
+on `/v1/chat/completions`. Use `droprouter/<model-id>` for direct calls. Trial credit is not
+a recurring free tier. Requests pass through third-party suppliers, so avoid sensitive data.
 
 TrustedRouter requires `trustedrouter.supports_chat: true` and `tools` in
 `supported_parameters`. Its automatic routing aliases are excluded. MartLLM requires

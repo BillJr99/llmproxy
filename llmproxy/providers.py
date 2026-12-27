@@ -164,7 +164,7 @@ def _cached_data() -> dict:
 
 def direct_catalog(base_url: str) -> str | None:
     """Identify restricted public catalogs even under a custom provider name."""
-    for key in ("trustedrouter", "martllm"):
+    for key in ("droprouter", "trustedrouter", "martllm"):
         if base_url == _cached_data()["providers"][key]["base_url"]:
             return key
     return None
@@ -173,8 +173,16 @@ def direct_catalog(base_url: str) -> str | None:
 def direct_catalog_allows(catalog: str, model: dict) -> bool:
     """Require affirmative capability metadata, never a synthesized or bare ID."""
     uid = model.get("id")
+    if not isinstance(uid, str) or not uid:
+        return False
+    if catalog == "droprouter":
+        caps = model.get("capabilities")
+        endpoints = caps.get("endpoints") if isinstance(caps, dict) else None
+        chat = endpoints.get("/v1/chat/completions") if isinstance(endpoints, dict) else None
+        return (model.get("type") == "chat" and model.get("status") == "live"
+                and isinstance(chat, dict) and chat.get("tools") is True)
     params = model.get("supported_parameters")
-    if not isinstance(uid, str) or not uid or not isinstance(params, list) or "tools" not in params:
+    if not isinstance(params, list) or "tools" not in params:
         return False
     if catalog == "trustedrouter":
         meta = model.get("trustedrouter")

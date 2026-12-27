@@ -84,6 +84,14 @@ BUILTIN = OrderedDict([
         "example_model_filter": ["z-ai/glm-5.3", "anthropic/claude-sonnet-5-5", "moonshot-kimi/kimi-k3.1-pro"],
         "expose_to_virtual_models": False,
     }),
+    ("droprouter", {
+        "display": "DropRouter (paid, opt-in)",
+        "base_url": "https://droprouter.com/v1",
+        "key_required": True,
+        "key_hint": "Create a paid API key in your DropRouter account.",
+        "_note": "Paid, direct requests only. Require live chat with tools on /v1/chat/completions.",
+        "expose_to_virtual_models": False,
+    }),
     ("trustedrouter", {
         "display": "TrustedRouter (paid, opt-in)",
         "base_url": "https://api.trustedrouter.com/v1",
