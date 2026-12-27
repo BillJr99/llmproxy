@@ -224,6 +224,17 @@ def _prepare_billing_ledger() -> str | None:
     return None
 
 
+def _config_worker_class(server_cfg: dict) -> str:
+    """The gunicorn worker class: gevent (default) or gthread.
+
+    Anything else falls back to the default so a hand-edited config still
+    starts the proxy — the same defensive rule as every other server knob.
+    """
+    raw = server_cfg.get("worker_class", "gevent")
+    name = raw.strip().lower() if isinstance(raw, str) else "gevent"
+    return name if name in ("gthread", "gevent") else "gevent"
+
+
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
                       post_worker_init) -> dict:  # noqa: ANN001 — gunicorn hook
     """Build the gunicorn settings dict.
@@ -232,8 +243,12 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
     server: the only other way to check that ``server.threads`` actually reaches
     gunicorn is to boot one.
 
-    Threads are the concurrency knob; workers are the parallelism knob. This
-    proxy spends virtually all of its wall time blocked on an upstream, and a
+    Under the default gevent worker the waiting itself is async: each request
+    blocked on an upstream parks as a greenlet, so hundreds of concurrent
+    streams share a few threads and no thread count gates concurrency.
+    Threads are the concurrency knob only under ``worker_class: gthread``;
+    workers are the parallelism knob. This proxy spends virtually all of its
+    wall time blocked on an upstream, and a
     streamed request holds its gthread thread for that whole duration
     (``stream_with_context`` around a blocking ``iter_content``), so the thread
     count is the ceiling on concurrent in-flight requests. Raising it is free:
@@ -251,7 +266,7 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
     return {
         "bind": f"{host}:{port}",
         "workers": max(1, _config_int_from(server_cfg, "workers", 1)),
-        "worker_class": "gthread",
+        "worker_class": _config_worker_class(server_cfg),
         "threads": max(1, _config_int_from(server_cfg, "threads", 4)),
         "timeout": max(server_cfg.get("stream_timeout", 300), 120),
         "loglevel": log_level.lower(),
@@ -711,6 +726,14 @@ def main() -> None:
         # call would not propagate to forked workers; post_worker_init runs in the
         # worker. The task spawns its own daemon thread, so it never blocks boot.
         def _post_worker_init(worker):  # noqa: ANN001 — gunicorn hook signature
+            if _config_worker_class(server_cfg) == "gevent":
+                # Park instead of block: patch before this worker creates any
+                # thread, local or lock. The backends are built lazily after
+                # this (reset_for_worker below drops the fork-inherited one),
+                # so every threading.local from here on is greenlet-scoped
+                # and each greenlet gets its own sqlite connection.
+                from gevent import monkey
+                monkey.patch_all()
             from . import state
             from .server import _run_startup_tasks_once
             # Drop any config cache state inherited from the pre-fork master so

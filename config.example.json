@@ -512,6 +512,7 @@
     "log_level": "INFO",
     "request_timeout": 120,
     "stream_timeout": 300,
+    "worker_class": "gevent",
     "threads": 4,
     "store_responses": false,
     "store_responses_for": [],

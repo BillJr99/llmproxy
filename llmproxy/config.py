@@ -200,10 +200,15 @@ DEFAULT_SERVER_CONFIG = {
     "log_level": "INFO",
     "request_timeout": 120,
     "stream_timeout": 300,
-    # The ceiling on concurrent in-flight requests. Listed at its default
-    # because it is the knob to reach for when the proxy feels slow under load:
-    # a streamed request holds its thread for the whole upstream call, and
-    # threads share process memory so raising this costs nothing in
+    # How gunicorn serves: "gevent" parks each request waiting on an
+    # upstream as a greenlet, so hundreds of concurrent streams share a few
+    # threads; "gthread" holds one OS thread per in-flight request (then
+    # "threads" below is the ceiling). Unknown values fall back to gevent.
+    "worker_class": "gevent",
+    # The ceiling on concurrent in-flight requests under the gthread worker
+    # only; ignored under gevent, where worker_connections bounds concurrency
+    # instead. A streamed request holds its gthread for the whole upstream
+    # call, and threads share process memory so raising this costs nothing in
     # correctness. "workers" is deliberately NOT listed -- it buys CPU
     # parallelism this proxy barely needs, and one is almost always right.
     "threads": 4,
