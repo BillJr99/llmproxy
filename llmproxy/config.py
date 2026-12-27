@@ -117,6 +117,7 @@ import re
 import tempfile
 import traceback
 from collections import namedtuple
+from functools import cache
 from pathlib import Path
 
 from . import providers as _providers
@@ -908,8 +909,12 @@ def provider_base_url(provider_cfg: dict) -> str:
     return (resolve_env_refs(provider_cfg.get("base_url")) or "").rstrip("/")
 
 
+@cache
 def is_local_url(base_url: str) -> bool:
     """Return True when *base_url* resolves to a local host or local-network domain.
+
+    Pure in its argument; a listing build parses the same ~50 provider URLs
+    tens of thousands of times, so the answers are shared process-wide.
 
     Matches:
       - loopback: localhost, 127.x.x.x, ::1, 0.0.0.0
