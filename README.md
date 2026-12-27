@@ -1208,19 +1208,31 @@ by OpenAI's own infrastructure, and nothing behind llmproxy could execute them, 
 passing them through would advertise a capability no upstream in the pool has.
 
 **Statefulness.** `store` and `previous_response_id` work against a bounded
-**in-process** conversation store, and the limits are worth knowing before you rely on
+conversation store, and the limits are worth knowing before you rely on
 them: nothing is written to disk, so a restart drops every stored conversation.
 With [`server.workers > 1`](#workers) the store is shared between workers, so a
 conversation saved by one is found by another; it used to be per process, which
 made `previous_response_id` fail with a **400** for roughly (N−1)/N of requests.
-At most 256 conversations are kept, evicted oldest-first. `store: false` opts
-out.
+
+The store is **off by default** (`server.store_responses: false`): nothing is
+kept, even for a request that says `store: true` — except for clients named in
+`server.store_responses_for` (matched against the start of the `User-Agent`
+before `/`, case-insensitive). Turn `server.store_responses` on to keep
+transcripts for requests that ask or say nothing; `store: false` always opts
+out, and the reply echoes `store` as what really happened. Three caps are
+enforced on every save, oldest-first by last use: at most 256 conversations, at
+most `server.store_responses_max_mb` megabytes of compressed transcripts
+(default 64; a single transcript over the cap is not kept), and entries unused
+for 2 hours are dropped. Transcripts are kept as compressed bytes, and the size
+cap measures those bytes — what memory really holds.
 
 A `previous_response_id` this process does not hold returns a **400** rather than
 answering without the referenced history — silently dropping most of a conversation
-would produce a confident, wrong reply, which is worse than an explicit error. Clients
-that cannot tolerate that should resend the conversation in `input`, which is fully
-supported and entirely stateless.
+would produce a confident, wrong reply, which is worse than an explicit error.
+The error names the setting (`server.store_responses`) so the fix is visible.
+Clients that cannot tolerate that should resend the conversation in `input`,
+which is fully supported and entirely stateless; omp does this automatically,
+falling back to its full context on that exact 400 shape.
 
 `GET /v1/responses/{id}` reports whether a conversation is still known; llmproxy
 stores the transcript rather than rendered response bodies, and says so in the reply
@@ -2609,6 +2621,21 @@ level. `metadata` records are content-free and still emit at INFO.
 which is what `full` means. Consider setting one: a record holds the whole body
 in memory until the response completes, and a streamed answer has no size known
 in advance.
+
+**Timestamps are always UTC.** Every record carries `ts` as an ISO-8601 UTC
+timestamp regardless of mode; the mode selects metadata vs bodies, never the
+clock. Set `server.log_dir` and the same records are also appended to
+`requests-YYYY-MM-DD.log` files under that directory — one JSON record per
+line, a new file at local midnight, new files mode `0600`. Several workers
+share one day file safely (each appends through its own descriptor), and
+llmproxy never deletes these files, so retention is the operator's job:
+
+```json
+"server": {
+  "request_log": "metadata",
+  "log_dir": "/var/log/llmproxy"
+}
+```
 
 **Note:** the first 200 bytes of every streamed reply's first chunk are also
 logged at `INFO` on the ordinary (stderr) log, independently of this setting.

@@ -1018,6 +1018,10 @@ def regenerate_config_example(sidecar: dict, server_block: dict | None = None,
             "request_timeout": 120,
             "stream_timeout": 300,
             "threads": 4,
+            "store_responses": False,
+            "store_responses_for": [],
+            "store_responses_max_mb": 64,
+            "log_dir": None,
         },
     }
 

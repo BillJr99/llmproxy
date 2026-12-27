@@ -626,6 +626,18 @@ def main() -> None:
     # before any background work so the remedy is at the top of the log rather
     # than interleaved with the first refresh's output.
     _preflight_state_dir(log)
+
+    # Refuse to boot on bad conversation-store settings: a silent default here
+    # would keep (or drop) transcripts the operator did not ask for.
+    from .state import validate_store_settings
+    from .server import validate_log_dir
+
+    try:
+        validate_store_settings(server_cfg if isinstance(server_cfg, dict) else {})
+        validate_log_dir(server_cfg if isinstance(server_cfg, dict) else {})
+    except ValueError as e:
+        print(f"llmproxy: bad server setting: {e}", file=sys.stderr)
+        sys.exit(2)
     _preflight_bundled_providers(log)
 
     # Report the web admin UI status and warn about insecure exposure. Use the

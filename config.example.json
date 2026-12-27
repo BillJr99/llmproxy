@@ -487,6 +487,10 @@
     "log_level": "INFO",
     "request_timeout": 120,
     "stream_timeout": 300,
-    "threads": 4
+    "threads": 4,
+    "store_responses": false,
+    "store_responses_for": [],
+    "store_responses_max_mb": 64,
+    "log_dir": null
   }
 }

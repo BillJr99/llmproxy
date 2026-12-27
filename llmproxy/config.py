@@ -207,6 +207,24 @@ DEFAULT_SERVER_CONFIG = {
     # correctness. "workers" is deliberately NOT listed -- it buys CPU
     # parallelism this proxy barely needs, and one is almost always right.
     "threads": 4,
+    # Conversation memory for POST /v1/responses (previous_response_id).
+    # Off by default: nothing is kept, even for a request that says
+    # store: true. true keeps transcripts for requests that ask or say
+    # nothing, never for store: false.
+    "store_responses": False,
+    # Client names allowed to keep transcripts while store_responses is
+    # false. Matched against the start of the User-Agent before "/",
+    # case-insensitive; empty means no client.
+    "store_responses_for": [],
+    # Whole-store size cap in MB (default 64), enforced on every save,
+    # oldest-first. Kept beside the 256-conversation count cap and the
+    # 2-hour-unused expiry. A single transcript over the cap is not kept.
+    "store_responses_max_mb": 64,
+    # Daily request-record files. When set, every request record (see
+    # request_log) is also appended to <log_dir>/requests-YYYY-MM-DD.log, a
+    # new file at local midnight, new files mode 0600. Several workers share
+    # one day file safely; llmproxy never deletes these files.
+    "log_dir": None,
 }
 
 # Web admin UI defaults. The UI is enabled by default but, with no token set, is
