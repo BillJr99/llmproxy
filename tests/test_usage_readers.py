@@ -504,7 +504,7 @@ def test_account_reader_pins_both_hosts_and_bounds_errors(monkeypatch, provider)
     for status in (302, 401, 403, 429, 503, 200):
         response = _Resp(status=status, body=b"x" * (ur.MAX_BODY_BYTES + 1))
 
-        def get(url, **kwargs):
+        def get(url, response=response, **kwargs):
             assert url == reader.endpoint
             assert kwargs["allow_redirects"] is False
             return response

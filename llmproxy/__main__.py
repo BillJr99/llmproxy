@@ -294,6 +294,7 @@ def _start_usage_timer():
     from . import state
 
     stop = threading.Event()
+    deadline = None
 
     def flush(*, force=False):
         try:
@@ -304,12 +305,15 @@ def _start_usage_timer():
     def run():
         while not stop.wait(_USAGE_INTERVAL):
             flush()
-        flush(force=True)
+        if deadline is not None and time.monotonic() < deadline:
+            flush(force=True)
 
     thread = threading.Thread(target=run, name="usage-flush", daemon=True)
     thread.start()
 
     def finish():
+        nonlocal deadline
+        deadline = time.monotonic() + _USAGE_SHUTDOWN_TIMEOUT
         stop.set()
         thread.join(timeout=_USAGE_SHUTDOWN_TIMEOUT)
         if thread.is_alive():

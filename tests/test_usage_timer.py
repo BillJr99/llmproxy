@@ -75,3 +75,30 @@ def test_exit_before_first_tick_drains_real_buffer(monkeypatch, tmp_path):
     other.attach_billing_ledger(state.BillingLedger(tmp_path / "billing.db"))
     row, = other.usage_ledger_rows()
     assert row["requests"] == 1
+
+
+def test_stalled_tick_does_not_start_another_write_after_timeout(monkeypatch):
+    assert main._USAGE_INTERVAL == 5
+    backend = Mock()
+    monkeypatch.setattr(state, "get_backend", lambda: backend)
+    monkeypatch.setattr(main, "_USAGE_INTERVAL", 0.01)
+    monkeypatch.setattr(main, "_USAGE_SHUTDOWN_TIMEOUT", 0.05)
+    started = threading.Event()
+    release = threading.Event()
+    workers = []
+
+    def stalled(*, force):
+        workers.append(threading.current_thread())
+        started.set()
+        release.wait(2)
+
+    backend.flush_usage.side_effect = stalled
+    finish = main._start_usage_timer()
+    try:
+        assert started.wait(2)
+        finish()
+    finally:
+        release.set()
+    workers[0].join(timeout=2)
+    assert not workers[0].is_alive()
+    backend.flush_usage.assert_called_once_with(force=False)
