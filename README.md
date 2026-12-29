@@ -8,6 +8,17 @@ model name.
 
 ---
 
+## Disclaimer
+
+**Use llmproxy at your own risk.** The authors and contributors provide llmproxy
+as is, without any express or implied warranty. To the extent permitted by law,
+they accept no liability for charges, losses or damages arising from its use.
+
+The “free” label is inferred from third-party sources. Those sources may be
+incomplete or out of date. A request labeled “free” can still incur charges.
+Check the provider’s current pricing, limits and billing terms for your account
+before sending requests.
+
 ## About the provider templates
 
 > **About the provider list.** The providers offered in the setup wizard and the provider templates are gathered from the community as a convenience. Their inclusion is not an endorsement or a recommendation of any provider, its models, its terms or its handling of your data. Review each provider yourself before you send it a key or any prompt.
@@ -3814,14 +3825,154 @@ curl http://localhost:8080/v1/usage | jq
   from being repeatedly re-added (and re-opening a providers PR) every restart,
   without needing the cost probe.
 
-`POST /v1/usage/reset` clears the counters for the current worker; it is gated by
-the same auth policy as the [admin API](#security--localhost-only-by-default)
-(loopback-only unless an admin token is set).
+`POST /v1/usage/reset` clears the counters; it is gated by the same auth policy
+as the [admin API](#security--localhost-only-by-default) (loopback-only unless an
+admin token is set). What it clears is covered under the ledger note below.
 
-> **Per-worker accounting.** Like the load-balancer counters, usage/cost is
-> in-memory and per worker process. Under a multi-worker gunicorn deployment each
-> worker reports only the requests it served, and the totals reset on restart.
-> Run a single worker if you need one consolidated view.
+> **Per-worker live counters, one durable ledger.** The `models` block above is
+> this worker's live counters, exactly as it was: under a multi-worker gunicorn
+> deployment each worker reports only the requests it served, and those totals
+> reset on restart. Run a single worker if that is the view you want.
+>
+> The durable part is separate and deployment-wide. Every request also adds one
+> observation to `usage_ledger` in the state directory's `billing.db`.
+> All workers contribute to one row per
+> **UTC day, provider, account label and model**, holding requests, failed
+> requests, requests with no usage block, prompt/completion/total tokens, cost and
+> the `cost_sources` tally. It is written in batches, at most every five seconds
+> and at worker exit, so a request never waits on the disk; a restart keeps every
+> day, and rows older than 400 days are pruned on each write. A write that fails
+> (a full disk, a broken file) leaves the rows buffered, records
+> `usage_write_error` on the endpoint, and never fails a served request.
+> Shutdown waits up to five seconds for the last write. A timeout logs a
+> warning because any uncommitted observations can be lost when the worker exits.
+>
+> Ask for it with `?period=day|week|month|all`, or `?since=YYYY-MM-DD`:
+>
+> ```bash
+> curl 'http://localhost:8080/v1/usage?period=week' | jq '.ledger'
+> ```
+>
+> Each row carries `day`, `provider`, `account` (empty for a single-credential
+> provider), `model`, the counters above and `cost_sources`. The provider's
+> rate-limit headers are kept the same way, per provider and account, as
+> numbers and absolute times only — `x-ratelimit-*`, `anthropic-ratelimit-*`,
+> `ratelimit-*` and `retry-after`; no other header text is stored.
+>
+> `POST /v1/usage/reset` clears live counters and returns `ledger_cleared: false`.
+> Both recorded history and observations waiting for the next write survive a reset.
+
+### What the providers themselves say — `GET /v1/usage/providers`
+
+`/v1/usage` counts what llmproxy served. The providers know what they billed, and
+that is the number a bill is made from, so the proxy asks them. `usage_poll` (on
+by default, one provider per hour, jittered, one worker at a time) reads each
+configured provider's own usage or balance endpoint with the key llmproxy already
+holds, and stores the answer beside the traffic counters.
+
+Which endpoints exist is one table, [docs/USAGE_SOURCES.md](docs/USAGE_SOURCES.md):
+all configured and supported providers, one row each, with the official endpoint, the kind of key it
+needs, the fields it returns, the unit, the scope, the reset and the official page
+it was read from. A provider with no documented read endpoint says so; nothing is
+guessed.
+
+```bash
+curl http://localhost:8080/v1/usage/providers | jq '.rows[] | {provider_id, metric, value, unit, source}'
+```
+
+The public report uses monitor schema version 1. Use `?period=day`, `week`,
+`month` or `all` to select proxy traffic. A 204 response means there are no
+observations to show. A 503 means the report could not be built.
+
+The monitor names providers in its catalog and uses anonymous route numbers for
+other providers. These numbers apply only within one response. The source tells
+you whether a figure came from the provider or from proxy traffic. A reset time
+belongs to its quota row. Balances use the monitor's `remaining` metric.
+If different counters have the same identity and disagree, the monitor shows an
+unavailable value. Admin keeps the separate counters.
+
+Every row has `additive: false`. Never add rows together. An `overlap_group` such
+as `openrouter:billing` warns that the provider's bill and the proxy estimate
+can cover the same requests. Different groups do not guarantee separate charges.
+
+The Usage tab refreshes through `GET /admin/api/usage`. The selected period
+filters proxy traffic by UTC day. Provider balances and limits show the last
+observation regardless of the period. A row's optional `field` distinguishes
+provider counters that share a metric, such as weekly and monthly usage.
+The OpenAI, Anthropic and OpenRouter readers require `admin_api_key`.
+When it is missing, the reader skips the request.
+
+Safety, which the tests pin:
+
+- **The key goes only to the host the reader is pinned to.** A provider whose
+  `base_url` points somewhere else gets no reader at all, so the key cannot travel
+  to a host this code did not choose. The host is checked against the sidecar's
+  own `base_url`.
+- **HTTPS only, no redirects, a 10 s timeout, a 256 KB body**, GET (or a
+  documented read-only POST), and nothing that costs money or consumes quota.
+- **Only documented numeric fields survive**, with a unit and a scope. A
+  provider's account name, id, key suffix and raw response text never reach a row.
+- **Unknown is null, never zero**: a provider that does not report a figure is
+  different from one that reports zero.
+- **A failure is a class**, not a number: `needs_admin_key`, `scope_required`,
+  `unavailable`, `invalid_data`. A 401 or 403 waits a day; a 429 or 5xx waits the
+  provider's own reset window; a redirect is refused rather than followed.
+- **An admin key is asked for only where a reader uses it**, and the wizard says
+  which providers those are.
+
+Turn it off globally with `"usage_poll": {"enabled": false}`, or per provider with
+`"usage_poll": {"enabled": false}` on that provider.
+
+#### Giving llmproxy the keys
+
+Most providers need nothing but the inference key, and the wizard does not ask
+about them. Eight need something else, and each is one row of the table in
+`llmproxy/admin_keys.py`: openai (`OPENAI_ADMIN_KEY`), anthropic
+(`ANTHROPIC_ADMIN_KEY`), aihubmix (`AIHUBMIX_MANAGEMENT_KEY`), openrouter
+(`OPENROUTER_MANAGEMENT_KEY`), openmathmodel (`OPENMATHMODEL_PLATFORM_API_KEY`,
+plus the non-secret `OPENMATHMODEL_TEAM_ID` selector), fireworks
+(`FIREWORKS_ACCOUNT_ID`, a selector and not a credential), requesty and xai
+(only broad admin keys exist, so the wizard says so and does not recommend
+making one just to monitor). The Usage tab in the admin page shows the same
+table, with the page where each key is made.
+
+**Choose how to store keys.** Use a `${VAR}` reference to resolve a key where
+llmproxy runs. The optional importer below copies actual values into the config.
+Keep the config, its backup and the input file in a private directory.
+
+```bash
+# one time: put the values somewhere only you can read
+cat > ~/.config/llmproxy/secrets.env <<'EOF'
+OPENAI_ADMIN_KEY=sk-admin-...
+EOF
+chmod 600 ~/.config/llmproxy/secrets.env
+
+# then copy the named variables into config.json, without printing them
+python scripts/import_admin_keys.py --from ~/.config/llmproxy/secrets.env \
+    --config ~/.config/llmproxy/config.json
+```
+
+`import_admin_keys.py` is meant for a person to run, not for an agent. It prints
+the variable name and one of `added` / `already set` / `not found` /
+`provider not in config` / `wrong host`, never a value, a length, a prefix or a
+hash. You must own the config, its containing directory and any existing
+backup. The importer refuses links and group or other write access on each.
+
+The importer replaces each file atomically in two steps. First it saves the
+current config in `config.json.bak` with mode 0600. If that step fails, both
+files retain their previous contents. Then it replaces the config, retaining
+only its owner read and write bits. If this step fails, the config stays
+unchanged and the refreshed backup matches it. After success the backup
+contains the config from before the import. Run only one importer at a time.
+
+Use `--replace` to overwrite an existing key, `--dry-run` to preview the changes,
+`--only a,b` to limit the providers and `--map VAR=provider` to override the table.
+
+**Does a running proxy pick up a changed config?** The wizard and the admin page
+restart nothing: the proxy reads `config.json` at the next request, so a key
+added this way is used on the next poll, and a provider added this way appears
+on the next model listing. A change to `server` settings (host, port, timeouts,
+worker count) needs a restart.
 
 ### Monthly budgets and billing reconciliation (`GET /v1/budget`, `GET /v1/billing`)
 
@@ -4792,6 +4943,8 @@ The wizard currently offers ready-made templates for these providers:
 **DropRouter, TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
 Select the provider in setup, or configure `api_key` with an environment reference such
 as `${DROPROUTER_API_KEY}`, `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
+If a model lists supported endpoints, the list must include `/v1/chat/completions`
+for the model to appear in these three catalogs.
 Use direct IDs from `/v1/models`; none of these providers join automatic routing, free pools,
 fallbacks or virtual models. A failed catalog lookup cannot enable a model.
 

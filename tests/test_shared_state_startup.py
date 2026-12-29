@@ -121,3 +121,19 @@ def test_the_store_is_truncated_before_workers_start(tmp_path, monkeypatch):
     state.set_backend(None)
     m._prepare_shared_state(2, {})        # a restart
     assert state.get_backend().is_saturated("p/m") is False
+
+
+@pytest.mark.parametrize("before,after", [(1, 2), (2, 1), (2, 2)])
+def test_usage_survives_startup_and_worker_changes(tmp_path, monkeypatch, before, after):
+    monkeypatch.setattr(m, "get_state_dir", lambda: tmp_path)
+    try:
+        assert m._prepare_shared_state(before, {}) == before
+        backend = state.get_backend()
+        backend.record_ledger("groq/model", requests=1, total=7)
+        backend.flush_usage()
+        state.reset_for_worker()
+        assert m._prepare_shared_state(after, {}) == after
+        rows = state.get_backend().usage_ledger_rows()
+        assert [(row["requests"], row["total_tokens"]) for row in rows] == [(1, 7)]
+    finally:
+        state.configure_billing(None)

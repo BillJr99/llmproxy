@@ -143,6 +143,10 @@ def test_direct_catalog_policy(monkeypatch, key):
             "endpoints": {"/v1/chat/completions": {"tools": True}}}}
     expected = MART_IDS if key == "martllm" else ["vendor/chat"]
     rows: list[dict] = [dict(good, id=uid) for uid in expected]
+    rows[0]["supported_endpoints"] = ["/v1/chat/completions"]
+    blocked = [dict(good, id=expected[0], supported_endpoints=paths)
+               for paths in ([], ["/v1/embeddings"])]
+    assert not any(providers.direct_catalog_allows(key, row) for row in blocked)
     if key == "droprouter":
         rows.extend([dict(good, id="offline", status="offline"), dict(good, id="audio", type="audio"),
                      dict(good, id="missing", capabilities=None), dict(good, id="bad", capabilities={

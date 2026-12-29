@@ -3820,6 +3820,7 @@ _JOB_TTLS: dict[str, float] = {
     "cost-observed-react": 10 * 60,
     "config-routing-migration": 5 * 60,
     "billing-reconcile": 5 * 60,
+    "usage-poll": 30 * 60,
 }
 
 _BILLING_RECONCILE_INTERVAL_S = 15 * 60
@@ -3880,6 +3881,112 @@ def _release_job(job: str, token: str) -> None:
         traceback.print_exc()
 
 
+def _usage_poll_minutes(value, default: float) -> float:
+    """A cadence in minutes as a finite, non-negative float, or *default*.
+
+    A hand-edited config can hold a non-numeric string, NaN, inf or a negative
+    number. The poll is scheduled from the worker timer, so a bad value falls
+    back rather than raising into the worker or the request path.
+    """
+    try:
+        minutes = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(minutes * 60):
+        return default
+    return max(minutes, 0.0)
+
+
+def _usage_poll_cadence(settings: dict) -> tuple[float, float]:
+    """The poll interval and jitter in seconds, guarded."""
+    interval = (_usage_poll_minutes(settings.get("interval_minutes", 60), 60.0) or 60.0) * 60.0
+    jitter = _usage_poll_minutes(settings.get("jitter_minutes", 5), 5.0) * 60.0
+    return interval, jitter
+
+
+def _maybe_fire_usage_poll(config: dict) -> None:
+    """Read each configured provider's own usage figure, one deployment at a time.
+
+    The switch is ``usage_poll`` (on by default, an interval of an hour with
+    jitter, and a per-provider off). The lease means one worker polls even with
+    several running; the per-provider backoff means a 401 is retried daily and a
+    429 or 5xx after the provider's own reset window. The claim is made inside
+    the spawned thread, so the caller (the worker timer) only spawns and returns.
+    """
+    cfg = config.get("usage_poll")
+    if isinstance(cfg, dict) and cfg.get("enabled") is False:
+        return
+    settings = cfg if isinstance(cfg, dict) else {}
+    interval, jitter = _usage_poll_cadence(settings)
+
+    def _run() -> None:
+        token = _claim_job("usage-poll")
+        if token is None:
+            return
+        try:
+            _poll_provider_usage(config, interval, jitter, token)
+        except Exception as exc:  # noqa: BLE001 -- a poller must never raise
+            logger.warning("[usage] provider poll failed: %s", type(exc).__name__)
+        finally:
+            _release_job("usage-poll", token)
+
+    threading.Thread(target=_run, daemon=True, name="usage-poll").start()
+
+
+def _poll_provider_usage(config: dict, interval: float, jitter: float,
+                         token: str | None = None) -> None:
+    """One pass over the configured providers that have a reader."""
+    from . import usage_readers
+
+    backend = get_backend()
+    now = time.time()
+    for name, pcfg in (config.get("providers") or {}).items():
+        if not isinstance(pcfg, dict):
+            continue
+        per = pcfg.get("usage_poll")
+        if isinstance(per, dict) and per.get("enabled") is False:
+            continue
+        reader = None
+        try:
+            reader = usage_readers.reader_for(config, name)
+        except usage_readers.ReaderRefused:
+            continue
+        if reader is None:
+            continue
+        state = _usage_reader_state(backend, name)
+        due_at = float(state.get("due_at") or 0.0)
+        if due_at > now:
+            continue
+        if token and not backend.renew_lease("usage-poll", token, _JOB_TTLS["usage-poll"]):
+            return
+        # Jitter is per provider, so a deployment with many does not ask them all
+        # in the same second. max(1, ...) keeps a sub-second jitter from a config
+        # file from dividing by zero.
+        delay = (interval + (hash(name) % max(1, int(jitter)))) if jitter else interval
+        out = usage_readers.fetch(config, name, usage_readers._key_for(config, name))
+        status = out.get("status")
+        _usage_reader_store(backend, name, {
+            "status": status,
+            "observed_at": out.get("observed_at") or now,
+            "rows": out.get("rows") or [],
+            "reason": out.get("reason"),
+            "permission": out.get("permission"),
+            "due_at": now + float(out.get("backoff_s") or delay),
+        })
+
+
+def _usage_reader_state(backend, provider: str) -> dict:
+    rows = backend.usage_reader_rows() if hasattr(backend, "usage_reader_rows") else {}
+    return rows.get(provider) or {}
+
+
+def _usage_reader_store(backend, provider: str, state: dict) -> None:
+    try:
+        backend.record_usage_reader(provider, state)
+    except Exception:  # noqa: BLE001 -- a reader's failure must not stop the pass
+        logger.warning("[usage] could not store %s's reader state", provider)
+
+
 def _maybe_fire_interval_probes(config_path: str | None = None) -> None:
     """Check frequency intervals for the free-models refresh, the cost probe,
     and PR creation.
@@ -3920,6 +4027,9 @@ def _maybe_fire_interval_probes(config_path: str | None = None) -> None:
     # Cost probe — gated by update_on_startup + cost_probe.enabled.
     if free_tier.get("update_on_startup") and free_tier.get("cost_probe", {}).get("enabled"):
         _maybe_fire_cost_probe(config, free_tier, config_path)
+
+    # Provider usage readers run on their own 60 s worker cadence (see
+    # __main__._start_usage_timer), not on the request path.
 
     # PR creation interval — independent of startup flags.
     _maybe_fire_pr_if_due(config, config_path)
@@ -6374,6 +6484,53 @@ class _OnceFinalizer:
             logger.error("[stream] finalizer failed: %s: %s", type(exc).__name__, exc)
 
 
+# The header families providers actually use for limits, and the one delay
+# header. A fixed list, matched case-insensitively, so a provider's own header
+# text never reaches storage: only these names, and only a number or a date.
+_RATE_LIMIT_HEADER_SUFFIXES = (
+    "ratelimit-limit", "ratelimit-remaining", "ratelimit-reset",
+    "ratelimit-requests-limit", "ratelimit-requests-remaining",
+    "ratelimit-tokens-limit", "ratelimit-tokens-remaining",
+    "ratelimit-retries-remaining", "ratelimit-requests-reset",
+    "ratelimit-tokens-reset",
+)
+_RATE_LIMIT_HEADER_NAMES = frozenset(
+    f"{prefix}{suffix}"
+    for prefix in ("", "x-", "anthropic-")
+    for suffix in _RATE_LIMIT_HEADER_SUFFIXES
+) | {"retry-after"}
+
+
+def _record_rate_limits(provider_name: str, account_id: str | None, headers) -> None:
+    """Keep the newest limit / remaining / reset the provider reported.
+
+    Stored per provider and account label, with the time it was seen. Never
+    raises, and never keeps anything but a number or an HTTP date: the header
+    set is provider text, and this is a usage ledger.
+    """
+    if headers is None:
+        return
+    try:
+        found: dict[str, float | int] = {}
+        for name, value in headers.items():
+            key = str(name).strip().lower()
+            if key not in _RATE_LIMIT_HEADER_NAMES:
+                continue
+            text = str(value).strip()
+            if not text:
+                continue
+            if text.isdigit():
+                found[key] = int(text)
+                continue
+            seconds = _parse_retry_after(text)
+            if seconds is not None:
+                found[key] = round(time.time() + seconds, 3)
+        if found:
+            get_backend().record_rate_limits(provider_name, account_id, found)
+    except Exception as exc:  # noqa: BLE001 -- a header must never fail a request
+        logger.warning("[usage] could not read rate-limit headers: %s", type(exc).__name__)
+
+
 def _translated_stream_response(
     upstream_resp,
     outbound,
@@ -6403,6 +6560,11 @@ def _translated_stream_response(
     """
     captured: dict = {}
     meter = _DeltaMeter()  # output relayed, sizing a usage-less stream's estimate
+
+    # Rate-limit headers, kept per provider and account so /v1/usage can say
+    # what headroom the provider reported. Numbers and times only: nothing else
+    # from the header set is stored, and the provider's own text never is.
+    _record_rate_limits(provider_name, account_id, upstream_resp.headers)
 
     def _finish() -> None:
         with contextlib.suppress(Exception):
@@ -14790,15 +14952,263 @@ def _build_usage_report() -> dict:
     }
 
 
+_PERIOD_DAYS = {"day": 1, "week": 7, "month": 31, "all": 0}
+
+
+def _usage_period_days(raw: str | None) -> int | None:
+    """Days covered by a ``?period=`` value, or None when absent or unknown.
+
+    Unknown values are ignored rather than rejected: a monitoring client that
+    adds ``?period=`` to an older proxy still gets the whole report.
+    """
+    if not raw:
+        return None
+    return _PERIOD_DAYS.get(raw.strip().lower())
+
+
 @app.route("/v1/usage", methods=["GET"])
 @app.route("/usage/stats", methods=["GET"])
 def usage_stats() -> Response:
-    """Report per-model and aggregate token + cost usage for this worker.
+    """Report per-model and aggregate token + cost usage.
 
-    In-memory and per-process: under a multi-worker WSGI server each worker
-    reports only the requests it served. Resets on restart or POST /v1/usage/reset.
+    The ``models`` block is this worker's live counters, as it always was. With
+    ``?period=day|week|month|all`` (or ``?since=YYYY-MM-DD``) the report also
+    carries ``ledger``, the durable per-day rows for that span, so a restart
+    does not forget what was served. ``usage_write_error`` says why a row
+    could not be saved, and ``memory_only`` marks a deployment whose state is
+    not shared.
     """
-    return jsonify(_build_usage_report())
+    days = _usage_period_days(request.args.get("period"))
+    since = request.args.get("since")
+    if since is not None and (len(since) != 10 or since.count("-") != 2):
+        since = None
+    body = _build_usage_report()
+    if days is not None or since is not None:
+        backend = get_backend()
+        try:
+            rows = backend.usage_ledger_rows(since)
+        except Exception as exc:  # noqa: BLE001 -- the report must still answer
+            rows = []
+            body["ledger_error"] = f"{type(exc).__name__}: {exc}"
+        if days:
+            import datetime as _dt
+
+            cutoff = (_dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+            rows = [r for r in rows if r["day"] >= cutoff]
+        body["ledger"] = rows
+        body["ledger_period_days"] = days
+        body["ledger_since"] = since
+        body["usage_write_error"] = getattr(backend, "usage_write_error", None)
+    return jsonify(body)
+
+
+_USAGE_METRICS = {
+    "used_percent", "used", "remaining", "limit", "purchased", "spent", "requests",
+    "total_tokens", "input_total", "input_uncached", "cache_read", "cache_write",
+    "output", "estimated_cost", "priced_rows", "unpriced_rows", "balance", "credits",
+}
+_USAGE_UNITS = {"percent", "USD", "CNY", "EUR", "unspecified", "credits", "requests",
+                "tokens", "minutes", "hours", "count", "boolean"}
+_USAGE_COVERAGE = {"measured", "priced_only", "partial", "stale", "freshness_unknown",
+                   "manual", "pending", "not_established", "unavailable", "unlimited"}
+_USAGE_ERRORS = {"scope_required", "no_verified_endpoint", "auth_failed", "rate_limited",
+                 "timeout", "unavailable", "invalid_data", "unpriced"}
+
+
+def _usage_providers_report(period: str | None = None) -> dict:
+    """Every configured provider's usage, as the monitor schema wants it.
+
+    Three parts per provider: traffic (this deployment's own counting, from the
+    durable ledger), account (what the provider itself says, from the readers)
+    and limits (the rate-limit headers the provider reported). Each row names
+    its source and scope, so a monitor never has to guess whether two rows are
+    the same number.
+    """
+    from . import usage_readers as ur
+
+    backend = get_backend()
+    config = load_config()
+    providers = config.get("providers") or {}
+    now = int(time.time())
+    rows: list[dict] = []
+
+    try:
+        days = _usage_period_days(period)
+        since = time.strftime("%Y-%m-%d", time.gmtime(now - (days - 1) * 86400)) if days else None
+        ledger = backend.usage_ledger_rows(since)
+    except Exception:  # noqa: BLE001 -- a report must answer with what it has
+        ledger = []
+    by_provider: dict[str, dict] = {}
+    for row in ledger:
+        agg = by_provider.setdefault(row["provider"], {
+            "requests": 0, "failed_requests": 0, "usage_less_requests": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": 0.0,
+        })
+        for field in ("requests", "failed_requests", "usage_less_requests",
+                      "prompt_tokens", "completion_tokens", "total_tokens"):
+            agg[field] += int(row.get(field) or 0)
+        agg["cost"] += float(row.get("cost") or 0.0)
+
+    try:
+        reader_rows = backend.usage_reader_rows()
+    except Exception:  # noqa: BLE001
+        reader_rows = {}
+    try:
+        limits = backend.rate_limits()
+    except Exception:  # noqa: BLE001
+        limits = {}
+
+    def _row(provider, kind, scope, metric, value, unit, *, source, coverage,
+             error_class=None, observed=None, overlap=None):
+        rows.append({
+            "provider_id": provider,
+            "kind": kind,
+            "scope": scope,
+            "pool": "default",
+            "metric": metric,
+            "value": value,
+            "unit": unit,
+            "window_start": None,
+            "reset_at": None,
+            "observed_at": int(observed or now),
+            "source": source,
+            "coverage_note": coverage,
+            "error_class": error_class,
+            "overlap_group": overlap or f"{provider}:billing",
+            "additive": False,
+        })
+
+    for name in sorted(providers):
+        traffic = by_provider.get(name)
+        if traffic:
+            _row(name, "proxy_estimate", "key", "requests", traffic["requests"],
+                 "requests", source="proxy_log", coverage="measured",
+                 overlap=f"{name}:traffic")
+            _row(name, "proxy_estimate", "key", "total_tokens", traffic["total_tokens"],
+                 "tokens", source="proxy_log", coverage="measured",
+                 overlap=f"{name}:traffic")
+            if traffic["cost"]:
+                _row(name, "proxy_estimate", "key", "estimated_cost",
+                     round(traffic["cost"], 6), "USD", source="proxy_log",
+                     coverage="priced_only", overlap=f"{name}:billing")
+
+        state = reader_rows.get(name)
+        if state:
+            status = state.get("status") or ""
+            observed = int(state.get("observed_at") or 0) or None
+            if status == "ok":
+                for entry in state.get("rows") or []:
+                    for field, metric, value, unit in ur.report_values(name, entry):
+                        if metric not in _USAGE_METRICS:
+                            continue
+                        if unit not in _USAGE_UNITS:
+                            unit = "unspecified"
+                        _row(name, "billing", entry.get("scope") or "key", metric,
+                             value, unit, source="provider_api", coverage="measured",
+                             observed=observed)
+                        if field != metric:
+                            rows[-1]["field"] = field
+            else:
+                # The reader's own class, with the schema's names: a reader's
+                # `needs_admin_key` is the schema's `auth_failed`, since the
+                # endpoint answered 401/403 to the key we have.
+                error = {
+                    ur.NEEDS_ADMIN_KEY: "auth_failed",
+                    ur.SCOPE_REQUIRED: "scope_required",
+                    ur.INVALID_DATA: "invalid_data",
+                }.get(status, "unavailable")
+                coverage = "pending" if error == "scope_required" else "unavailable"
+                _row(name, "billing", "key", "spent", None, "USD",
+                     source="provider_api", coverage=coverage, error_class=error,
+                     observed=observed)
+
+        for label, entry in limits.items():
+            if not label.startswith(name + "#") and label != name:
+                continue
+            observed = int(entry.get("observed_at") or 0) or None
+            for header, value in entry.items():
+                if header == "observed_at" or not isinstance(value, (int, float)):
+                    continue
+                prefix, _, metric = header.rpartition("-")
+                if metric not in ("limit", "remaining"):
+                    continue
+                unit = "tokens" if prefix.endswith("-tokens") else (
+                    "requests" if prefix.endswith("-requests") else "count")
+                _row(name, "billing", "key", metric, int(value), unit,
+                     source="provider_api", coverage="freshness_unknown",
+                     observed=observed, overlap=f"{name}:quota")
+                reset = entry.get(prefix + "-reset")
+                if isinstance(reset, (int, float)) and reset >= 0:
+                    rows[-1]["reset_at"] = int(reset)
+
+    return {"schema_version": 1, "synthetic": False, "observed_at": now, "rows": rows}
+
+
+# The monitor v1 catalog is closed. Only Admin may display local route names.
+_MONITOR_PROVIDERS = frozenset("""
+claude codex copilot gemini github grok junie kiro
+longcat muse openmathmodel vibe aihubmix anthropic bai deepseek
+fireworks minimax moonshot ollama_cloud openai openrouter venice vercel
+xkiro xiaomi_mimo zai zhipu huggingface together requesty google
+xai cloudflare_workers opencode_console sambanova teamorouter tokenrouter
+""".split())
+
+
+def _monitor_usage(report: dict) -> dict:
+    """Project detailed Admin rows onto the monitor's fixed vocabulary."""
+    routes = {}
+    rows = {}
+    for raw in report["rows"]:
+        row = raw.copy()
+        field = row.pop("field", "")
+        name = row["provider_id"].replace("-", "_")
+        group = row["overlap_group"].rsplit(":", 1)[-1]
+        if name not in _MONITOR_PROVIDERS:
+            ordinal = routes.setdefault(row["provider_id"], len(routes) + 1)
+            if ordinal > 999:
+                continue
+            name = "other_route"
+            row["scope"] = f"route_{ordinal}"
+            row["kind"] = "proxy_estimate"
+        elif row["scope"] not in ("key", "account", "pool", "organization", "project", "route"):
+            continue
+        row["provider_id"] = name
+        row["overlap_group"] = f"{name}:{group}"
+        if row["metric"] in ("balance", "credits"):
+            row["metric"] = "remaining"
+        if row["metric"] == "used_percent":
+            if row["value"] is None or not 0 <= row["value"] <= 100:
+                continue
+            row["unit"] = "percent"
+        if "weekly" in field:
+            row["pool"] = "weekly"
+        elif "monthly" in field:
+            row["pool"] = "monthly"
+        identity = tuple(row[k] for k in (
+            "provider_id", "kind", "scope", "pool", "metric", "unit", "source", "window_start"))
+        # Distinct provider counters sometimes share the same v1 identity.
+        # Keep the detailed values in Admin and withhold ambiguous totals.
+        if identity in rows and rows[identity] != row:
+            rows[identity].update(value=None, coverage_note="unavailable",
+                                  error_class="invalid_data", reset_at=None)
+        else:
+            rows[identity] = row
+    return {**report, "rows": list(rows.values())}
+
+
+@app.route("/v1/usage/providers", methods=["GET"])
+def usage_providers() -> Response:
+    """One row per provider per metric, in the shared monitor schema.
+
+    The same access policy as [`/v1/usage`](#usage-accounting): read-only and
+    unauthenticated on loopback, admin-gated elsewhere.
+    """
+    try:
+        report = _monitor_usage(_usage_providers_report(request.args.get("period")))
+        return jsonify(report) if report["rows"] else Response(status=204)
+    except Exception as exc:
+        logger.warning("Usage report unavailable (%s)", type(exc).__name__)
+        return Response(status=503)
 
 
 @app.route("/v1/budget", methods=["GET"])
@@ -15142,7 +15552,7 @@ def failure_reset() -> Response:
 
 @app.route("/v1/usage/reset", methods=["POST"])
 def usage_reset() -> Response:
-    """Clear the usage counters. Gated by the admin auth guard.
+    """Clear live counters and keep daily usage history. Requires admin access.
 
     Deployment-wide when workers share state, including the ``since`` stamp --
     otherwise worker B would go on reporting its own boot time after worker A
@@ -15155,7 +15565,8 @@ def usage_reset() -> Response:
         return make_response(body, status)
     _reset_usage()
     return jsonify({"object": "usage.reset", "ok": True,
-                    "since": get_backend().usage_since})
+                    "since": get_backend().usage_since,
+                    "ledger_cleared": False})
 
 
 # ---------------------------------------------------------------------------

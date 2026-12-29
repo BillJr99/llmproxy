@@ -31,6 +31,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -284,6 +285,59 @@ def _prepare_billing_ledger() -> str | None:
     return None
 
 
+_USAGE_INTERVAL = 5.0
+_USAGE_POLL_INTERVAL = 60.0
+_USAGE_SHUTDOWN_TIMEOUT = 5.0
+
+
+def _start_usage_timer():
+    """Start after fork. Return a shutdown hook that drains the last batch."""
+    from . import state
+
+    stop = threading.Event()
+    deadline = None
+
+    def flush(*, force=False):
+        try:
+            state.get_backend().flush_usage(force=force)
+        except Exception as exc:
+            logging.getLogger("llmproxy").warning("Usage flush failed (%s)", type(exc).__name__)
+
+    def run():
+        last_poll = 0.0
+        while not stop.wait(_USAGE_INTERVAL):
+            flush()
+            # The usage poll runs on this worker timer, independent of requests.
+            # _maybe_fire_usage_poll only spawns the poller, so the ledger flush
+            # above is never blocked by provider reads.
+            now = time.monotonic()
+            if now - last_poll >= _USAGE_POLL_INTERVAL:
+                last_poll = now
+                try:
+                    from .server import _maybe_fire_usage_poll
+                    _maybe_fire_usage_poll(load_config())
+                except Exception as exc:  # noqa: BLE001 -- a scheduler must never kill the timer
+                    logging.getLogger("llmproxy").warning(
+                        "Usage poll schedule failed (%s)", type(exc).__name__)
+        if deadline is not None and time.monotonic() < deadline:
+            flush(force=True)
+
+    thread = threading.Thread(target=run, name="usage-flush", daemon=True)
+    thread.start()
+
+    def finish():
+        nonlocal deadline
+        deadline = time.monotonic() + _USAGE_SHUTDOWN_TIMEOUT
+        stop.set()
+        thread.join(timeout=_USAGE_SHUTDOWN_TIMEOUT)
+        if thread.is_alive():
+            logging.getLogger("llmproxy").warning(
+                "Usage flush timed out during shutdown. Pending usage may be lost."
+            )
+
+    return finish
+
+
 def _config_worker_class(server_cfg: dict) -> str:
     """The gunicorn worker class: gevent (default) or gthread.
 
@@ -296,7 +350,7 @@ def _config_worker_class(server_cfg: dict) -> str:
 
 
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
-                      post_worker_init) -> dict:  # noqa: ANN001 — gunicorn hook
+                      post_worker_init, worker_exit=None) -> dict:  # noqa: ANN001 — gunicorn hook
     """Build the gunicorn settings dict.
 
     Split out of ``main`` so the settings can be asserted on without starting a
@@ -333,6 +387,7 @@ def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
         "accesslog": "-",
         "worker_tmp_dir": _gunicorn_worker_tmp_dir(),
         "post_worker_init": post_worker_init,
+        **({"worker_exit": worker_exit} if worker_exit else {}),
     }
 
 
@@ -810,10 +865,17 @@ def main() -> None:
             # connection-backed backend to be inherited across one, which is
             # the classic way to corrupt a shared store.
             state.reset_for_worker()
+            worker.finish_usage = _start_usage_timer()
             _run_startup_tasks_once()
 
+        # A worker leaving writes its buffered usage rows, so a deploy that
+        # restarts a worker does not lose the last few seconds of counting.
+        def _worker_exit(server, worker):  # noqa: ANN001 — gunicorn hook signature
+            if hasattr(worker, "finish_usage"):
+                worker.finish_usage()
+
         options = _gunicorn_options(server_cfg, host, port, log_level,
-                                    _post_worker_init)
+                                    _post_worker_init, _worker_exit)
         workers = _prepare_shared_state(options["workers"], server_cfg)
         options["workers"] = workers
         threads = options["threads"]
@@ -848,7 +910,11 @@ def main() -> None:
         from .server import _run_startup_tasks_once
         _prepare_billing_ledger()
         _run_startup_tasks_once()
-        app.run(host=host, port=port, threaded=True, debug=False)
+        finish_usage = _start_usage_timer()
+        try:
+            app.run(host=host, port=port, threaded=True, debug=False)
+        finally:
+            finish_usage()
 
 
 if __name__ == "__main__":

@@ -175,6 +175,9 @@ def direct_catalog_allows(catalog: str, model: dict) -> bool:
     uid = model.get("id")
     if not isinstance(uid, str) or not uid:
         return False
+    supported = model.get("supported_endpoints")
+    if isinstance(supported, list) and "/v1/chat/completions" not in supported:
+        return False
     if catalog == "droprouter":
         caps = model.get("capabilities")
         endpoints = caps.get("endpoints") if isinstance(caps, dict) else None
