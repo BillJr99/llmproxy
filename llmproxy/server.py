@@ -14614,7 +14614,7 @@ _USAGE_ERRORS = {"scope_required", "no_verified_endpoint", "auth_failed", "rate_
                  "timeout", "unavailable", "invalid_data", "unpriced"}
 
 
-def _usage_providers_report() -> dict:
+def _usage_providers_report(period: str | None = None) -> dict:
     """Every configured provider's usage, as the monitor schema wants it.
 
     Three parts per provider: traffic (this deployment's own counting, from the
@@ -14632,7 +14632,9 @@ def _usage_providers_report() -> dict:
     rows: list[dict] = []
 
     try:
-        ledger = backend.usage_ledger_rows(None)
+        days = _usage_period_days(period)
+        since = time.strftime("%Y-%m-%d", time.gmtime(now - (days - 1) * 86400)) if days else None
+        ledger = backend.usage_ledger_rows(since)
     except Exception:  # noqa: BLE001 -- a report must answer with what it has
         ledger = []
     by_provider: dict[str, dict] = {}
@@ -14695,16 +14697,16 @@ def _usage_providers_report() -> dict:
             observed = int(state.get("observed_at") or 0) or None
             if status == "ok":
                 for entry in state.get("rows") or []:
-                    values = entry.get("values") or {}
-                    for metric, value in values.items():
-                        if metric not in _USAGE_METRICS or not isinstance(value, (int, float)):
+                    for field, metric, value, unit in ur.report_values(name, entry):
+                        if metric not in _USAGE_METRICS:
                             continue
-                        unit = entry.get("unit") or "unspecified"
                         if unit not in _USAGE_UNITS:
                             unit = "unspecified"
                         _row(name, "billing", entry.get("scope") or "key", metric,
                              value, unit, source="provider_api", coverage="measured",
                              observed=observed)
+                        if field != metric:
+                            rows[-1]["field"] = field
             else:
                 # The reader's own class, with the schema's names: a reader's
                 # `needs_admin_key` is the schema's `auth_failed`, since the

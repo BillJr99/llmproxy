@@ -3816,6 +3816,13 @@ monitor can consume them directly: each row names its `source` (`proxy_log`,
 its `scope` and its `error_class`, and every row has `additive: false` — two rows
 are never the same number, so nothing is summed across overlapping views.
 
+The Usage tab refreshes through `GET /admin/api/usage`. The selected period
+filters proxy traffic by UTC day. Provider balances and limits show the last
+observation regardless of the period. A row's optional `field` distinguishes
+provider counters that share a metric, such as weekly and monthly usage.
+The OpenAI, Anthropic and OpenRouter readers require `admin_api_key`.
+When it is missing, the reader skips the request.
+
 Safety, which the tests pin:
 
 - **The key goes only to the host the reader is pinned to.** A provider whose

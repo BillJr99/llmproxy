@@ -22,13 +22,14 @@ class _Resp:
     def __init__(self, payload=None, status=200, headers=None, body=None):
         self.status_code = status
         self.headers = headers or {"Content-Type": "application/json"}
-        self._payload = payload
         self.content = body if body is not None else json.dumps(payload).encode()
 
-    def json(self):
-        if self._payload is None:
-            raise ValueError("no json")
-        return self._payload
+    def iter_content(self, chunk_size):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i:i + chunk_size]
+
+    def close(self):
+        self.closed = True
 
 
 def _config(tmp_path: Path, name: str = "groq", base_url: str | None = None) -> dict:
@@ -99,15 +100,24 @@ def test_a_redirect_is_refused_and_reported(monkeypatch):
 
 
 def test_a_huge_body_is_refused(monkeypatch):
-    big = b"x" * (ur.MAX_BODY_BYTES + 1)
+    response = _Resp()
+
+    def chunks(chunk_size):
+        for _ in range(ur.MAX_BODY_BYTES // chunk_size + 1):
+            yield b"x" * chunk_size
+        pytest.fail("reader kept downloading after the size limit")
+
+    response.iter_content = chunks
 
     def fake_get(url, **kwargs):
-        return _Resp(body=big)
+        assert kwargs["stream"] is True
+        return response
 
     monkeypatch.setattr(ur.requests, "get", fake_get)
     out = ur.fetch(_config(None, "openai"), "openai", "k")
     assert out["status"] == "unavailable"
     assert out["rows"] == []
+    assert response.closed
 
 
 def test_a_string_number_and_a_negative_are_normalised():
@@ -371,3 +381,47 @@ def test_the_admin_usage_endpoint_round_trips(monkeypatch, tmp_path):
     # A bad value is refused, not coerced.
     bad = client.put("/admin/api/usage", json={"interval_minutes": "soon"})
     assert bad.status_code >= 400
+
+
+@pytest.mark.parametrize("provider,payload,metric,value,unit", [
+    ("deepseek", {"balance_infos": [{"total_balance": "49.9"}]}, "balance", 49.9, "USD"),
+    ("openai", {"total_usage": 125}, "spent", 1.25, "USD"),
+    ("anthropic", {"amount": {"value": "5", "currency": "USD"}}, "spent", 5, "USD"),
+    ("hyperbolic", {"balanceCents": 245}, "balance", 2.45, "USD"),
+])
+def test_reader_values_reach_report(monkeypatch, tmp_path, provider, payload, metric, value, unit):
+    reader = ur._READERS[provider]
+    cfg = _config(None, provider, "https://" + reader.host)
+    server, state = _server(monkeypatch, tmp_path, cfg)
+    state.get_backend().record_usage_reader(provider, {
+        "status": "ok", "observed_at": 1735689600, "rows": reader.rows(payload),
+    })
+    rows = server._usage_providers_report()["rows"]
+    assert [(r["metric"], r["value"], r["unit"]) for r in rows] == [(metric, value, unit)]
+
+
+def test_admin_usage_refresh_reads_current_report(monkeypatch, tmp_path):
+    server, _ = _server(monkeypatch, tmp_path, _config(None))
+    response = server.app.test_client().get("/admin/api/usage")
+    assert response.status_code == 200
+    assert response.get_json()["providers"]["rows"] == []
+
+
+@pytest.mark.parametrize("name", ["openai", "anthropic", "openrouter"])
+def test_management_reader_never_falls_back_to_inference_key(name):
+    cfg = _config(None, name)
+    assert not ur._key_for(cfg, name)
+    cfg["providers"][name]["admin_api_key"] = "test-only"
+    assert ur._key_for(cfg, name) == "test-only"
+
+
+def test_fireworks_report_separates_token_counts_and_costs():
+    rows = ur.report_values("fireworks", {"unit": "USD", "values": {
+        "promptTokens": 2, "completionTokens": 3, "costNanoUsd": 500_000_000,
+        "unknown": 1, "serverlessCosts": float("nan"),
+    }})
+    assert list(rows) == [
+        ("promptTokens", "input_total", 2, "tokens"),
+        ("completionTokens", "output", 3, "tokens"),
+        ("costNanoUsd", "spent", 0.5, "USD"),
+    ]

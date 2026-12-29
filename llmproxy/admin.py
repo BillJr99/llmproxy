@@ -814,6 +814,12 @@ def api_put_server():
     return jsonify({"server": server})
 
 
+@bp.route("/admin/api/usage", methods=["GET"])
+def api_get_usage():
+    from .server import _usage_providers_report
+    return jsonify(providers=_usage_providers_report(request.args.get("period")))
+
+
 @bp.route("/admin/api/usage", methods=["PUT"])
 def api_put_usage():
     """Edit the ``usage_poll`` settings: the switch and its cadence."""

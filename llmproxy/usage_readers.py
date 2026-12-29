@@ -23,7 +23,9 @@ rules.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
 import urllib.parse
 
@@ -354,6 +356,52 @@ _READERS: dict[str, Reader] = {
 _register_normal_key_readers()
 
 
+# Only the reader's declared fields may cross into the monitor schema.
+# Keep the original field to distinguish balances and windows with the same metric.
+_METRICS = {
+    "balance": "personal_balance team_balance balance_infos.total_balance balance_infos.granted_balance "
+               "balance_infos.topped_up_balance available_balance settled_balance balanceCents "
+               "availableBalance cashBalance included.balance_usd purchased.balance_usd balance.value "
+               "balances.usd wallet.balance_usd",
+    "spent": "total_usage amount.value billed_cost_usd serverlessCosts costNanoUsd",
+    "used": "member_quota_used usage outstanding_reservations total_used",
+    "limit": "member_quota_limit rate_limit tpm_rate_limit maxOverdraftCents creditLimit included.allowance_usd",
+    "remaining": "token_pass.remaining free_tokens.remaining",
+    "used_percent": "plan_used_pct used_pct current_interval_used_percent current_weekly_used_percent "
+                    "usage.rolling.percent usage.weekly.percent usage.monthly.percent",
+    "total_tokens": "tokens",
+    "input_total": "usage.input_tokens promptTokens",
+    "output": "usage.output_tokens completionTokens",
+    "credits": "balances.earnedCredits credit_total",
+}
+_FIELD_METRIC = {field: metric for metric, fields in _METRICS.items() for field in fields.split()}
+
+
+def report_values(provider: str, entry: dict):
+    """Translate saved single-value and multi-value reader responses."""
+    reader = _READERS.get(provider)
+    values = entry.get("values") or {entry.get("metric"): entry.get("value")}
+    for field, value in values.items():
+        if not isinstance(field, str) or (reader and field not in reader.fields):
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value):
+            continue
+        metric = _FIELD_METRIC.get(field, field)
+        unit = entry.get("unit") or "unspecified"
+        if field in ("balanceCents", "maxOverdraftCents"):
+            value /= 100
+        elif field == "costNanoUsd":
+            value /= 1_000_000_000
+        if metric in ("input_total", "output", "total_tokens") or field in (
+                "free_tokens.remaining", "token_pass.remaining", "tpm_rate_limit"):
+            unit = "tokens"
+        elif field == "balances.usd":
+            unit = "USD"
+        elif unit in ("usd", "eur", "cny"):
+            unit = unit.upper()
+        yield field, metric, value, unit
+
+
 def reader_for(config: dict, provider_name: str) -> Reader | None:
     """The reader for *provider_name*, or None when there is none to use.
 
@@ -379,11 +427,15 @@ def reader_for(config: dict, provider_name: str) -> Reader | None:
 
 
 def _key_for(config: dict, provider_name: str) -> str:
-    """The provider's normal key, read through the config layer only."""
-    from .config import provider_api_key
+    """Never substitute an inference key for a management credential."""
+    from .config import provider_admin_api_key, provider_api_key
 
     providers = (config or {}).get("providers") or {}
-    return provider_api_key(providers.get(provider_name) or {})
+    provider = providers.get(provider_name) or {}
+    if provider_name in ("openai", "anthropic", "openrouter"):
+        key = provider_admin_api_key(provider)
+        return key if isinstance(key, str) and not key.startswith("${") else ""
+    return provider_api_key(provider)
 
 
 def _extra_for(config: dict, provider_name: str) -> dict:
@@ -441,11 +493,17 @@ def fetch(config: dict, provider_name: str, key: str) -> dict:
     try:
         resp = requests.get(
             url, headers=reader.headers(key), timeout=TIMEOUT_S,
-            allow_redirects=False,
+            allow_redirects=False, stream=True,
         )
+        try:
+            return _read_response(resp, reader, provider_name, key)
+        finally:
+            resp.close()
     except Exception as exc:  # noqa: BLE001 -- every failure is a reported status
         return {"status": UNAVAILABLE, "rows": [], "reason": _sanitize(str(exc), key)}
 
+
+def _read_response(resp, reader, provider_name, key):
     status = getattr(resp, "status_code", 0)
     if 300 <= status < 400:
         return {"status": UNAVAILABLE, "rows": [],
@@ -459,10 +517,13 @@ def fetch(config: dict, provider_name: str, key: str) -> dict:
                 "backoff_s": _backoff_seconds(status, retry)}
     if status != 200:
         return {"status": UNAVAILABLE, "rows": [], "reason": f"HTTP {status}"}
-    if len(resp.content or b"") > MAX_BODY_BYTES:
-        return {"status": UNAVAILABLE, "rows": [], "reason": "body too large"}
+    body = bytearray()
+    for chunk in resp.iter_content(chunk_size=16384):
+        if len(body) + len(chunk) > MAX_BODY_BYTES:
+            return {"status": UNAVAILABLE, "rows": [], "reason": "body too large"}
+        body.extend(chunk)
     try:
-        payload = resp.json()
+        payload = json.loads(body)
     except ValueError:
         return {"status": INVALID_DATA, "rows": [], "reason": "response is not JSON"}
     try:

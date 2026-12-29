@@ -259,8 +259,8 @@
         <div><label>Period</label>
           <select id="usage-period">
             <option value="day">Today</option>
-            <option value="week">This week</option>
-            <option value="month">This month</option>
+            <option value="week">Last 7 days</option>
+            <option value="month">Last 31 days</option>
             <option value="all">All days</option>
           </select>
         </div>
@@ -420,11 +420,11 @@ async function loadUsage() {
   const box = $("#usage-table");
   const period = $("#usage-period").value;
   let body;
-  try { body = (await api("/usage")).providers; }
+  try { body = (await api("/usage?period=" + encodeURIComponent(period))).providers; }
   catch (e) { box.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
   const rows = body.rows || [];
   if (!rows.length) { box.innerHTML = "<p class=\"muted\">Nothing recorded yet.</p>"; return; }
-  const byProvider = {};
+  const byProvider = Object.create(null);
   for (const r of rows) {
     byProvider[r.provider_id] = byProvider[r.provider_id] || [];
     byProvider[r.provider_id].push(r);
@@ -436,14 +436,13 @@ async function loadUsage() {
       const value = (r.value === null || r.value === undefined) ? "" : esc(String(r.value));
       const err = r.error_class ? ` (${esc(r.error_class)})` : "";
       const at = r.observed_at ? new Date(r.observed_at * 1000).toLocaleString() : "";
-      html += `<tr><td>${esc(name)}</td><td>${esc(r.metric)}${err}</td><td>${value}</td>` +
+      html += `<tr><td>${esc(name)}</td><td>${esc(r.field || r.metric)}${err}</td><td>${value}</td>` +
         `<td>${esc(r.unit)}</td><td>${esc(r.source)}</td>` +
         `<td>${esc(USAGE_COVERAGE[r.coverage_note] || r.coverage_note)}</td>` +
         `<td>${at}</td></tr>`;
     }
   }
   box.innerHTML = html + "</tbody></table>";
-  const ledger = body.ledger;
 }
 $("#usage-refresh").addEventListener("click", loadUsage);
 $("#usage-period").addEventListener("change", loadUsage);
