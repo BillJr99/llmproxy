@@ -3820,6 +3820,7 @@ _JOB_TTLS: dict[str, float] = {
     "cost-observed-react": 10 * 60,
     "config-routing-migration": 5 * 60,
     "billing-reconcile": 5 * 60,
+    "usage-poll": 30 * 60,
 }
 
 _BILLING_RECONCILE_INTERVAL_S = 15 * 60
@@ -3880,28 +3881,50 @@ def _release_job(job: str, token: str) -> None:
         traceback.print_exc()
 
 
+def _usage_poll_minutes(value, default: float) -> float:
+    """A cadence in minutes as a finite, non-negative float, or *default*.
+
+    A hand-edited config can hold a non-numeric string, NaN, inf or a negative
+    number. The poll is scheduled from the worker timer, so a bad value falls
+    back rather than raising into the worker or the request path.
+    """
+    try:
+        minutes = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(minutes * 60):
+        return default
+    return max(minutes, 0.0)
+
+
+def _usage_poll_cadence(settings: dict) -> tuple[float, float]:
+    """The poll interval and jitter in seconds, guarded."""
+    interval = (_usage_poll_minutes(settings.get("interval_minutes", 60), 60.0) or 60.0) * 60.0
+    jitter = _usage_poll_minutes(settings.get("jitter_minutes", 5), 5.0) * 60.0
+    return interval, jitter
+
+
 def _maybe_fire_usage_poll(config: dict) -> None:
     """Read each configured provider's own usage figure, one deployment at a time.
 
     The switch is ``usage_poll`` (on by default, an interval of an hour with
     jitter, and a per-provider off). The lease means one worker polls even with
     several running; the per-provider backoff means a 401 is retried daily and a
-    429 or 5xx after the provider's own reset window.
+    429 or 5xx after the provider's own reset window. The claim is made inside
+    the spawned thread, so the caller (the worker timer) only spawns and returns.
     """
     cfg = config.get("usage_poll")
     if isinstance(cfg, dict) and cfg.get("enabled") is False:
         return
     settings = cfg if isinstance(cfg, dict) else {}
-    interval = float(settings.get("interval_minutes", 60) or 60) * 60.0
-    jitter = float(settings.get("jitter_minutes", 5) or 0) * 60.0
-
-    token = _claim_job("usage-poll")
-    if token is None:
-        return
+    interval, jitter = _usage_poll_cadence(settings)
 
     def _run() -> None:
+        token = _claim_job("usage-poll")
+        if token is None:
+            return
         try:
-            _poll_provider_usage(config, interval, jitter)
+            _poll_provider_usage(config, interval, jitter, token)
         except Exception as exc:  # noqa: BLE001 -- a poller must never raise
             logger.warning("[usage] provider poll failed: %s", type(exc).__name__)
         finally:
@@ -3910,7 +3933,8 @@ def _maybe_fire_usage_poll(config: dict) -> None:
     threading.Thread(target=_run, daemon=True, name="usage-poll").start()
 
 
-def _poll_provider_usage(config: dict, interval: float, jitter: float) -> None:
+def _poll_provider_usage(config: dict, interval: float, jitter: float,
+                         token: str | None = None) -> None:
     """One pass over the configured providers that have a reader."""
     from . import usage_readers
 
@@ -3933,9 +3957,12 @@ def _poll_provider_usage(config: dict, interval: float, jitter: float) -> None:
         due_at = float(state.get("due_at") or 0.0)
         if due_at > now:
             continue
+        if token and not backend.renew_lease("usage-poll", token, _JOB_TTLS["usage-poll"]):
+            return
         # Jitter is per provider, so a deployment with many does not ask them all
-        # in the same second.
-        delay = (interval + (hash(name) % int(jitter or 1))) if jitter else interval
+        # in the same second. max(1, ...) keeps a sub-second jitter from a config
+        # file from dividing by zero.
+        delay = (interval + (hash(name) % max(1, int(jitter)))) if jitter else interval
         out = usage_readers.fetch(config, name, usage_readers._key_for(config, name))
         status = out.get("status")
         _usage_reader_store(backend, name, {
@@ -4001,8 +4028,8 @@ def _maybe_fire_interval_probes(config_path: str | None = None) -> None:
     if free_tier.get("update_on_startup") and free_tier.get("cost_probe", {}).get("enabled"):
         _maybe_fire_cost_probe(config, free_tier, config_path)
 
-    # Provider usage readers — their own switch and cadence.
-    _maybe_fire_usage_poll(config)
+    # Provider usage readers run on their own 60 s worker cadence (see
+    # __main__._start_usage_timer), not on the request path.
 
     # PR creation interval — independent of startup flags.
     _maybe_fire_pr_if_due(config, config_path)

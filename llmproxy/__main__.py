@@ -286,6 +286,7 @@ def _prepare_billing_ledger() -> str | None:
 
 
 _USAGE_INTERVAL = 5.0
+_USAGE_POLL_INTERVAL = 60.0
 _USAGE_SHUTDOWN_TIMEOUT = 5.0
 
 
@@ -303,8 +304,21 @@ def _start_usage_timer():
             logging.getLogger("llmproxy").warning("Usage flush failed (%s)", type(exc).__name__)
 
     def run():
+        last_poll = 0.0
         while not stop.wait(_USAGE_INTERVAL):
             flush()
+            # The usage poll runs on this worker timer, independent of requests.
+            # _maybe_fire_usage_poll only spawns the poller, so the ledger flush
+            # above is never blocked by provider reads.
+            now = time.monotonic()
+            if now - last_poll >= _USAGE_POLL_INTERVAL:
+                last_poll = now
+                try:
+                    from .server import _maybe_fire_usage_poll
+                    _maybe_fire_usage_poll(load_config())
+                except Exception as exc:  # noqa: BLE001 -- a scheduler must never kill the timer
+                    logging.getLogger("llmproxy").warning(
+                        "Usage poll schedule failed (%s)", type(exc).__name__)
         if deadline is not None and time.monotonic() < deadline:
             flush(force=True)
 

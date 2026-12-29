@@ -3,8 +3,15 @@
 import threading
 from unittest.mock import Mock, call
 
+import pytest
+
 from llmproxy import __main__ as main
 from llmproxy import state
+
+
+@pytest.fixture(autouse=True)
+def disable_provider_poll(monkeypatch):
+    monkeypatch.setattr(main, "load_config", lambda: {"usage_poll": {"enabled": False}})
 
 
 def test_timer_recovers_and_drains_on_exit(monkeypatch):
