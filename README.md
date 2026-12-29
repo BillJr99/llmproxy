@@ -4943,6 +4943,8 @@ The wizard currently offers ready-made templates for these providers:
 **DropRouter, TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
 Select the provider in setup, or configure `api_key` with an environment reference such
 as `${DROPROUTER_API_KEY}`, `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
+If a model lists supported endpoints, the list must include `/v1/chat/completions`
+for the model to appear in these three catalogs.
 Use direct IDs from `/v1/models`; none of these providers join automatic routing, free pools,
 fallbacks or virtual models. A failed catalog lookup cannot enable a model.
 
