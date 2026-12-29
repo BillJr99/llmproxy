@@ -82,6 +82,12 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
+# Cap glibc malloc arenas at 2. With 64 gthreads the default arena count lets
+# freed per-request bytes sit in per-thread arenas instead of returning to the
+# OS — measured 2026-12-27: 43-88 MiB less RSS at 500 production-size calls,
+# no throughput change. See README "Statefulness".
+ENV MALLOC_ARENA_MAX=2
+
 WORKDIR /app
 
 # ── Network debugging tools ────────────────────────────────────────────────

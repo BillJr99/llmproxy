@@ -15,6 +15,9 @@ BASE_URLS = {
     "atlara": "https://api.atlara.ai/v1",
     "bambooed": "https://bambooed.ai/v1",
     "hopscotch": "https://api.hopscotchlabs.ai/v1",
+    "droprouter": "https://droprouter.com/v1",
+    "trustedrouter": "https://api.trustedrouter.com/v1",
+    "martllm": "https://api.martllm.com/v1",
     "lunomi": "https://api.lunomi.io/v1",
     KEY: "https://api.cheaperinference.com/v1",
 }
@@ -48,7 +51,7 @@ def test_cheaper_inference_is_never_free_even_when_the_id_says_so():
 def test_only_the_opt_in_templates_are_hidden_from_virtual_models():
     hidden = [t["key"] for t in providers.get_provider_templates()
               if t.get("expose_to_virtual_models") is False]
-    assert hidden == [KEY, "bambooed", "hopscotch"]
+    assert hidden == [KEY, "bambooed", "hopscotch", "droprouter", "trustedrouter", "martllm"]
 
 
 @pytest.mark.parametrize("matches", [True, False])
@@ -126,3 +129,87 @@ def test_shell_script_entry_is_opt_in(tmp_path):
     subprocess.run(["python3", "-I", str(helper), "merge", str(cfg), KEY, BASE_URLS[KEY]],
                    check=True, env=env, capture_output=True)
     _assert_opt_in(json.loads(cfg.read_text())["providers"][KEY])
+
+MART_IDS = ["deepseek/deepseek-v4-flash", "google/gemini-3.1-flash-lite", "z-ai/glm-5.3"]
+
+
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
+def test_direct_catalog_policy(monkeypatch, key):
+    entry = {"base_url": BASE_URLS[key], "api_key": "test-key"}
+    good = {"supported_parameters": ["tools"], "available": True, "supports_tools": True,
+            "trustedrouter": {"supports_chat": True}}
+    if key == "droprouter":
+        good = {"type": "chat", "status": "live", "capabilities": {
+            "endpoints": {"/v1/chat/completions": {"tools": True}}}}
+    expected = MART_IDS if key == "martllm" else ["vendor/chat"]
+    rows: list[dict] = [dict(good, id=uid) for uid in expected]
+    if key == "droprouter":
+        rows.extend([dict(good, id="offline", status="offline"), dict(good, id="audio", type="audio"),
+                     dict(good, id="missing", capabilities=None), dict(good, id="bad", capabilities={
+                         "endpoints": {"/v1/chat/completions": {"tools": False}}})])
+    elif key == "martllm":
+        rows.append(dict(good, id="other/chat"))
+    else:
+        rows.extend([dict(good, id="trustedrouter/auto"), dict(good, id="bad", trustedrouter=None)])
+
+    def discover(url, headers, timeout):
+        assert url == BASE_URLS[key] + "/models"
+        assert "Authorization" not in headers
+        resp = server.requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps({"data": rows}).encode()
+        return resp
+
+    monkeypatch.setattr(server.requests, "get", discover)
+    monkeypatch.setattr(server, "_model_route_cache", {})
+    cfg = {"providers": {key: entry}}
+    monkeypatch.setattr(server, "load_config", lambda: cfg)
+    assert not server._provider_exposes_to_virtual_models(entry)
+    assert not server._is_model_free(key, "model:free", cfg)
+    assert [m["_upstream_id"] for m in server._fetch_provider_models(key, entry, 5)] == expected
+    direct = f"{key}/{expected[0]}"
+    with server.app.test_request_context():
+        assert server._resolve_provider(direct)[:3] == (key, entry, expected[0])
+        assert not server._resolve_panel_list([direct], cfg)
+        rows[:] = [dict(good, id=expected[0], supported_parameters="tools"),
+                   dict(good, id=expected[0], trustedrouter={"supports_chat": 1}, available=False),
+                   dict(good, id=expected[0], trustedrouter={}, supports_tools=False)]
+        if key == "droprouter":
+            rows[:] = [dict(good, id=expected[0], capabilities={"endpoints": {"/v1/chat/completions": {"tools": 1}}})]
+        assert not server._fetch_provider_models(key, entry, 5)
+        error = server._resolve_provider(direct)[-1]
+        assert error is not None and error.status_code == 403
+        rows[:] = [dict(good, id=expected[0])]
+        entry["api_key"] = ""
+        error = server._resolve_provider(direct)[-1]
+        assert error is not None and error.status_code == 403
+
+
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
+def test_direct_templates_fail_closed(monkeypatch, key):
+    entry = json.loads((REPO / "config.example.json").read_text())["providers"][key]
+    assert entry["expose_to_virtual_models"] is _template(key)["expose_to_virtual_models"] is False
+    assert entry["model_filter"] == _template(key).get("example_model_filter") == (
+        MART_IDS if key == "martllm" else None
+    )
+    entry.update(api_key="test-key", model_filter=MART_IDS)
+
+    def unavailable(*args, **kwargs):
+        raise server.requests.ConnectionError("offline")
+
+    monkeypatch.setattr(server.requests, "get", unavailable)
+    models, reachable, error = server._fetch_provider_models_with_status(key, entry, 5)
+    assert not models and not reachable and error
+
+@pytest.mark.parametrize("key", ["droprouter", "trustedrouter", "martllm"])
+def test_direct_inference_omits_attribution(monkeypatch, key):
+    monkeypatch.setattr(server, "load_config", lambda: {})
+    entry = {"base_url": BASE_URLS[key], "api_key": "test-key"}
+    with server.app.test_request_context(headers={"HTTP-Referer": "client", "X-Title": "title"}):
+        url, headers, _ = server._build_upstream_request(
+            server.get_outbound(None), "chat/completions", BASE_URLS[key], entry, {},
+            stream=False, forwarded_headers=server._forwarded_client_headers(),
+        )
+    assert url == BASE_URLS[key] + "/chat/completions"
+    assert headers["Authorization"] == "Bearer test-key"
+    assert not {"HTTP-Referer", "X-Title"}.intersection(headers)

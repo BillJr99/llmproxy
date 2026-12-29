@@ -52,7 +52,9 @@ to the appropriate upstream base URL.
 """
 
 import contextlib
+import copy
 import datetime
+import gzip
 import hashlib
 import io
 import itertools
@@ -72,6 +74,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import cache
 
 import requests
 from flask import (
@@ -129,6 +132,8 @@ from .providers import (
     OVERLAY_REASONING_LEVELS,
     REASONING_LEVELS,
     capabilities_from_listing,
+    direct_catalog,
+    direct_catalog_allows,
     get_provider_free_info,
     is_local_native_model_id,
 )
@@ -197,6 +202,120 @@ if not request_logger.handlers:
     # body-carrying records even with log_level: DEBUG, since propagate is off
     # and this logger's own level would be the one that decides.
     request_logger.setLevel(logging.NOTSET)
+
+
+def _today_str() -> str:
+    """Local calendar day, the daily request file's name. Split out for tests."""
+    return datetime.date.today().isoformat()
+
+
+class _DailyRequestFileHandler(logging.Handler):
+    """Append request records to ``<dir>/requests-YYYY-MM-DD.log``.
+
+    One instance per process. Every worker opens its own file description
+    with O_APPEND, so several workers share one day file: positions never
+    interleave, only whole small writes can. The local date is checked on
+    every emit, so the first record after local midnight opens (creating with
+    mode 0600) the new day file. Files are never deleted or truncated here.
+    """
+
+    def __init__(self, log_dir: str) -> None:
+        super().__init__()
+        self._dir = log_dir
+        self._day: str | None = None
+        self._fh = None
+        self._lock = threading.Lock()
+        self.setFormatter(logging.Formatter("%(message)s"))
+
+    def _open_day(self, day: str) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:  # noqa: BLE001 -- closing a stale day file must not fail a request
+                pass
+            self._fh = None
+        fd = os.open(os.path.join(self._dir, f"requests-{day}.log"),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self._fh = os.fdopen(fd, "a", encoding="utf-8")
+        self._day = day
+
+    def emit(self, record: logging.LogRecord) -> None:
+        day = _today_str()
+        with self._lock:
+            if self._fh is None or day != self._day:
+                self._open_day(day)
+            self._fh.write(self.format(record) + "\n")
+            self._fh.flush()
+
+    def probe(self) -> None:
+        """Open (creating) today's file and close it without writing a record.
+
+        Fails loudly on a missing or unwritable directory, so attach time —
+        not the first real request — is where a bad server.log_dir surfaces.
+        """
+        with self._lock:
+            self._open_day(_today_str())
+            fh, self._fh = self._fh, None
+            self._day = None
+        fh.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except Exception:  # noqa: BLE001 -- see _open_day
+                    pass
+                self._fh = None
+                self._day = None
+        super().close()
+
+
+_UNSET: object = object()
+_request_file_dir: object = _UNSET
+_request_file_handler: _DailyRequestFileHandler | None = None
+_request_file_lock = threading.Lock()
+
+
+def validate_log_dir(server_cfg: dict) -> None:
+    """Refuse a bad request-log directory loudly at startup. See log_dir."""
+    want = server_cfg.get("log_dir")
+    if not want:
+        return
+    if not isinstance(want, str) or not os.path.isdir(want):
+        raise ValueError(f"server.log_dir is not a directory: {want!r}.")
+    if not os.access(want, os.W_OK):
+        raise ValueError(f"server.log_dir is not writable: {want!r}.")
+
+
+def _ensure_request_file_handler(server_cfg: dict) -> None:
+    """Attach (or move) the daily request file to ``server.log_dir``.
+
+    Called on every record: cheap pointer comparison in the steady state, and
+    it follows a config change without a restart. A bad directory is reported
+    once per change and leaves stdout logging untouched.
+    """
+    global _request_file_dir, _request_file_handler
+    # Locked: two first requests racing here used to attach two handlers,
+    # and every record was then written twice.
+    with _request_file_lock:
+        want = server_cfg.get("log_dir")
+        if want == _request_file_dir:
+            return
+        if _request_file_handler is not None:
+            request_logger.removeHandler(_request_file_handler)
+            _request_file_handler.close()
+            _request_file_handler = None
+        _request_file_dir = want
+        if not want:
+            return
+        try:
+            handler = _DailyRequestFileHandler(want)
+            handler.probe()
+            request_logger.addHandler(handler)
+            _request_file_handler = handler
+        except Exception as e:  # noqa: BLE001 -- file logging is best-effort beside stdout
+            print(f"[server:request-log] cannot write request records to {want!r}: {e}")
 
 
 class _StripApiPrefix:
@@ -395,6 +514,144 @@ _DEFAULT_MODELS_CACHE_TTL = 60
 # burst of requests arriving after expiry spawns at most one refresh thread.
 _models_refresh_lock = threading.Lock()
 _models_refresh_active = False
+
+# Serializes full route-cache rebuilds: one fetch round at a time, no matter
+# how many requests, warms and refreshes arrive together. Waiters re-check
+# under the lock and share the winner's result instead of refetching.
+# (Under gevent this lock is cooperative, so waiters park the greenlet
+# instead of freezing the worker.)
+_rebuild_lock = threading.Lock()
+# The flat model list of the last completed rebuild, the provider settings it
+# was built from, and when it finished. Lets only_if_empty callers return
+# without any fetch when the cache already covers their providers, and lets
+# a full-rebuild caller that queued behind another rebuild share the
+# winner's result instead of refetching every provider a second time.
+# Sharing needs the same provider NAMES and the same SETTINGS: an admin edit
+# of a base URL, key or filter keeps the names, and serving the previous
+# build's list would silently keep routing on the old config.
+_models_last_built: list[dict] = []
+_models_last_built_config: dict = {}
+_models_last_built_at: float = 0.0
+
+
+def _maybe_yield_to_hub(every_n: int = 256) -> None:
+    """Yield the event loop from inside long per-model CPU loops.
+
+    A no-op unless the worker runs patched (gevent): under gthread there is
+    nothing to yield to, and an unpatched import is just skipped. Every
+    ``every_n``-th call parks the loop once, so a /health check (or any
+    other greenlet) can run between chunks instead of waiting out the whole
+    multi-thousand-model pass. Walk ``_yielding`` for loops over routes.
+    """
+    _maybe_yield_to_hub.counter += 1
+    if _maybe_yield_to_hub.counter % every_n:
+        return
+    try:
+        from gevent import monkey
+
+        if _maybe_yield_to_hub.patched is None:
+            _maybe_yield_to_hub.patched = monkey.is_module_patched("threading")
+        if _maybe_yield_to_hub.patched:
+            import gevent
+
+            gevent.sleep(0)
+    except ImportError:
+        pass
+
+
+_maybe_yield_to_hub.counter = 0
+_maybe_yield_to_hub.patched = None
+
+
+def _yielding(items):
+    """Yield items, parking the event loop every few hundred of them.
+
+    Use it for every loop that walks all routes or all models: under gevent
+    it keeps a multi-thousand-iteration scan preemptible so /health (or any
+    other greenlet) answers between chunks; under gthread it is a pass-through
+    with negligible cost.
+    """
+    for item in items:
+        _maybe_yield_to_hub()
+        yield item
+
+# Rendered GET /v1/models bytes, rebuilt once for each change of the list.
+# Tuple is (cache_tuple, etag, plain_bytes, gzip_bytes), holding a strong ref
+# to the cache tuple so identity comparison is safe. Protected by
+# _models_rendered_lock. The plain bytes are exactly what jsonify produced
+# before this cache existed, so clients without Accept-Encoding: gzip see no
+# change; the ETag is over those plain bytes. No client-specific or key data
+# is in here — the list is the same for every caller.
+_models_rendered: tuple[tuple, str, bytes, bytes] | None = None
+_models_rendered_lock = threading.Lock()
+
+
+def _rendered_models_list(cache_tuple: tuple) -> tuple[str, bytes, bytes]:
+    """Return (etag, plain, gzip) for a _models_list_cache tuple.
+
+    Renders at most once per distinct list: repeated calls with the same cache
+    tuple object reuse the stored bytes, including the compressed form.
+    """
+    global _models_rendered
+    with _models_rendered_lock:
+        if _models_rendered is not None and _models_rendered[0] is cache_tuple:
+            return _models_rendered[1:]
+        data = cache_tuple[0]
+        plain = jsonify({"object": "list", "data": data}).get_data()
+        etag = f'"{hashlib.sha256(plain).hexdigest()}"'
+        gz = gzip.compress(plain)
+        _models_rendered = (cache_tuple, etag, plain, gz)
+        return etag, plain, gz
+
+
+def _client_accepts_gzip() -> bool:
+    """True when the request's Accept-Encoding names gzip with q > 0."""
+    header = request.headers.get("Accept-Encoding", "")
+    for part in header.split(","):
+        pieces = part.strip().split(";")
+        if pieces[0].strip().lower() != "gzip":
+            continue
+        for param in pieces[1:]:
+            name, _, value = param.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    if float(value) <= 0:
+                        return False
+                except ValueError:
+                    pass
+        return True
+    return False
+
+
+def _etag_matches(header_value: str, etag: str) -> bool:
+    """Weak comparison of an If-None-Match header against our ETag."""
+    if header_value.strip() == "*":
+        return True
+    want = etag.strip().removeprefix("W/").strip('"')
+    for part in header_value.split(","):
+        candidate = part.strip().removeprefix("W/").strip().strip('"')
+        if candidate == want:
+            return True
+    return False
+
+
+def _models_list_response(cache_tuple: tuple):
+    """Serve a cached model list with gzip, ETag and 304 handling."""
+    etag, plain, gz = _rendered_models_list(cache_tuple)
+    inm = request.headers.get("If-None-Match")
+    if inm and _etag_matches(inm, etag):
+        resp = make_response(b"", 304)
+    elif _client_accepts_gzip():
+        resp = make_response(gz)
+        resp.headers["Content-Type"] = "application/json"
+        resp.headers["Content-Encoding"] = "gzip"
+    else:
+        resp = make_response(plain)
+        resp.headers["Content-Type"] = "application/json"
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "private, max-age=300"
+    resp.headers["Vary"] = "Accept-Encoding"
+    return resp
 
 # ---------------------------------------------------------------------------
 # Per-model usage tracking (free-tier capacity-aware load balancing + accounting)
@@ -1556,12 +1813,17 @@ _response_cache_lock = threading.Lock()
 _DEFAULT_RESPONSE_CACHE_TTL = 120
 
 
-def _response_cache_key(endpoint: str, payload: dict, auth: str = "") -> str:
-    """Stable hash of the request, scoped by caller identity and excluding 'stream'."""
+def _response_cache_key(endpoint: str, payload: dict, auth: str = "", extra: str = "") -> str:
+    """Stable hash of the request, scoped by caller identity and excluding 'stream'.
+
+    ``extra`` scopes entries that render differently for identical payloads,
+    such as a Responses reply whose echoed ``store`` flag follows server policy.
+    """
     filtered = {k: v for k, v in payload.items() if k != "stream"}
     # The caller's payload is merged first: a client-supplied "_endpoint" or
     # "_auth" key must not be able to overwrite the real scope of the entry.
-    raw = json.dumps({**filtered, "_endpoint": endpoint, "_auth": auth}, sort_keys=True, ensure_ascii=False)
+    raw = json.dumps({**filtered, "_endpoint": endpoint, "_auth": auth, "_extra": extra},
+                     sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -2018,6 +2280,7 @@ def _emit_request_record(
 ) -> None:
     """Write one JSON record for a completed request. Never raises."""
     try:
+        _ensure_request_file_handler(load_config().get("server", {}))
         record: dict = {
             "object": "request.record",
             "id": request_id,
@@ -2223,6 +2486,9 @@ def _build_upstream_request(outbound, endpoint, base_url, provider_cfg, payload,
     the buffered path, the streaming path and the cycling loop. See
     ``llmproxy/caching.py`` for what is added per provider.
     """
+    if direct_catalog(base_url):
+        forwarded_headers = {k: v for k, v in forwarded_headers.items()
+                             if k.lower() not in {"http-referer", "x-title"}}
     url, headers, body = outbound.build_request(
         endpoint, base_url, provider_cfg, payload,
         stream=stream, forwarded_headers=forwarded_headers,
@@ -2705,7 +2971,13 @@ def _fetch_provider_models_with_status(
     headers = {"Content-Type": "application/json",
                "User-Agent": _configured_user_agent()}
     api_key = provider_api_key(provider_cfg)
-    if str(provider_cfg.get("protocol") or "").lower() == "anthropic":
+    catalog = direct_catalog(base_url)
+    if catalog:
+        if not api_key.strip() or api_key.strip() == "...":
+            return [], False, "API key not configured"
+        # These catalogs are public. Never send the inference key to discovery.
+        url, id_field = f"{base_url}/models", "id"
+    elif str(provider_cfg.get("protocol") or "").lower() == "anthropic":
         # Anthropic's GET /v1/models answers 401 to a Bearer API key; it takes
         # the same x-api-key + anthropic-version pair as /v1/messages. Its
         # {"data": [{"id": ...}]} body is already the OpenAI shape, but it pages
@@ -2731,7 +3003,11 @@ def _fetch_provider_models_with_status(
         #   - Aion Labs: {"models": [...]}
         #   - Together, GitHub catalog, and others return a bare JSON array: [...]
         raw_models: list[dict]
-        if isinstance(data, list):
+        if catalog:
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ValueError("expected a public data array")
+            raw_models = data["data"]
+        elif isinstance(data, list):
             raw_models = data
         elif isinstance(data, dict):
             # Pick the first key that is actually present rather than the first
@@ -2766,7 +3042,7 @@ def _fetch_provider_models_with_status(
         reachable = False
         fetch_error = f"{type(e).__name__}: {e}"
         model_filter = provider_cfg.get("model_filter")
-        if not model_filter:
+        if catalog or not model_filter:
             return [], reachable, fetch_error
         logger.info(
             "[server:_fetch_provider_models] provider=%s: /models unavailable; "
@@ -2783,6 +3059,8 @@ def _fetch_provider_models_with_status(
         # fetch's try/except, so an unguarded .get()/.lower() here escapes.
         if not isinstance(model, dict):
             logger.info("  skipping non-object model entry from %s", provider_name)
+            continue
+        if catalog and not direct_catalog_allows(catalog, model):
             continue
         upstream_id = model.get(id_field, "")
         if not isinstance(upstream_id, str):
@@ -2908,113 +3186,139 @@ def _rebuild_route_cache(providers_cfg: dict, timeout: int,
     direct seed) may have populated the cache meanwhile. Clobbering it then would
     wipe live routing data; the warm should defer to whoever populated it first.
     The flat model list is still returned either way.
+
+    When the cache already covers these providers with the same settings, there
+    is no fetch at all: the last built list is returned. And concurrent
+    callers share one rebuild under ``_rebuild_lock`` instead of each fetching
+    every provider.
     """
+    global _models_last_built, _models_last_built_config, _models_last_built_at
     if not providers_cfg:
         with _model_route_cache_lock:
             _model_route_cache.clear()
         return []
 
-    all_models: list[dict] = []
-    # Announce the sweep BEFORE it runs, not only when it finishes. A rebuild
-    # fans out to every provider's /models and can take seconds; logged only on
-    # completion, a slow one is indistinguishable from a hang, and the request
-    # waiting on it shows nothing between its arrival line and its first
-    # candidate. One line here is the difference between "it is working" and an
-    # hour of guessing.
-    _rebuild_started = time.monotonic()
-    logger.info(
-        "[server:_rebuild_route_cache] fetching listings from %d provider(s)…",
-        len(providers_cfg),
-    )
+    # Deep copies both ways: _build_models_list rewrites ids/names in place,
+    # so sharing the stored dicts would corrupt the next warm hit (suffixes
+    # appended twice, display-form ids re-looked-up).
+    if only_if_empty:
+        with _model_route_cache_lock:
+            if _model_route_cache and providers_cfg == _models_last_built_config:
+                return copy.deepcopy(_models_last_built)
 
-    with ThreadPoolExecutor(max_workers=min(len(providers_cfg), 10)) as executor:
-        futures = {}
-        for name, cfg in providers_cfg.items():
-            if name in RESERVED_PROVIDER_NAMES:
+    wait_started = time.monotonic()
+    with _rebuild_lock:
+        with _model_route_cache_lock:
+            if _model_route_cache and providers_cfg == _models_last_built_config and (
+                only_if_empty or _models_last_built_at >= wait_started
+            ):
+                return copy.deepcopy(_models_last_built)
+
+        all_models: list[dict] = []
+        # Announce the sweep BEFORE it runs, not only when it finishes. A rebuild
+        # fans out to every provider's /models and can take seconds; logged only on
+        # completion, a slow one is indistinguishable from a hang, and the request
+        # waiting on it shows nothing between its arrival line and its first
+        # candidate. One line here is the difference between "it is working" and an
+        # hour of guessing.
+        _rebuild_started = time.monotonic()
+        logger.info(
+            "[server:_rebuild_route_cache] fetching listings from %d provider(s)…",
+            len(providers_cfg),
+        )
+
+        with ThreadPoolExecutor(max_workers=min(len(providers_cfg), 10)) as executor:
+            futures = {}
+            for name, cfg in providers_cfg.items():
+                if name in RESERVED_PROVIDER_NAMES:
+                    logger.error(
+                        "[server:_rebuild_route_cache] Provider name %r is reserved; "
+                        "skipping it to avoid virtual-model namespace collision. "
+                        "Rename it in your config.",
+                        name,
+                    )
+                    continue
+                futures[executor.submit(_fetch_provider_models, name, cfg, timeout)] = name
+            if not futures and providers_cfg:
                 logger.error(
-                    "[server:_rebuild_route_cache] Provider name %r is reserved; "
-                    "skipping it to avoid virtual-model namespace collision. "
-                    "Rename it in your config.",
-                    name,
+                    "[server:_rebuild_route_cache] All configured provider names are reserved "
+                    "(%s); no real providers will be queried.",
+                    ", ".join(repr(n) for n in providers_cfg),
                 )
-                continue
-            futures[executor.submit(_fetch_provider_models, name, cfg, timeout)] = name
-        if not futures and providers_cfg:
-            logger.error(
-                "[server:_rebuild_route_cache] All configured provider names are reserved "
-                "(%s); no real providers will be queried.",
-                ", ".join(repr(n) for n in providers_cfg),
-            )
-        for future in as_completed(futures):
-            try:
-                all_models.extend(future.result())
-            except Exception as e:
-                provider_name = futures[future]
-                logger.warning(
-                    "[server:_rebuild_route_cache] Unexpected error from provider %s: %s",
-                    provider_name, e,
+            for future in as_completed(futures):
+                try:
+                    all_models.extend(future.result())
+                except Exception as e:
+                    provider_name = futures[future]
+                    logger.warning(
+                        "[server:_rebuild_route_cache] Unexpected error from provider %s: %s",
+                        provider_name, e,
+                    )
+
+        new_cache: dict[str, tuple[str, str]] = {}
+        new_context: dict[str, int] = {}
+        new_caps: dict[str, set[str]] = {}
+        for m in all_models:
+            _maybe_yield_to_hub()
+            route = m.pop("_route", None)
+            window = _coerce_context_length(m.get("context_length"))
+            caps = capabilities_from_listing(m)
+            if route:
+                # Dual-key on both the canonical "provider__model" id and the advertised
+                # "provider/model" form so an inbound id in either form resolves to the
+                # exact upstream losslessly (no string-level reverse needed on the hot path).
+                new_cache[m["id"]] = route
+                new_cache[_display_id(m["id"])] = route
+                if window is not None:
+                    new_context[f"{route[0]}/{route[1]}".lower()] = window
+                if caps:
+                    new_caps[f"{route[0]}/{route[1]}".lower()] = caps
+
+        new_inferred = _infer_sibling_context(set(new_cache.values()), new_context)
+
+        with _model_route_cache_lock:
+            if only_if_empty and _model_route_cache:
+                logger.info(
+                    "[server:_rebuild_route_cache] cache populated concurrently "
+                    "(%d entries); keeping it, discarding warm result.",
+                    len(_model_route_cache),
                 )
+                return all_models
+            old_routes = set(_model_route_cache.values())
+            _model_route_cache.clear()
+            _model_route_cache.update(new_cache)
+            _models_last_built = copy.deepcopy(all_models)
+            _models_last_built_config = copy.deepcopy(providers_cfg)
+            _models_last_built_at = time.monotonic()
+            # Includes the startup warm (old_routes empty): the persisted tier may
+            # predate this process, and _flagship_refresh_due floors the cost.
+            if set(new_cache.values()) - old_routes:
+                global _flagship_new_routes_pending
+                _flagship_new_routes_pending = True
+            # Swapped inside the same acquisition as the route cache: a reader must
+            # never see routes from one rebuild and context from another.
+            _model_context_cache.clear()
+            _model_context_cache.update(new_context)
+            global _model_context_inferred
+            _model_context_inferred = new_inferred
+            _model_capability_cache.clear()
+            _model_capability_cache.update(new_caps)
+        # The listing layer is built from the capability snapshot just swapped, so
+        # every memoized merge is now stale. Outside the lock: the bump takes a
+        # different one and nothing here needs them held together.
+        _bump_routing_generation()
 
-    new_cache: dict[str, tuple[str, str]] = {}
-    new_context: dict[str, int] = {}
-    new_caps: dict[str, set[str]] = {}
-    for m in all_models:
-        route = m.pop("_route", None)
-        window = _coerce_context_length(m.get("context_length"))
-        caps = capabilities_from_listing(m)
-        if route:
-            # Dual-key on both the canonical "provider__model" id and the advertised
-            # "provider/model" form so an inbound id in either form resolves to the
-            # exact upstream losslessly (no string-level reverse needed on the hot path).
-            new_cache[m["id"]] = route
-            new_cache[_display_id(m["id"])] = route
-            if window is not None:
-                new_context[f"{route[0]}/{route[1]}".lower()] = window
-            if caps:
-                new_caps[f"{route[0]}/{route[1]}".lower()] = caps
-
-    new_inferred = _infer_sibling_context(set(new_cache.values()), new_context)
-
-    with _model_route_cache_lock:
-        if only_if_empty and _model_route_cache:
-            logger.info(
-                "[server:_rebuild_route_cache] cache populated concurrently "
-                "(%d entries); keeping it, discarding warm result.",
-                len(_model_route_cache),
-            )
-            return all_models
-        old_routes = set(_model_route_cache.values())
-        _model_route_cache.clear()
-        _model_route_cache.update(new_cache)
-        # Includes the startup warm (old_routes empty): the persisted tier may
-        # predate this process, and _flagship_refresh_due floors the cost.
-        if set(new_cache.values()) - old_routes:
-            global _flagship_new_routes_pending
-            _flagship_new_routes_pending = True
-        # Swapped inside the same acquisition as the route cache: a reader must
-        # never see routes from one rebuild and context from another.
-        _model_context_cache.clear()
-        _model_context_cache.update(new_context)
-        global _model_context_inferred
-        _model_context_inferred = new_inferred
-        _model_capability_cache.clear()
-        _model_capability_cache.update(new_caps)
-    # The listing layer is built from the capability snapshot just swapped, so
-    # every memoized merge is now stale. Outside the lock: the bump takes a
-    # different one and nothing here needs them held together.
-    _bump_routing_generation()
-
-    logger.info(
-        # Report MODELS, not cache entries. The cache is dual-keyed, so
-        # len(new_cache) is twice the model count while len(new_context) is not
-        # — printed side by side they read as though at most half the models
-        # have a known context window.
-        "[server:_rebuild_route_cache] %d model(s) (%d with a known context window, "
-        "%d more inferred from other providers) in %.1fs",
-        len(set(new_cache.values())), len(new_context), len(new_inferred),
-        time.monotonic() - _rebuild_started,
-    )
-    return all_models
+        logger.info(
+            # Report MODELS, not cache entries. The cache is dual-keyed, so
+            # len(new_cache) is twice the model count while len(new_context) is not
+            # — printed side by side they read as though at most half the models
+            # have a known context window.
+            "[server:_rebuild_route_cache] %d model(s) (%d with a known context window, "
+            "%d more inferred from other providers) in %.1fs",
+            len(set(new_cache.values())), len(new_context), len(new_inferred),
+            time.monotonic() - _rebuild_started,
+        )
+        return all_models
 
 
 def _infer_sibling_context(
@@ -3043,7 +3347,7 @@ def _infer_sibling_context(
     from .flagship import normalize_model_id
 
     by_family: dict[str, Counter] = {}
-    for qualified, window in known.items():
+    for qualified, window in _yielding(known.items()):
         _pn, _sep, upstream = qualified.partition("/")
         key = normalize_model_id(upstream)
         if key:
@@ -3051,7 +3355,7 @@ def _infer_sibling_context(
     out: dict[str, int] = {}
     if not by_family:
         return out
-    for provider_name, upstream in routes:
+    for provider_name, upstream in _yielding(routes):
         qualified = f"{provider_name}/{upstream}".lower()
         if qualified in known:
             continue
@@ -3140,6 +3444,9 @@ def _get_distinct_routes() -> list[tuple[str, str]]:
     this instead. First-seen order is preserved, which is canonical-id insertion
     order, so the sequence every downstream ordering pass builds on is exactly
     what it was minus the duplicate.
+
+    Callers walking the whole route set under gevent should iterate it via
+    ``_yielding(...)`` so a multi-thousand-route scan stays preemptible.
     """
     return list(dict.fromkeys(_get_route_cache_snapshot().values()))
 
@@ -4009,7 +4316,7 @@ def _recompute_flagship_members(config: dict, config_path: str | None) -> dict |
     ctx_snapshot = _get_model_context_snapshot()
 
     candidates: list[Candidate] = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         provider_cfg = get_provider(config, provider_name)
         if not provider_cfg or not _provider_exposes_to_virtual_models(provider_cfg):
             continue
@@ -4307,7 +4614,7 @@ def _recompute_routing_metadata(config: dict, config_path: str | None) -> dict |
     # with no capability data is exactly the one that needs a tier inferred.
     routes: list[tuple[str, str]] = []
     try:
-        for provider_name, upstream_id in _get_distinct_routes():
+        for provider_name, upstream_id in _yielding(_get_distinct_routes()):
             routes.append((provider_name, upstream_id))
             _observe(upstream_id, set())
     except Exception as exc:  # noqa: BLE001
@@ -4996,7 +5303,7 @@ def _promote_sidecar_to_providers(
         report["total"] += 1
 
     changed = False
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         if provider_name not in known:
             if provider_name not in report["skipped_providers"]:
                 report["skipped_providers"].append(provider_name)
@@ -5486,12 +5793,16 @@ def list_models() -> Response:
                 _spawn_models_list_refresh()
             elif age < models_ttl:
                 logger.info("  [models cache] HIT (%.0fs old)", age)
-                return jsonify({"object": "list", "data": cached_data})
+                return _models_list_response(cached)
             logger.info("  [models cache] STALE (%.0fs old) — serving stale, refreshing", age)
             _spawn_models_list_refresh()
-            return jsonify({"object": "list", "data": cached_data})
+            return _models_list_response(cached)
 
     full_list = _build_models_list(providers, config, timeout, models_ttl)
+    with _models_list_cache_lock:
+        built = _models_list_cache
+    if built is not None and built[0] is full_list:
+        return _models_list_response(built)
     return jsonify({"object": "list", "data": full_list})
 
 
@@ -5725,6 +6036,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
     # and with OpenRouter-style supported_parameters so clients can classify them.
     cap_map = _model_capabilities(config)
     for model in all_models:
+        _maybe_yield_to_hub()
         route = snapshot.get(model["id"])
         if not route:
             continue
@@ -5776,6 +6088,7 @@ def _build_models_list(providers: dict, config: dict, timeout: int, models_ttl: 
     # Internal state (route cache, frozensets) stays canonical; only the
     # outbound `id` and `name` fields are rewritten here.
     for model in full_list:
+        _maybe_yield_to_hub()
         _advertise_model_context(model)
         if _is_virtual_model(model["id"]):
             model["name"] = _virtual_display_name(model["id"])
@@ -6731,13 +7044,35 @@ _CAPABILITIES: dict[str, tuple] = {
 }
 
 
+# Normalized maps derived from the merged routing config. The merge itself
+# is cached, so the same merged object means the same inputs: keying on its
+# identity shares one normalization across every virtual-model scan of a big
+# listing instead of re-lowercasing thousands of entries per scan.
+_norm_maps_cache: dict[str, dict] = {}
+
+
+def _normalized_from_merged(kind: str, config: dict, build) -> dict:
+    """Build (or reuse) a map derived from the merged routing config."""
+    merged = _merged_routing_config(config)
+    slot = _norm_maps_cache.get(kind)
+    if slot is not None and slot.get("ref") is merged:
+        return slot["value"]
+    value = build(merged)
+    _norm_maps_cache[kind] = {"ref": merged, "value": value}
+    return value
+
+
 def _model_capabilities(config: dict) -> dict[str, set[str]]:
     """Return config['model_capabilities'] as a lowercased map key -> set of caps.
 
     Defensive against user-edited config: missing/None/non-dict → {}, and any
     malformed entry is logged once and skipped rather than raising.
     """
-    raw = _merged_routing_config(config).get("model_capabilities")
+    return _normalized_from_merged("capabilities", config, _build_capability_map)
+
+
+def _build_capability_map(merged: dict) -> dict[str, set[str]]:
+    raw = merged.get("model_capabilities")
     if not isinstance(raw, dict):
         if raw is not None:
             logger.warning(
@@ -6757,12 +7092,16 @@ def _model_capabilities(config: dict) -> dict[str, set[str]]:
     return result
 
 
+@cache
 def _model_fact_keys(provider_name: str, upstream_id: str) -> tuple[str, ...]:
     """The id forms a per-model fact may be filed under, most specific first.
 
     Qualified and bare are how an override or a provider listing keys things;
     normalized is how the LEARNED layer keys what belongs to the weights rather
     than to one provider, so a single entry answers for every spelling.
+
+    Pure in its arguments; a listing build re-derives the same few thousand
+    key tuples tens of thousands of times, so they are shared process-wide.
     """
     forms = [f"{provider_name}/{upstream_id}".lower(), upstream_id.lower()]
     try:
@@ -11173,9 +11512,31 @@ def _capacity_ordered_candidates(
     return result
 
 
+@cache
+def _exposes_to_virtual_models_cached(base_url_raw, expose_flag) -> bool:
+    """Share one answer per distinct (raw base_url, expose flag) pair.
+
+    A listing build asks this per route (tens of thousands of times) for a
+    few dozen providers. Pure in its arguments within a process lifetime
+    (environment refs resolve from fixed process env), like the helpers
+    beneath it.
+    """
+    if expose_flag is False:
+        return False
+    return not direct_catalog(provider_base_url(
+        {"base_url": base_url_raw} if base_url_raw is not None else {}))
+
+
 def _provider_exposes_to_virtual_models(provider_cfg: dict) -> bool:
-    """Return False only when the provider explicitly opts out via expose_to_virtual_models: false."""
-    return provider_cfg.get("expose_to_virtual_models", True) is not False
+    """Direct-only catalogs never participate, even in hand-written configs."""
+    try:
+        return _exposes_to_virtual_models_cached(
+            provider_cfg.get("base_url"),
+            provider_cfg.get("expose_to_virtual_models", True),
+        )
+    except TypeError:  # unhashable config values: answer without sharing
+        return (provider_cfg.get("expose_to_virtual_models", True) is not False
+                and not direct_catalog(provider_base_url(provider_cfg)))
 
 
 def _allow_implicit_paid(config: dict) -> bool:
@@ -12030,6 +12391,9 @@ def _free_excluded_providers(config: dict) -> set[str]:
     # The other catalogs have no verified free API. Conditional tiers require the
     # operator to opt in for this deployment before a free pool can use them.
     excluded.update({"bambooed", "cheaper-inference", "llm7", "longcat", "mistral", "pollinations"})
+    excluded.update({"droprouter", "trustedrouter", "martllm"})
+    excluded.update(name.lower() for name, cfg in config.get("providers", {}).items()
+                    if isinstance(cfg, dict) and direct_catalog(provider_base_url(cfg)))
     if (get_provider(config, "sambanova") or {}).get("free_tier_enabled") is not True:
         excluded.add("sambanova")
     return excluded
@@ -12139,7 +12503,7 @@ def _get_free_model_candidates() -> list[tuple[str, dict, str]]:
     provider_scoped = _provider_scoped_ids(config)
     paid_providers = _free_excluded_providers(config)
     candidates = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         provider_cfg = get_provider(config, provider_name)
         if not provider_cfg:
             continue
@@ -12222,7 +12586,7 @@ def _get_local_model_candidates() -> list[tuple[str, dict, str]]:
     """(provider_name, provider_cfg, upstream_model) for every model whose provider base_url is localhost."""
     config = load_config()
     candidates = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         provider_cfg = get_provider(config, provider_name)
         if not provider_cfg:
             continue
@@ -12237,7 +12601,11 @@ def _get_local_model_candidates() -> list[tuple[str, dict, str]]:
 
 def _get_model_reasoning(config: dict) -> dict[str, str]:
     """Return the model_reasoning map from config, with keys and values lowercased."""
-    raw = _merged_routing_config(config).get("model_reasoning")
+    return _normalized_from_merged("reasoning", config, _build_reasoning_map)
+
+
+def _build_reasoning_map(merged: dict) -> dict[str, str]:
+    raw = merged.get("model_reasoning")
     if not isinstance(raw, dict):
         if raw is not None:
             logger.warning(
@@ -12432,7 +12800,7 @@ def _apply_pin_percentiles(scores: dict[str, float],
     known: set[str] = set()
     by_upstream: dict[str, set[str]] = {}
     try:
-        for provider_name, upstream_id in _get_distinct_routes():
+        for provider_name, upstream_id in _yielding(_get_distinct_routes()):
             qualified = f"{provider_name}/{upstream_id}".lower()
             known.add(qualified)
             by_upstream.setdefault(upstream_id.lower(), set()).add(qualified)
@@ -12484,7 +12852,7 @@ def _get_reasoning_model_candidates(level: str) -> list[tuple[str, dict, str]]:
     flagship = _get_flagship_models(config) if overlay else set()
     reasoning = {} if overlay else _get_model_reasoning(config)
     candidates = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         qualified = f"{provider_name}/{upstream_id}".lower()
         if overlay:
             matched = qualified in flagship or upstream_id.lower() in flagship
@@ -12520,7 +12888,7 @@ def _get_capability_model_candidates(cap: str) -> list[tuple[str, dict, str]]:
     config = load_config()
     cap_map = _model_capabilities(config)
     candidates = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         if _model_has_capability(provider_name, upstream_id, cap, cap_map):
             provider_cfg = get_provider(config, provider_name)
             if not provider_cfg:
@@ -12559,7 +12927,7 @@ def _get_loadbalanced_candidates() -> list[tuple[str, dict, str]]:
     """
     config = load_config()
     candidates = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         provider_cfg = get_provider(config, provider_name)
         if not provider_cfg:
             continue
@@ -12607,7 +12975,7 @@ def _provider_free_headroom(provider_name: str, provider_cfg: dict) -> bool:
     if allowance is None:
         return False
     used_min = used_day = used_tok_min = used_tok_day = 0
-    for pn, upstream_id in _get_distinct_routes():
+    for pn, upstream_id in _yielding(_get_distinct_routes()):
         if pn != provider_name:
             continue
         key = f"{pn}/{upstream_id}".lower()
@@ -12842,7 +13210,7 @@ def _get_provider_virtual_candidates(provider_name: str, dimension: str) -> list
             return []
         return [
             (provider_name, provider_cfg, upstream_id)
-            for pn, upstream_id in _get_distinct_routes()
+            for pn, upstream_id in _yielding(_get_distinct_routes())
             if pn == provider_name
         ]
     if dimension == "free":
@@ -13043,6 +13411,20 @@ def _resolve_provider(model_full: str) -> tuple[str | None, dict | None, str | N
             code="model_not_allowed",
         )
 
+    if direct_catalog(provider_base_url(provider_cfg)):
+        # Cold direct IDs normally bypass discovery. Require the same positive
+        # catalog evidence as /v1/models before permitting paid inference.
+        key = provider_api_key(provider_cfg).strip()
+        allowed = bool(key and key != "...")
+        if allowed and not cached_route:
+            timeout = config.get("server", {}).get("request_timeout", 120)
+            allowed = any(m["_upstream_id"] == upstream_model for m in
+                          _fetch_provider_models(provider_name, provider_cfg, timeout))
+        if not allowed:
+            return None, None, None, _error(
+                "Direct model requires a configured key and an eligible catalog entry.",
+                status=403, code="model_not_allowed",
+            )
     return provider_name, provider_cfg, upstream_model, None
 
 
@@ -13166,7 +13548,7 @@ def _get_all_model_candidates() -> list[tuple[str, dict, str]]:
     draws from (subject to the allow_paid filter applied by the caller)."""
     config = load_config()
     out: list[tuple[str, dict, str]] = []
-    for provider_name, upstream_id in _get_distinct_routes():
+    for provider_name, upstream_id in _yielding(_get_distinct_routes()):
         provider_cfg = get_provider(config, provider_name)
         if not provider_cfg:
             continue
@@ -13189,7 +13571,7 @@ def _resolve_panel_list(panel_ids: list, config: dict) -> list[tuple[str, dict, 
         if not isinstance(mid, str):
             continue
         pn, pc, uid, err = _resolve_provider(mid)
-        if err is not None or pc is None:
+        if err is not None or pc is None or direct_catalog(provider_base_url(pc)):
             logger.warning("[fusion] panel entry %r could not be resolved; skipping.", mid)
             continue
         key = f"{pn}/{uid}"
@@ -13327,7 +13709,7 @@ def _rank_aux_models(
 
     if explicit:
         pn, pc, uid, err = _resolve_provider(explicit)
-        if err is None and pc is not None:
+        if err is None and pc is not None and not direct_catalog(provider_base_url(pc)):
             _add((pn, pc, uid))
         else:
             logger.warning("[fusion] configured model %r unresolved; auto-picking.", explicit)
@@ -13710,14 +14092,30 @@ def _proxy_endpoint(
         payload = inbound_adapter.to_canonical_request(raw_body)
     except UnknownPreviousResponse as e:
         # A Responses client referenced a conversation this process does not
-        # hold (different worker, or a restart since). Answering anyway would
-        # silently drop the whole prior transcript and return a confident, wrong
-        # reply, so say so instead and let the client resend its history.
+        # hold (never stored, expired, evicted, a different worker, or a restart
+        # since). Answering anyway would silently drop the whole prior
+        # transcript and return a confident, wrong reply, so say so instead and
+        # let the client resend its history. omp falls back to its full context
+        # on exactly this shape: 400, invalid_request_error, and the id named.
         return _error(
-            f"Unknown previous_response_id '{e}'. llmproxy stores conversation "
-            "state in memory only, so it does not survive a restart and is not "
-            "shared between workers; resend the conversation in 'input'.",
+            f"Unknown previous_response_id '{e}'. llmproxy keeps no conversation "
+            "by default (server.store_responses is off); kept ones expire after "
+            "2 h unused and are evicted oldest-first past the caps. Resend the "
+            "conversation in 'input', or turn storing on for this client.",
             status=400, code="invalid_request_error",
+        )
+    responses_store: bool | None = None
+    if inbound == "responses":
+        # The adapter recorded what the request asked for; the server policy
+        # decides what really happens. Recompute now, before routing renders
+        # and remembers anything.
+        from .dialects.responses import apply_store_policy
+
+        server_cfg = load_config().get("server", {})
+        responses_store = apply_store_policy(
+            server_cfg if isinstance(server_cfg, dict) else {},
+            raw_body.get("store"),
+            request.headers.get("User-Agent"),
         )
 
     # Dialects that carry the model id / stream flag outside the JSON body
@@ -13784,7 +14182,10 @@ def _proxy_endpoint(
     if not is_streaming and not _is_virtual_model(model_full):
         cache_ttl: int = server_cfg.get("response_cache_ttl", _DEFAULT_RESPONSE_CACHE_TTL)
         if cache_ttl > 0:
-            cache_key = _response_cache_key(endpoint, payload, request.headers.get("Authorization", ""))
+            cache_key = _response_cache_key(
+                endpoint, payload, request.headers.get("Authorization", ""),
+                extra=f"store={responses_store}" if responses_store is not None else "",
+            )
             cached = _response_cache_get(cache_key, cache_ttl)
             if cached:
                 content, status, ct, cached_model = cached
@@ -14959,7 +15360,7 @@ def list_providers() -> Response:
 
     config = load_config()
     route_counts: dict[str, int] = {}
-    for provider_name, _upstream in _get_distinct_routes():
+    for provider_name, _upstream in _yielding(_get_distinct_routes()):
         route_counts[provider_name] = route_counts.get(provider_name, 0) + 1
 
     providers = [
@@ -15141,6 +15542,8 @@ def passthrough(subpath: str) -> Response:
             provider_cfg = get_provider(config, provider_name)
             if not provider_cfg:
                 return _error(f"Unknown provider '{provider_name}'.", status=404)
+            if direct_catalog(provider_base_url(provider_cfg)):
+                return _error("An explicit eligible model is required.", status=403)
             upstream_payload = payload
         else:
             return _error(
@@ -15195,6 +15598,8 @@ def passthrough(subpath: str) -> Response:
             return _error(f"Unknown provider '{provider_name}'.", status=404)
 
         base_url = provider_base_url(provider_cfg)
+        if direct_catalog(base_url):
+            return _error("An explicit eligible model is required.", status=403)
         url = f"{base_url}/{subpath}"
         api_key = provider_api_key(provider_cfg)
         # Passthrough, so the client's own forwarded headers apply here too --

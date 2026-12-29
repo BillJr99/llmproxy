@@ -22,6 +22,7 @@ from .config import (
     is_local_provider,
     is_local_url,
     load_config,
+    provider_base_url,
     save_config,
 )
 from .providers import (
@@ -31,6 +32,7 @@ from .providers import (
     VALID_REASONING_LEVELS as _VALID_REASONING_LEVELS,
 )
 from .providers import (
+    direct_catalog,
     get_provider_free_info,
     get_provider_templates,
     is_local_native_model_id,
@@ -671,6 +673,9 @@ def _fetch_provider_models_direct(providers: dict) -> list[tuple[str, str]]:
     """
     results: list[tuple[str, str]] = []
     for provider_name, provider_cfg in providers.items():
+        # The routing metadata picker must not offer paid direct-only models.
+        if direct_catalog(provider_base_url(provider_cfg)):
+            continue
         base_url = provider_cfg.get("base_url", "").rstrip("/")
         api_key = provider_cfg.get("api_key", "")
         model_filter = provider_cfg.get("model_filter")

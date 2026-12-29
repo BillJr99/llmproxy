@@ -125,6 +125,17 @@ they all resolve identically:
 So nothing pinned in an existing client config breaks: a request for
 `openrouter/gpt-4o` resolves exactly like the advertised `openrouter__gpt-4o`.
 
+#### Caching the listing
+
+The listing is the same for every caller, so it is rendered once per change
+of the list — plain and gzipped — and reused for every request. A client that
+sends `Accept-Encoding: gzip` gets the gzipped bytes; anyone else gets exactly
+the bytes an uncompressed response always carried. Every listing response
+carries an `ETag` over the content plus `Cache-Control: private, max-age=300`
+and `Vary: Accept-Encoding`. A client holding a listing revalidates with
+`If-None-Match`; when nothing changed it gets `304` with no body. A changed
+list renders new bytes and a new ETag, so a stale copy never revalidates.
+
 #### Classification fields in the model object
 
 Beyond the OpenAI-standard `id` / `object` / `owned_by` / `created`, each entry in
@@ -1208,19 +1219,40 @@ by OpenAI's own infrastructure, and nothing behind llmproxy could execute them, 
 passing them through would advertise a capability no upstream in the pool has.
 
 **Statefulness.** `store` and `previous_response_id` work against a bounded
-**in-process** conversation store, and the limits are worth knowing before you rely on
+conversation store, and the limits are worth knowing before you rely on
 them: nothing is written to disk, so a restart drops every stored conversation.
 With [`server.workers > 1`](#workers) the store is shared between workers, so a
 conversation saved by one is found by another; it used to be per process, which
 made `previous_response_id` fail with a **400** for roughly (N−1)/N of requests.
-At most 256 conversations are kept, evicted oldest-first. `store: false` opts
-out.
+
+The store is **off by default** (`server.store_responses: false`): nothing is
+kept, even for a request that says `store: true` — except for clients named in
+`server.store_responses_for` (matched against the start of the `User-Agent`
+before `/`, case-insensitive). Turn `server.store_responses` on to keep
+transcripts for requests that ask or say nothing; `store: false` always opts
+out, and the reply echoes `store` as what really happened. Three caps are
+enforced on every save, oldest-first by last use: at most 256 conversations, at
+most `server.store_responses_max_mb` megabytes of compressed transcripts
+(default 64; a single transcript over the cap is not kept), and entries unused
+for 2 hours are dropped. Transcripts are kept as compressed bytes, and the size
+cap measures those bytes — what memory really holds.
+
+The bigger half of worker memory is not the store but glibc malloc arenas:
+with 64 gthreads the default arena count keeps freed per-request bytes in
+per-thread arenas instead of returning them to the OS (measured 2026-12-27:
+the arenas owned about half of a 162 MiB growth over 500 production-size
+calls, and most of the live 1.8 GB worker — 1545 of 1750 MiB sat in
+per-thread arenas in the production smaps). The image therefore sets
+`MALLOC_ARENA_MAX=2`, which saved 43-88 MiB at that load with no throughput
+change; raise it only if allocator contention shows up as slower calls.
 
 A `previous_response_id` this process does not hold returns a **400** rather than
 answering without the referenced history — silently dropping most of a conversation
-would produce a confident, wrong reply, which is worse than an explicit error. Clients
-that cannot tolerate that should resend the conversation in `input`, which is fully
-supported and entirely stateless.
+would produce a confident, wrong reply, which is worse than an explicit error.
+The error names the setting (`server.store_responses`) so the fix is visible.
+Clients that cannot tolerate that should resend the conversation in `input`,
+which is fully supported and entirely stateless; omp does this automatically,
+falling back to its full context on that exact 400 shape.
 
 `GET /v1/responses/{id}` reports whether a conversation is still known; llmproxy
 stores the transcript rather than rendered response bodies, and says so in the reply
@@ -2610,6 +2642,21 @@ which is what `full` means. Consider setting one: a record holds the whole body
 in memory until the response completes, and a streamed answer has no size known
 in advance.
 
+**Timestamps are always UTC.** Every record carries `ts` as an ISO-8601 UTC
+timestamp regardless of mode; the mode selects metadata vs bodies, never the
+clock. Set `server.log_dir` and the same records are also appended to
+`requests-YYYY-MM-DD.log` files under that directory — one JSON record per
+line, a new file at local midnight, new files mode `0600`. Several workers
+share one day file safely (each appends through its own descriptor), and
+llmproxy never deletes these files, so retention is the operator's job:
+
+```json
+"server": {
+  "request_log": "metadata",
+  "log_dir": "/var/log/llmproxy"
+}
+```
+
 **Note:** the first 200 bytes of every streamed reply's first chunk are also
 logged at `INFO` on the ordinary (stderr) log, independently of this setting.
 That line predates the record stream and is useful for spotting a provider
@@ -3076,27 +3123,38 @@ process memory, capped, and expire after six hours.
 > Sticky-until-failure replaces it and behaves the same way on an unranked pool.
 
 <a name="threads"></a>
-### `server.threads` — the lever for concurrency
+### `server.worker_class` and `server.threads` — the levers for concurrency
 
-**If you want to serve more requests at once, raise this, not
+**If you want to serve more requests at once, this section, not
 [`server.workers`](#workers).**
 
-llmproxy spends virtually all of its wall time blocked on an upstream. A streamed
-request holds its gthread thread for that entire duration, so the thread count is
-the ceiling on concurrent in-flight requests: at the default of 4, ten concurrent
-requests queue six deep, which on its own is enough to turn a healthy median into
-a bad p90.
+The default `worker_class` is `gevent`: a request waiting on an upstream parks
+as a greenlet instead of holding a thread, so hundreds of concurrent streams
+share a handful of threads and the thread count never gates concurrency. Under
+gevent `server.threads` is inert (concurrency is bounded by gunicorn's worker
+connections instead); set `"worker_class": "gthread"` for the old one-thread-
+per-request worker, where `threads` is the ceiling. Measured on a small server
+(200 concurrent 60 s streams against a paced fake upstream): gevent starts
+all 200 within 0.5 s on 11 worker threads; gthread x64 starts them in three
+waves over 180 s. First token is no later than the unqueued gthread case,
+slow readers complete, and worker CPU is lower (1.5 s vs 4.2 s).
 
-Raising it is free. Threads share process memory, so every counter, cooldown and
-health window the routing layer keeps is already correct across them — that is
-what the lock on each one is for.
+llmproxy spends virtually all of its wall time blocked on an upstream. Under
+gthread a streamed request holds its thread for that entire duration, so the
+thread count is the ceiling on concurrent in-flight requests: at 64 threads,
+200 concurrent streams start in three waves, which on its own is enough to turn
+a healthy median into a bad p90.
+
+Raising the gthread count is free. Threads share process memory, so every
+counter, cooldown and health window the routing layer keeps is already correct
+across them — that is what the lock on each one is for.
 
 ```json
-"server": { "threads": 32 }
+"server": { "worker_class": "gthread", "threads": 32 }
 ```
 
-One thing it does **not** fix: an upstream's own queue. If a provider takes 60
-seconds to produce a first token, more threads mean more requests waiting 60
+One thing neither worker fixes: an upstream's own queue. If a provider takes 60
+seconds to produce a first token, more concurrency means more requests waiting 60
 seconds in parallel rather than in series. That is an improvement, but the p90
 will not fall below what one request costs.
 
@@ -4825,6 +4883,9 @@ The wizard currently offers ready-made templates for these providers:
 | Lunomi                                     | `lunomi`                | `https://api.lunomi.io/v1`                                                     |
 | Cheaper Inference (paid reseller, opt-in)  | `cheaper-inference`     | `https://api.cheaperinference.com/v1`                                          |
 | Hopscotch Labs (paid, opt-in)             | `hopscotch`             | `https://api.hopscotchlabs.ai/v1`                                               |
+| DropRouter (paid, opt-in)             | `droprouter`         | `https://droprouter.com/v1`                                              |
+| TrustedRouter (paid, opt-in)             | `trustedrouter`         | `https://api.trustedrouter.com/v1`                                              |
+| MartLLM (paid, opt-in)                   | `martllm`               | `https://api.martllm.com/v1`                                                    |
 | Bambooed (Panda writing models, opt-in)    | `bambooed`              | `https://bambooed.ai/v1`                                                       |
 | Ollama Cloud                               | `ollama-cloud`          | `https://ollama.com/v1`                                                        |
 | Moonshot AI (Kimi)                         | `moonshot`              | `https://api.moonshot.ai/v1`                                                   |
@@ -4858,6 +4919,22 @@ The wizard currently offers ready-made templates for these providers:
 | Ollama (local)                             | `ollama`                | `http://localhost:11434/v1` (editable)                                         |
 | Docker Model Runner (local)                | `docker-model-runner`   | `http://localhost:12434/engines/v1` (editable)                                 |
 | Magnitude (local)                          | `magnitude`             | `http://localhost:10100/inference/v1` (editable)                               |
+
+**DropRouter, TrustedRouter and MartLLM.** These paid providers require a Bearer key for inference.
+Select the provider in setup, or configure `api_key` with an environment reference such
+as `${DROPROUTER_API_KEY}`, `${TRUSTEDROUTER_API_KEY}` or `${MARTLLM_API_KEY}`. Public catalog reads send no key.
+Use direct IDs from `/v1/models`; none of these providers join automatic routing, free pools,
+fallbacks or virtual models. A failed catalog lookup cannot enable a model.
+
+[DropRouter](https://droprouter.com/docs) lists live chat models with explicit tool support
+on `/v1/chat/completions`. Use `droprouter/<model-id>` for direct calls. Trial credit is not
+a recurring free tier. Requests pass through third-party suppliers, so avoid sensitive data.
+
+TrustedRouter requires `trustedrouter.supports_chat: true` and `tools` in
+`supported_parameters`. Its automatic routing aliases are excluded. MartLLM requires
+availability and tool support and permits only `martllm/deepseek/deepseek-v4-flash`,
+`martllm/google/gemini-3.1-flash-lite` and `martllm/z-ai/glm-5.3`.
+A local `model_filter` can narrow these choices.
 
 **Hopscotch Labs.** Get a [paid API key](https://platform.hopscotchlabs.ai/keys) and select
 `hopscotch` in the setup wizard. The proxy sends the key as a Bearer token. The template

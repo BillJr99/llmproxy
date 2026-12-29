@@ -67,9 +67,23 @@ def test_raising_threads_does_not_raise_workers():
 
 # ── the settings that were already there keep working ───────────────────────
 
-def test_worker_class_is_gthread():
-    """Threads only mean anything under a threaded worker class."""
-    assert _opts({})["worker_class"] == "gthread"
+def test_worker_class_defaults_to_gevent():
+    """Waiting parks as greenlets, so thread count no longer gates streams."""
+    assert _opts({})["worker_class"] == "gevent"
+
+
+def test_worker_class_gthread_is_selectable():
+    """The old threaded worker stays available through the config."""
+    assert _opts({"worker_class": "gthread"})["worker_class"] == "gthread"
+
+
+@pytest.mark.parametrize("raw", ["sync", "", None, 7, "  GEVENT  "])
+def test_worker_class_unknown_falls_back_to_default(raw):
+    """A hand-edited config must start the proxy, not refuse to.
+
+    Unknown values fall back to the default; case and padding are forgiven.
+    """
+    assert _opts({"worker_class": raw})["worker_class"] == "gevent"
 
 
 def test_timeout_tracks_stream_timeout_with_a_floor():
