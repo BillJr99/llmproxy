@@ -152,7 +152,7 @@ def test_a_full_or_broken_disk_never_fails_a_request(monkeypatch, tmp_path):
     assert body["totals"]["requests"] == 1
 
 
-def test_reset_clears_the_ledger_and_says_so(monkeypatch, tmp_path):
+def test_reset_preserves_the_ledger_and_says_so(monkeypatch, tmp_path):
     server, state_mod, tmp = _setup(monkeypatch, tmp_path)
     server._record_usage("groq", "free-model",
                          usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -163,9 +163,9 @@ def test_reset_clears_the_ledger_and_says_so(monkeypatch, tmp_path):
     from llmproxy.admin import enforce_admin_auth  # noqa: F401  (import must exist)
     resp = server.app.test_client().post("/v1/usage/reset")
     assert resp.status_code == 200, resp.status_code
-    assert resp.get_json()["ledger_cleared"] is True
+    assert resp.get_json()["ledger_cleared"] is False
     assert resp.get_json()["ok"] is True
-    assert _rows(tmp / "shared_state.db", "usage_ledger") == []
+    assert _rows(tmp / "shared_state.db", "usage_ledger")[0]["requests"] == 1
 
 
 def test_rate_limit_headers_keep_only_numbers_and_times(monkeypatch, tmp_path):
@@ -235,3 +235,22 @@ def test_no_key_text_reaches_the_ledger(monkeypatch, tmp_path):
     assert key.encode() not in raw
     for row in state_mod.get_backend().usage_ledger_rows():
         assert key not in json.dumps(row)
+
+
+def test_retry_counts_failed_batch_once(monkeypatch, tmp_path):
+    _, state, _ = _setup(monkeypatch, tmp_path)
+    backend = state.get_backend()
+    backend.record_ledger("groq/model", requests=1, total=3, cost_sources={"unit": 1})
+
+    def fail(stmts):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "_write", fail)
+        backend.flush_usage()
+        assert backend.usage_write_error
+    backend.record_ledger("groq/model", requests=1, total=2, cost_sources={"unit": 1})
+    backend.reset_usage()
+    backend.flush_usage()
+    row, = backend.usage_ledger_rows()
+    assert (row["requests"], row["total_tokens"], row["cost_sources"]) == (2, 5, {"unit": 2})

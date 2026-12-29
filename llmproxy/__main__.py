@@ -31,6 +31,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -222,6 +223,33 @@ def _prepare_billing_ledger() -> str | None:
         db_path, reason, _describe_process_identity(),
     )
     return None
+
+
+def _start_usage_timer():
+    """Start after fork. Return a shutdown hook that drains the last batch."""
+    from . import state
+
+    stop = threading.Event()
+
+    def flush(*, force=False):
+        try:
+            state.get_backend().flush_usage(force=force)
+        except Exception as exc:
+            logging.getLogger("llmproxy").warning("Usage flush failed (%s)", type(exc).__name__)
+
+    def run():
+        while not stop.wait(5.0):
+            flush()
+
+    thread = threading.Thread(target=run, name="usage-flush", daemon=True)
+    thread.start()
+
+    def finish():
+        stop.set()
+        thread.join()
+        flush(force=True)
+
+    return finish
 
 
 def _gunicorn_options(server_cfg: dict, host: str, port: int, log_level: str,
@@ -712,16 +740,14 @@ def main() -> None:
             # connection-backed backend to be inherited across one, which is
             # the classic way to corrupt a shared store.
             state.reset_for_worker()
+            worker.finish_usage = _start_usage_timer()
             _run_startup_tasks_once()
 
         # A worker leaving writes its buffered usage rows, so a deploy that
         # restarts a worker does not lose the last few seconds of counting.
         def _worker_exit(server, worker):  # noqa: ANN001 — gunicorn hook signature
-            try:
-                from .server import _maybe_flush_usage
-                _maybe_flush_usage()
-            except Exception:  # noqa: BLE001 — a shutdown flush must never block exit
-                pass
+            if hasattr(worker, "finish_usage"):
+                worker.finish_usage()
 
         options = _gunicorn_options(server_cfg, host, port, log_level,
                                     _post_worker_init, _worker_exit)
@@ -759,7 +785,11 @@ def main() -> None:
         from .server import _run_startup_tasks_once
         _prepare_billing_ledger()
         _run_startup_tasks_once()
-        app.run(host=host, port=port, threaded=True, debug=False)
+        finish_usage = _start_usage_timer()
+        try:
+            app.run(host=host, port=port, threaded=True, debug=False)
+        finally:
+            finish_usage()
 
 
 if __name__ == "__main__":

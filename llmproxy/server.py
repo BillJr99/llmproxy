@@ -1504,30 +1504,6 @@ def _reset_usage() -> None:
         _warned_unpriced_models.clear()
 
 
-_USAGE_FLUSH_INTERVAL_S = 5.0
-_last_usage_flush: float = 0.0
-_last_usage_flush_lock = threading.Lock()
-
-
-def _maybe_flush_usage() -> None:
-    """Flush the buffered usage ledger at most every few seconds.
-
-    Called from the request path, so the buffer cannot grow without bound
-    between the timer's ticks on an idle deployment; a flush that cannot write
-    leaves the rows buffered and records why, and never raises into the reply.
-    """
-    global _last_usage_flush
-    now = time.monotonic()
-    with _last_usage_flush_lock:
-        if _last_usage_flush and (now - _last_usage_flush) < _USAGE_FLUSH_INTERVAL_S:
-            return
-        _last_usage_flush = now
-    try:
-        get_backend().flush_usage()
-    except Exception as exc:  # noqa: BLE001 -- a ledger write must never fail a request
-        logger.warning("[usage] ledger flush failed: %s", type(exc).__name__)
-
-
 # ---------------------------------------------------------------------------
 # Local provider startup sync
 # ---------------------------------------------------------------------------
@@ -2147,9 +2123,6 @@ def _log_request() -> None:
     # Check probe / PR frequency intervals on every request (debounced by
     # _PROBE_INTERVAL_GATE_SEC so state files are read at most once per minute).
     _maybe_fire_interval_probes()
-    # Write the buffered usage rows to the ledger at most this often, so a
-    # request never waits on the disk and a restart loses at most this much.
-    _maybe_flush_usage()
     logger.info("→ %s %s", request.method, request.path)
 
 
@@ -14592,7 +14565,7 @@ def usage_stats() -> Response:
         if days:
             import datetime as _dt
 
-            cutoff = (_dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            cutoff = (_dt.datetime.now(_dt.UTC) - _dt.timedelta(days=days - 1)).strftime("%Y-%m-%d")
             rows = [r for r in rows if r["day"] >= cutoff]
         body["ledger"] = rows
         body["ledger_period_days"] = days
@@ -15099,7 +15072,7 @@ def failure_reset() -> Response:
 
 @app.route("/v1/usage/reset", methods=["POST"])
 def usage_reset() -> Response:
-    """Clear the usage counters. Gated by the admin auth guard.
+    """Clear live counters and keep daily usage history. Requires admin access.
 
     Deployment-wide when workers share state, including the ``since`` stamp --
     otherwise worker B would go on reporting its own boot time after worker A
@@ -15113,9 +15086,7 @@ def usage_reset() -> Response:
     _reset_usage()
     return jsonify({"object": "usage.reset", "ok": True,
                     "since": get_backend().usage_since,
-                    # The durable ledger goes too: a reset means "start counting
-                    # from here", and a row from before it would contradict that.
-                    "ledger_cleared": True})
+                    "ledger_cleared": False})
 
 
 # ---------------------------------------------------------------------------

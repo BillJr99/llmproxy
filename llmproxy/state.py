@@ -516,8 +516,6 @@ class InMemoryState:
         """Clear the counters and return the new ``since`` stamp."""
         with self._usage_lock:
             self._usage.clear()
-        with self._ledger_buffer_lock:
-            self._ledger_buffer.clear()
         with self._paid_free_lock:
             self._paid_free.clear()
         # Through the accessor, not the dict: a subclass that stores cooldowns
@@ -541,7 +539,7 @@ class InMemoryState:
 
         The request path only updates a dict here; ``flush_usage`` is what
         writes, on its own timer, so a request never waits on the disk. A
-        backend with no ledger (a single worker, or a state dir that cannot be
+        backend with no ledger (a state dir that cannot be
         written) keeps the buffer and reports through the same accessors.
         """
         provider, account, model = _split_usage_key(key)
@@ -557,31 +555,114 @@ class InMemoryState:
             "cost_sources": dict(cost_sources or {}),
         }
         with self._ledger_buffer_lock:
-            row = self._ledger_buffer.get((day, provider, account, model))
-            if row is None:
-                self._ledger_buffer[(day, provider, account, model)] = bucket
-                return
-            for field in ("requests", "failed_requests", "usage_less_requests",
-                          "prompt_tokens", "completion_tokens", "total_tokens"):
-                row[field] += bucket[field]
-            row["cost"] += bucket["cost"]
-            for source, n in bucket["cost_sources"].items():
-                row["cost_sources"][source] = row["cost_sources"].get(source, 0) + n
+            self._merge_observation(self._ledger_buffer, (day, provider, account, model), bucket)
+
+    @staticmethod
+    def _merge_observation(rows, key, bucket):
+        """Combine observations while holding the buffer lock."""
+        row = rows.get(key)
+        if row is None:
+            rows[key] = bucket
+            return
+        for field in ("requests", "failed_requests", "usage_less_requests",
+                      "prompt_tokens", "completion_tokens", "total_tokens"):
+            row[field] += bucket[field]
+        row["cost"] += bucket["cost"]
+        for source, n in bucket["cost_sources"].items():
+            row["cost_sources"][source] = row["cost_sources"].get(source, 0) + n
 
     def flush_usage(self, *, force: bool = False) -> None:
-        """Write the buffered rows. Never raises; a failure is reported.
+        """Write the buffered rows into ``usage_ledger``, then prune old days.
 
-        Subclasses with a durable ledger override the write and keep this
-        contract: a full or broken disk shows up in ``ledger_write_error`` and
-        in the report, and a served request is never failed by it.
+        The write is one transaction for the whole batch: a request already
+        paid for its reply, so the flush happens here, off the request path.
+        Every failure is caught -- a full disk must show up in
+        ``usage_write_error``, never in the reply -- and the rows stay
+        buffered so the next flush can take them.
         """
-        self._ledger_write_error = None
+        store = self._billing_ledger
+        if store is None and self.kind == "memory":
+            return
         self._ledger_last_flush = time.time()
+        with self._ledger_buffer_lock:
+            batch = list(self._ledger_buffer.items())
+            self._ledger_buffer.clear()
+        if not batch:
+            return
+        try:
+            stmts = []
+            for (day, provider, account, model), r in batch:
+                stmts.append((
+                    "INSERT INTO usage_ledger(day, provider, account, model, requests, "
+                    "  failed_requests, usage_less_requests, prompt_tokens, "
+                    "  completion_tokens, total_tokens, cost, cost_sources) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(day, provider, account, model) DO UPDATE SET "
+                    "  requests=requests+excluded.requests, "
+                    "  failed_requests=failed_requests+excluded.failed_requests, "
+                    "  usage_less_requests=usage_less_requests+excluded.usage_less_requests, "
+                    "  prompt_tokens=prompt_tokens+excluded.prompt_tokens, "
+                    "  completion_tokens=completion_tokens+excluded.completion_tokens, "
+                    "  total_tokens=total_tokens+excluded.total_tokens, "
+                    "  cost=cost+excluded.cost",
+                    (day, provider, account, model, r["requests"], r["failed_requests"],
+                     r["usage_less_requests"], r["prompt_tokens"], r["completion_tokens"],
+                     r["total_tokens"], round(r["cost"], 10), "{}"),
+                ))
+                # The cost sources are a small open-ended map, so they are merged
+                # one source at a time: the row's own value is the accumulator, and
+                # a row can carry several sources at once.
+                for source, n in r["cost_sources"].items():
+                    stmts.append((
+                        "UPDATE usage_ledger SET cost_sources = json_set("
+                        "  CASE WHEN json_valid(cost_sources) THEN cost_sources ELSE '{}' END, "
+                        "  '$.' || ?, COALESCE(json_extract(cost_sources, '$.' || ?), 0) + ?) "
+                        "WHERE day=? AND provider=? AND account=? AND model=?",
+                        (source, source, int(n), day, provider, account, model),
+                    ))
+            cutoff = datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=400)
+            stmts.append(("DELETE FROM usage_ledger WHERE day < ?", (cutoff.isoformat(),)))
+            if store is not None:
+                store._write_many(stmts)
+            else:
+                self._write(stmts)
+            self._usage_write_error = None
+        except Exception as exc:  # noqa: BLE001 -- a write failure is reported, not raised
+            self._usage_write_error = f"{type(exc).__name__}: {exc}"
+            with self._ledger_buffer_lock:
+                for key, bucket in batch:
+                    self._merge_observation(self._ledger_buffer, key, bucket)
 
     def usage_ledger_rows(self, since_day: str | None = None) -> list[dict]:
+        """Read the ledger back, oldest day first."""
+        import json as _json
+
+        store = self._billing_ledger
+        if store is None and self.kind == "memory":
+            return self._buffered_usage(since_day)
+        conn = (store or self)._conn()
+        sql = ("SELECT day, provider, account, model, requests, failed_requests, "
+               "usage_less_requests, prompt_tokens, completion_tokens, total_tokens, "
+               "cost, cost_sources FROM usage_ledger")
+        params: tuple = ()
+        if since_day is not None:
+            sql += " WHERE day >= ?"
+            params = (since_day,)
+        sql += " ORDER BY day, provider, account, model"
+        out = []
+        for r in conn.execute(sql, params).fetchall():
+            row = dict(r)
+            try:
+                row["cost_sources"] = _json.loads(row["cost_sources"] or "{}")
+            except (TypeError, ValueError):
+                row["cost_sources"] = {}
+            out.append(row)
+        return out
+
+    def _buffered_usage(self, since_day: str | None = None) -> list[dict]:
         """Every buffered row, oldest day first, for the report and the tests."""
         with self._ledger_buffer_lock:
-            rows = [dict(r, day=day, provider=prov, account=acct, model=model)
+            rows = [dict(r, cost_sources=dict(r["cost_sources"]), day=day, provider=prov, account=acct, model=model)
                     for (day, prov, acct, model), r in self._ledger_buffer.items()]
         rows.sort(key=lambda r: (r["day"], r["provider"], r["account"], r["model"]))
         if since_day is not None:
@@ -1481,6 +1562,21 @@ CREATE TABLE IF NOT EXISTS billing_reconcile (
   PRIMARY KEY (month, provider)
 ) WITHOUT ROWID;
 
+-- What each provider's own usage endpoint last said: a status, a reason, the
+-- documented rows and when the next read is due. One row per provider, so a
+-- 401 waits its day and a 429 waits the provider's own reset.
+CREATE TABLE IF NOT EXISTS usage_reader (
+  provider   TEXT PRIMARY KEY,
+  status     TEXT NOT NULL DEFAULT '',
+  reason     TEXT NOT NULL DEFAULT '',
+  permission TEXT NOT NULL DEFAULT '',
+  rows       TEXT NOT NULL DEFAULT '[]',
+  observed_at REAL NOT NULL DEFAULT 0,
+  due_at     REAL NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+"""
+
+_USAGE_DDL = """
 -- One row per UTC day, provider, account label and model: what was served, so
 -- /v1/usage can be answered across a restart. No key material, no provider
 -- text: the provider name and the account label are the same identifiers the
@@ -1500,24 +1596,8 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   cost_sources      TEXT    NOT NULL DEFAULT '{}',
   PRIMARY KEY (day, provider, account, model)
 ) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS ix_usage_ledger_day ON usage_ledger(day);
-
--- What each provider's own usage endpoint last said: a status, a reason, the
--- documented rows and when the next read is due. One row per provider, so a
--- 401 waits its day and a 429 waits the provider's own reset.
-CREATE TABLE IF NOT EXISTS usage_reader (
-  provider   TEXT PRIMARY KEY,
-  status     TEXT NOT NULL DEFAULT '',
-  reason     TEXT NOT NULL DEFAULT '',
-  permission TEXT NOT NULL DEFAULT '',
-  rows       TEXT NOT NULL DEFAULT '[]',
-  observed_at REAL NOT NULL DEFAULT 0,
-  due_at     REAL NOT NULL DEFAULT 0
-) WITHOUT ROWID;
 """
-
-_DDL_STATEMENTS = [st.strip() for st in _DDL.split(";") if st.strip()]
+_DDL_STATEMENTS = [_USAGE_DDL] + [st.strip() for st in _DDL.split(";") if st.strip()]
 
 _PRUNE_INTERVAL_S = 60.0
 
@@ -1643,8 +1723,7 @@ class SqliteState(InMemoryState):
         try:
             for table in ("usage_second", "usage_day", "usage_model", "outcome",
                           "paid_free", "capability_gap", "saturation", "oversize",
-                          "affinity_pin", "lease", "response", "failure", "usage_ledger",
-                          "usage_reader"):
+                          "affinity_pin", "lease", "response", "failure", "usage_reader"):
                 conn.execute(f"DELETE FROM {table}")
             conn.execute("COMMIT")
         except Exception:
@@ -2216,75 +2295,6 @@ class SqliteState(InMemoryState):
             for r in rows
         ]
 
-    def flush_usage(self, *, force: bool = False) -> None:
-        """Write the buffered rows into ``usage_ledger``, then prune old days.
-
-        The write is one transaction for the whole batch: a request already
-        paid for its reply, so the flush happens here, off the request path.
-        Every failure is caught -- a full disk must show up in
-        ``usage_write_error``, never in the reply -- and the rows stay
-        buffered so the next flush can take them.
-        """
-        self._usage_write_error = None
-        self._ledger_last_flush = time.time()
-        with self._ledger_buffer_lock:
-            batch = list(self._ledger_buffer.items())
-            self._ledger_buffer.clear()
-        if not batch:
-            return
-        try:
-            stmts = []
-            for (day, provider, account, model), r in batch:
-                stmts.append((
-                    "INSERT INTO usage_ledger(day, provider, account, model, requests, "
-                    "  failed_requests, usage_less_requests, prompt_tokens, "
-                    "  completion_tokens, total_tokens, cost, cost_sources) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(day, provider, account, model) DO UPDATE SET "
-                    "  requests=requests+excluded.requests, "
-                    "  failed_requests=failed_requests+excluded.failed_requests, "
-                    "  usage_less_requests=usage_less_requests+excluded.usage_less_requests, "
-                    "  prompt_tokens=prompt_tokens+excluded.prompt_tokens, "
-                    "  completion_tokens=completion_tokens+excluded.completion_tokens, "
-                    "  total_tokens=total_tokens+excluded.total_tokens, "
-                    "  cost=cost+excluded.cost",
-                    (day, provider, account, model, r["requests"], r["failed_requests"],
-                     r["usage_less_requests"], r["prompt_tokens"], r["completion_tokens"],
-                     r["total_tokens"], round(r["cost"], 10), "{}"),
-                ))
-                # The cost sources are a small open-ended map, so they are merged
-                # one source at a time: the row's own value is the accumulator, and
-                # a row can carry several sources at once.
-                for source, n in r["cost_sources"].items():
-                    stmts.append((
-                        "UPDATE usage_ledger SET cost_sources = json_set("
-                        "  CASE WHEN json_valid(cost_sources) THEN cost_sources ELSE '{}' END, "
-                        "  '$.' || ?, COALESCE(json_extract(cost_sources, '$.' || ?), 0) + ?) "
-                        "WHERE day=? AND provider=? AND account=? AND model=?",
-                        (source, source, int(n), day, provider, account, model),
-                    ))
-            self._write(stmts)
-            self._prune_ledger_locked()
-        except Exception as exc:  # noqa: BLE001 -- a write failure is reported, not raised
-            self._usage_write_error = f"{type(exc).__name__}: {exc}"
-            with self._ledger_buffer_lock:
-                for (day, provider, account, model), r in batch:
-                    row = self._ledger_buffer.setdefault((day, provider, account, model), dict(r))
-                    for field in ("requests", "failed_requests", "usage_less_requests",
-                                  "prompt_tokens", "completion_tokens", "total_tokens"):
-                        row[field] += r[field]
-                    row["cost"] += r["cost"]
-                    for source, n in r["cost_sources"].items():
-                        row["cost_sources"][source] = row["cost_sources"].get(source, 0) + n
-
-    def _prune_ledger_locked(self, keep_days: int = 400) -> None:
-        """Drop rows older than *keep_days*; called inside a flush."""
-        import datetime
-
-        cutoff = (datetime.datetime.now(datetime.UTC)
-                  - datetime.timedelta(days=keep_days)).strftime("%Y-%m-%d")
-        self._conn().execute("DELETE FROM usage_ledger WHERE day < ?", (cutoff,))
-
     def record_usage_reader(self, provider: str, state: dict) -> None:
         import json as _json
 
@@ -2319,29 +2329,6 @@ class SqliteState(InMemoryState):
             }
         return out
 
-    def usage_ledger_rows(self, since_day: str | None = None) -> list[dict]:
-        """Read the ledger back, oldest day first."""
-        import json as _json
-
-        conn = self._conn()
-        sql = ("SELECT day, provider, account, model, requests, failed_requests, "
-               "usage_less_requests, prompt_tokens, completion_tokens, total_tokens, "
-               "cost, cost_sources FROM usage_ledger")
-        params: tuple = ()
-        if since_day is not None:
-            sql += " WHERE day >= ?"
-            params = (since_day,)
-        sql += " ORDER BY day, provider, account, model"
-        out = []
-        for r in conn.execute(sql, params).fetchall():
-            row = dict(r)
-            try:
-                row["cost_sources"] = _json.loads(row["cost_sources"] or "{}")
-            except (TypeError, ValueError):
-                row["cost_sources"] = {}
-            out.append(row)
-        return out
-
     def reset_usage(self) -> str:
         import datetime
 
@@ -2352,7 +2339,6 @@ class SqliteState(InMemoryState):
             ("DELETE FROM outcome", ()),
             ("DELETE FROM paid_free", ()),
             ("DELETE FROM saturation", ()),
-            ("DELETE FROM usage_ledger", ()),
         ])
         stamp = datetime.datetime.now(datetime.UTC).isoformat()
         self._write([(
@@ -2560,6 +2546,7 @@ class SqliteState(InMemoryState):
 # (one worker included), and never truncated.
 
 _BILLING_DDL = [
+    _USAGE_DDL,
     """CREATE TABLE IF NOT EXISTS daily_spend (
   day               TEXT NOT NULL,
   provider          TEXT NOT NULL,

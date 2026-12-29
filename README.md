@@ -3766,8 +3766,8 @@ admin token is set). What it clears is covered under the ledger note below.
 > reset on restart. Run a single worker if that is the view you want.
 >
 > The durable part is separate and deployment-wide. Every request also adds one
-> row to `usage_ledger` in the shared state file (`shared_state.db`, or
-> `billing.db` beside `config.json` when the state is not shared): one row per
+> observation to `usage_ledger` in the state directory's `billing.db`.
+> All workers contribute to one row per
 > **UTC day, provider, account label and model**, holding requests, failed
 > requests, requests with no usage block, prompt/completion/total tokens, cost and
 > the `cost_sources` tally. It is written in batches, at most every five seconds
@@ -3788,9 +3788,8 @@ admin token is set). What it clears is covered under the ledger note below.
 > numbers and absolute times only — `x-ratelimit-*`, `anthropic-ratelimit-*`,
 > `ratelimit-*` and `retry-after`; no other header text is stored.
 >
-> `POST /v1/usage/reset` clears the live counters **and** the ledger, and says
-> so (`ledger_cleared: true`): a reset means "start counting from here", so a
-> row from before it would contradict that.
+> `POST /v1/usage/reset` clears live counters and returns `ledger_cleared: false`.
+> Both recorded history and observations waiting for the next write survive a reset.
 
 ### What the providers themselves say — `GET /v1/usage/providers`
 
