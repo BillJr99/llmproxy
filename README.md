@@ -8,6 +8,17 @@ model name.
 
 ---
 
+## Disclaimer
+
+**Use llmproxy at your own risk.** The authors and contributors provide llmproxy
+as is, without any express or implied warranty. To the extent permitted by law,
+they accept no liability for charges, losses or damages arising from its use.
+
+The “free” label is inferred from third-party sources. Those sources may be
+incomplete or out of date. A request labeled “free” can still incur charges.
+Check the provider’s current pricing, limits and billing terms for your account
+before sending requests.
+
 ## About the provider templates
 
 > **About the provider list.** The providers offered in the setup wizard and the provider templates are gathered from the community as a convenience. Their inclusion is not an endorsement or a recommendation of any provider, its models, its terms or its handling of your data. Review each provider yourself before you send it a key or any prompt.
