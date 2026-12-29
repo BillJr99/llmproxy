@@ -22,7 +22,6 @@ import argparse
 import json
 import os
 import pathlib
-import shutil
 import stat
 import sys
 import tempfile
@@ -108,16 +107,24 @@ def apply_rows(config: dict, env: dict, rows: list[dict]) -> None:
         cfg["admin_api_key"] = env[row["variable"]]
 
 
-def _atomic_write(path: pathlib.Path, text: str) -> None:
-    """Replace *path* atomically, and never leave a file others can read."""
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
-    try:
-        os.write(fd, text.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-    os.replace(tmp, path)
+def _check_file(path: pathlib.Path) -> os.stat_result:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise PermissionError("unsafe configuration file")
+    return info
+
+
+def _atomic_write(path: pathlib.Path, data: bytes, mode: int = 0o600) -> None:
+    """Stage privately on the same filesystem and clean up on failed writes."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = pathlib.Path(directory) / "new"
+        with tmp.open("xb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
 
 
 def main(argv=None) -> int:
@@ -151,8 +158,9 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        text = args.config.read_text(encoding="utf-8")
-        config = json.loads(text)
+        info = _check_file(args.config)
+        before = args.config.read_bytes()
+        config = json.loads(before.decode("utf-8"))
     except (OSError, ValueError) as exc:
         print(f"could not read {args.config}: {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -167,22 +175,27 @@ def main(argv=None) -> int:
         print("dry run: nothing written")
         return 0
 
-    before = args.config.read_text(encoding="utf-8")
+    if not any(row["status"] == "added" for row in rows):
+        print("nothing to change")
+        return 0
     apply_rows(config, env, rows)
-    after = json.dumps(config, indent=2, ensure_ascii=True) + "\n"
+    after = (json.dumps(config, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     if after == before:
         print("nothing to change")
         return 0
 
     backup = args.config.with_name(args.config.name + ".bak")
-    shutil.copy2(args.config, backup)
-    os.chmod(backup, stat.S_IRUSR | stat.S_IWUSR)
     try:
-        _atomic_write(args.config, after)
+        if backup.exists() or backup.is_symlink():
+            _check_file(backup)
+        current = _check_file(args.config)
+        if (not os.path.samestat(current, info) or current.st_mode != info.st_mode
+                or args.config.read_bytes() != before):
+            raise OSError("configuration changed")
+        _atomic_write(backup, before)
+        _atomic_write(args.config, after, info.st_mode & 0o600)
     except OSError as exc:
-        # The original is untouched and the backup holds it, so say so plainly.
-        print(f"write failed ({type(exc).__name__}); {backup} holds the previous file",
-              file=sys.stderr)
+        print(f"write failed ({type(exc).__name__})", file=sys.stderr)
         return 3
     print(f"wrote {args.config}; the previous file is {backup}")
     return 0

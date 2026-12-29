@@ -3850,9 +3850,9 @@ plus the non-secret `OPENMATHMODEL_TEAM_ID` selector), fireworks
 making one just to monitor). The Usage tab in the admin page shows the same
 table, with the page where each key is made.
 
-**Put the keys in an env file, not in `config.json`.** A `${VAR}` reference is
-stored as written and resolved where llmproxy runs, so the key itself never sits
-in a file a chat or a backup can carry:
+**Choose how to store keys.** Use a `${VAR}` reference to resolve a key where
+llmproxy runs. The optional importer below copies actual values into the config.
+Keep the config, its backup and the input file in a private directory.
 
 ```bash
 # one time: put the values somewhere only you can read
@@ -3869,8 +3869,12 @@ python scripts/import_admin_keys.py --from ~/.config/llmproxy/secrets.env \
 `import_admin_keys.py` is meant for a person to run, not for an agent. It prints
 the variable name and one of `added` / `already set` / `not found` /
 `provider not in config` / `wrong host`, never a value, a length, a prefix or a
-hash, and not in an error or a traceback either. It backs the file up beside
-itself (`config.json.bak`, mode 0600) and replaces it atomically; `--replace` is
+hash. The importer refuses linked files, files owned by another user and
+files writable by the group or others for both the config and its backup.
+It saves the previous contents in `config.json.bak` with mode 0600 and
+atomically replaces the config, retaining only owner read and write permissions.
+A failed replacement leaves the original intact and removes temporary data.
+`--replace` is
 needed to overwrite a key that is already set, `--dry-run` shows what it would
 do, `--only a,b` limits it and `--map VAR=provider` overrides the table.
 

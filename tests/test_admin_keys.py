@@ -18,6 +18,7 @@ from scripts import import_admin_keys as imp
 def _write(tmp_path: Path, name: str, text: str) -> Path:
     p = tmp_path / name
     p.write_text(text, encoding="utf-8")
+    p.chmod(0o600)
     return p
 
 
@@ -152,3 +153,47 @@ def test_only_limits_the_run(tmp_path, capsys):
     imp.main(["--from", str(envfile), "--config", str(cfg), "--dry-run", "--only", "openai"])
     out = capsys.readouterr().out
     assert "openai" in out and "anthropic" not in out
+
+
+def _synthetic_import(cfg, monkeypatch):
+    monkeypatch.setattr(imp, "read_envfile", lambda _: {"OPENAI_ADMIN_KEY": "test-only"})
+    return imp.main(["--from", "unused", "--config", str(cfg)])
+
+
+def test_failed_replace_preserves_config_and_removes_temporary_data(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    original = cfg.read_bytes()
+    replace = imp.os.replace
+
+    def fail_config(source, target):
+        if target == cfg:
+            raise OSError("simulated failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(imp.os, "replace", fail_config)
+    assert _synthetic_import(cfg, monkeypatch) == 3
+    backup = cfg.with_suffix(".json.bak")
+    assert cfg.read_bytes() == backup.read_bytes() == original
+    assert backup.stat().st_mode & 0o777 == 0o600
+    assert set(tmp_path.iterdir()) == {cfg, backup}
+
+
+def test_refuses_linked_backup_before_writing(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    original = cfg.read_bytes()
+    other = _write(tmp_path, "other", "unchanged")
+    cfg.with_suffix(".json.bak").symlink_to(other)
+    assert _synthetic_import(cfg, monkeypatch) != 0
+    assert other.read_text() == "unchanged"
+    assert cfg.read_bytes() == original
+
+
+def test_refuses_linked_and_group_writable_config(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    original = cfg.read_bytes()
+    link = tmp_path / "link"
+    link.symlink_to(cfg)
+    assert _synthetic_import(link, monkeypatch) != 0
+    cfg.chmod(0o660)
+    assert _synthetic_import(cfg, monkeypatch) != 0
+    assert cfg.read_bytes() == original
