@@ -3841,7 +3841,9 @@ admin token is set). What it clears is covered under the ledger note below.
 > requests, requests with no usage block, prompt/completion/total tokens, cost and
 > the `cost_sources` tally. It is written in batches, at most every five seconds
 > and at worker exit, so a request never waits on the disk; a restart keeps every
-> day, and rows older than 400 days are pruned on each write. A write that fails
+> day within the [400-day retention window](docs/USAGE_LEDGER_RETENTION.md).
+> The same cutoff applies to buffered rows, including during storage failures.
+> A write that fails
 > (a full disk, a broken file) leaves the rows buffered, records
 > `usage_write_error` on the endpoint, and never fails a served request.
 > Shutdown waits up to five seconds for the last write. A timeout logs a

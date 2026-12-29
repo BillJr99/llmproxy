@@ -109,6 +109,23 @@ def utc_day(ts: float | None = None) -> str:
     t = time.time() if ts is None else float(ts)
     return datetime.datetime.fromtimestamp(t, datetime.UTC).strftime("%Y-%m-%d")
 
+
+# The ledger keeps this many UTC days. The persisted prune in ``flush_usage``
+# and the buffer prune below use this one number, so a buffered row and a
+# stored row are always kept or dropped together.
+_LEDGER_RETENTION_DAYS = 400
+
+
+def ledger_cutoff_day() -> str:
+    """The oldest UTC day the ledger keeps, as ``YYYY-MM-DD``.
+
+    The same expression the persisted flush deletes with. ISO day strings
+    compare in calendar order, so a buffer row with ``day <`` this value is
+    exactly a row the stored prune would have removed.
+    """
+    return (datetime.datetime.now(datetime.UTC).date()
+            - datetime.timedelta(days=_LEDGER_RETENTION_DAYS)).isoformat()
+
 # ---------------------------------------------------------------------------
 # Interface
 # ---------------------------------------------------------------------------
@@ -449,6 +466,10 @@ class InMemoryState:
         self._ledger_buffer_lock = threading.Lock()
         self._ledger_last_flush: float = 0.0
         self._usage_write_error: str | None = None
+        # The UTC day the buffer was last pruned on. Pruning rescans the whole
+        # buffer, so it runs when the day changes rather than on every tick.
+        self._ledger_pruned_day: str | None = None
+        self._ledger_cutoff = ""
         self._rate_limits: dict[tuple[str, str], dict] = {}
         self._rate_limit_lock = threading.Lock()
         self._reader_state: dict[str, dict] = {}
@@ -642,7 +663,8 @@ class InMemoryState:
             "cost_sources": dict(cost_sources or {}),
         }
         with self._ledger_buffer_lock:
-            self._merge_observation(self._ledger_buffer, (day, provider, account, model), bucket)
+            if day >= self._ledger_cutoff:
+                self._merge_observation(self._ledger_buffer, (day, provider, account, model), bucket)
 
     @staticmethod
     def _merge_observation(rows, key, bucket):
@@ -658,6 +680,26 @@ class InMemoryState:
         for source, n in bucket["cost_sources"].items():
             row["cost_sources"][source] = row["cost_sources"].get(source, 0) + n
 
+    def _prune_ledger_buffer(self) -> None:
+        """Drop buffered rows older than the persisted retention cutoff.
+
+        The buffer is the only copy a backend with no writable store has, and
+        it is where a failed write's rows go back to, so it must honour the
+        same 400-day cutoff as the table or it grows without bound. Rows inside
+        retention are never touched. The rescan runs only when the UTC day
+        changes, so a normal 5 s tick costs one string compare.
+        """
+        with self._ledger_buffer_lock:
+            today = utc_day()
+            if self._ledger_pruned_day == today:
+                return
+            cutoff = ledger_cutoff_day()
+            stale = [key for key in self._ledger_buffer if key[0] < cutoff]
+            for key in stale:
+                del self._ledger_buffer[key]
+            self._ledger_pruned_day = today
+            self._ledger_cutoff = cutoff
+
     def flush_usage(self, *, force: bool = False) -> None:
         """Write the buffered rows into ``usage_ledger``, then prune old days.
 
@@ -668,6 +710,7 @@ class InMemoryState:
         buffered so the next flush can take them.
         """
         store = self._billing_ledger
+        self._prune_ledger_buffer()
         if store is None and self.kind == "memory":
             return
         self._ledger_last_flush = time.time()
@@ -707,8 +750,7 @@ class InMemoryState:
                         "WHERE day=? AND provider=? AND account=? AND model=?",
                         (source, source, int(n), day, provider, account, model),
                     ))
-            cutoff = datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=400)
-            stmts.append(("DELETE FROM usage_ledger WHERE day < ?", (cutoff.isoformat(),)))
+            stmts.append(("DELETE FROM usage_ledger WHERE day < ?", (ledger_cutoff_day(),)))
             if store is not None:
                 store._write_many(stmts)
             else:
@@ -716,9 +758,18 @@ class InMemoryState:
             self._usage_write_error = None
         except Exception as exc:  # noqa: BLE001 -- a write failure is reported, not raised
             self._usage_write_error = f"{type(exc).__name__}: {exc}"
+            # Both writers (BillingLedger._write_many and SharedState._write)
+            # wrap the batch in one BEGIN IMMEDIATE ... COMMIT and roll back on
+            # error, so a failed flush commits nothing: merging the batch back
+            # cannot double-count a row the table already holds. Rows older
+            # than the retention cutoff are dropped rather than merged, because
+            # the table's own prune would have removed them on a successful
+            # flush; keeping them would only grow the buffer without bound.
             with self._ledger_buffer_lock:
+                cutoff = max(self._ledger_cutoff, ledger_cutoff_day())
                 for key, bucket in batch:
-                    self._merge_observation(self._ledger_buffer, key, bucket)
+                    if key[0] >= cutoff:
+                        self._merge_observation(self._ledger_buffer, key, bucket)
 
     def usage_ledger_rows(self, since_day: str | None = None) -> list[dict]:
         """Read the ledger back, oldest day first."""
