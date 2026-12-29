@@ -180,7 +180,7 @@ def test_a_failed_transaction_commits_nothing(tmp_path):
     """The no-double-count premise: the writer rolls the whole batch back."""
     ledger = state_mod.BillingLedger(tmp_path / "billing.db")
     day = state_mod.utc_day()
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.OperationalError):
         ledger._write_many([
             ("INSERT INTO usage_ledger(day, provider, account, model, requests)"
              " VALUES(?,?,?,?,?)", (day, "p", "", "m", 1)),
