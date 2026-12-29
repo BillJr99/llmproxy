@@ -3775,6 +3775,8 @@ admin token is set). What it clears is covered under the ledger note below.
 > day, and rows older than 400 days are pruned on each write. A write that fails
 > (a full disk, a broken file) leaves the rows buffered, records
 > `usage_write_error` on the endpoint, and never fails a served request.
+> Shutdown waits up to five seconds for the last write. A timeout logs a
+> warning because any uncommitted observations can be lost when the worker exits.
 >
 > Ask for it with `?period=day|week|month|all`, or `?since=YYYY-MM-DD`:
 >

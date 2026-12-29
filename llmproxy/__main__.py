@@ -225,6 +225,10 @@ def _prepare_billing_ledger() -> str | None:
     return None
 
 
+_USAGE_INTERVAL = 5.0
+_USAGE_SHUTDOWN_TIMEOUT = 5.0
+
+
 def _start_usage_timer():
     """Start after fork. Return a shutdown hook that drains the last batch."""
     from . import state
@@ -238,16 +242,20 @@ def _start_usage_timer():
             logging.getLogger("llmproxy").warning("Usage flush failed (%s)", type(exc).__name__)
 
     def run():
-        while not stop.wait(5.0):
+        while not stop.wait(_USAGE_INTERVAL):
             flush()
+        flush(force=True)
 
     thread = threading.Thread(target=run, name="usage-flush", daemon=True)
     thread.start()
 
     def finish():
         stop.set()
-        thread.join()
-        flush(force=True)
+        thread.join(timeout=_USAGE_SHUTDOWN_TIMEOUT)
+        if thread.is_alive():
+            logging.getLogger("llmproxy").warning(
+                "Usage flush timed out during shutdown. Pending usage may be lost."
+            )
 
     return finish
 

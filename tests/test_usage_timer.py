@@ -1,6 +1,7 @@
 """Exercise the worker timer without waiting for wall-clock time."""
 
-from unittest.mock import Mock
+import threading
+from unittest.mock import Mock, call
 
 from llmproxy import __main__ as main
 from llmproxy import state
@@ -8,23 +9,56 @@ from llmproxy import state
 
 def test_timer_recovers_and_drains_on_exit(monkeypatch):
     backend = Mock()
-    backend.flush_usage.side_effect = [OSError("full"), None, None]
     monkeypatch.setattr(state, "get_backend", lambda: backend)
-    threading = Mock()
-    monkeypatch.setattr(main, "threading", threading)
-    stop = threading.Event.return_value
-    stop.wait.side_effect = [False, False, True]
+    monkeypatch.setattr(main, "_USAGE_INTERVAL", 0.01)
+    tick = threading.Event()
+
+    def record(*, force):
+        if backend.flush_usage.call_count == 1:
+            raise OSError("full")
+        if not force:
+            tick.set()
+
+    backend.flush_usage.side_effect = record
     finish = main._start_usage_timer()
-    thread = threading.Thread.return_value
-    thread.start.assert_called_once()
-    threading.Thread.call_args.kwargs["target"]()
-    stop.wait.assert_called_with(5.0)
-    assert backend.flush_usage.call_count == 2
-    finish()
-    stop.set.assert_called_once()
-    thread.join.assert_called_once()
-    backend.flush_usage.assert_called_with(force=True)
-    assert backend.flush_usage.call_count == 3
+    try:
+        assert tick.wait(2)
+    finally:
+        finish()
+    assert backend.flush_usage.call_args_list[:2] == [call(force=False)] * 2
+    assert backend.flush_usage.call_args_list[-1] == call(force=True)
+
+
+def test_shutdown_bounds_blocked_final_write(monkeypatch, caplog):
+    backend = Mock()
+    monkeypatch.setattr(state, "get_backend", lambda: backend)
+    monkeypatch.setattr(main, "_USAGE_SHUTDOWN_TIMEOUT", 0.05)
+    release = threading.Event()
+    done = threading.Event()
+
+    def blocked(*, force):
+        release.wait(2)
+        done.set()
+
+    backend.flush_usage.side_effect = blocked
+    finish = main._start_usage_timer()
+    try:
+        finish()
+        assert not done.is_set()
+        assert "usage" in caplog.text.lower()
+    finally:
+        release.set()
+        assert done.wait(2)
+
+
+def test_without_storage_keeps_pending_rows():
+    backend = state.InMemoryState()
+    backend.record_ledger("groq/model", requests=1)
+    backend.reset_usage()
+    backend.flush_usage(force=True)
+    assert backend.usage_write_error is None
+    row, = backend.usage_ledger_rows()
+    assert row["requests"] == 1
 
 
 def test_exit_before_first_tick_drains_real_buffer(monkeypatch, tmp_path):
