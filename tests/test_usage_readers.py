@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -281,7 +282,7 @@ def test_the_admin_key_readers_are_registered():
 
 def test_the_provider_sources_table_covers_every_provider():
     rows = ur.load_sources()
-    assert len(rows) == 65, len(rows)
+    assert len(rows) == len(ur.provider_names())
     assert all(v.get("page") for v in rows.values())
     assert rows["bambooed"]["status"] == "not checked"
 
@@ -387,6 +388,8 @@ def test_the_admin_usage_endpoint_round_trips(monkeypatch, tmp_path):
     ("deepseek", {"balance_infos": [{"total_balance": "49.9"}]}, "balance", 49.9, "USD"),
     ("openai", {"total_usage": 125}, "spent", 1.25, "USD"),
     ("anthropic", {"amount": {"value": "5", "currency": "USD"}}, "spent", 5, "USD"),
+    ("martllm", {"totals": {"cost_usd": "3.5"}}, "spent", 3.5, "USD"),
+    ("trustedrouter", {"data": {"remaining": "4.25"}}, "balance", 4.25, "USD"),
     ("hyperbolic", {"balanceCents": 245}, "balance", 2.45, "USD"),
 ])
 def test_reader_values_reach_report(monkeypatch, tmp_path, provider, payload, metric, value, unit):
@@ -425,3 +428,101 @@ def test_fireworks_report_separates_token_counts_and_costs():
         ("completionTokens", "output", 3, "tokens"),
         ("costNanoUsd", "spent", 0.5, "USD"),
     ]
+
+
+def test_report_values_skips_malformed_entries():
+    """A bad stored entry is skipped, not a 500 on the whole report."""
+    assert list(ur.report_values("openai", {"metric": "total_usage", "value": 10 ** 400})) == []
+    assert list(ur.report_values("deepseek", {"values": [1, 2]})) == []
+    assert list(ur.report_values("deepseek", {"metric": None, "value": None})) == []
+
+
+def test_a_missing_admin_key_is_needs_admin_key():
+    """A missing management credential is its own class, not scope_required."""
+    cfg = _config(None, "openai")
+    out = ur.fetch(cfg, "openai", ur._key_for(cfg, "openai"))
+    assert out["status"] == ur.NEEDS_ADMIN_KEY
+    assert out["rows"] == []
+
+
+def test_a_missing_normal_key_is_still_scope_required():
+    cfg = {"providers": {"deepseek": {"base_url": "https://api.deepseek.com/v1",
+                                      "api_key": ""}}}
+    assert ur.fetch(cfg, "deepseek", "")["status"] == ur.SCOPE_REQUIRED
+
+
+def test_the_report_marks_fields_that_share_a_metric(monkeypatch, tmp_path):
+    """Two hyperbolic counters map to different metrics and keep their field."""
+    server, state = _server(monkeypatch, tmp_path,
+                            _config(None, "hyperbolic", "https://api.hyperbolic.ai/v1"))
+    state.get_backend().record_usage_reader("hyperbolic", {
+        "status": "ok", "observed_at": 1735689600,
+        "rows": ur._flat_reader(("balanceCents", "maxOverdraftCents"), "USD", "account")(
+            {"balanceCents": 245, "maxOverdraftCents": 100}),
+    })
+    rows = server._usage_providers_report()["rows"]
+    assert {(r["metric"], r["field"], r["value"]) for r in rows} == {
+        ("balance", "balanceCents", 2.45), ("limit", "maxOverdraftCents", 1.0)}
+
+
+def _ledger_row(n):
+    return {"requests": n, "failed_requests": 0, "usage_less_requests": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": n,
+            "cost": 0.0, "cost_sources": {}}
+
+
+def test_the_providers_report_filters_traffic_by_period(monkeypatch, tmp_path):
+    """day/week/month/all filter proxy traffic by UTC day; unknown means all."""
+    server, state = _server(monkeypatch, tmp_path, _config(None))
+    backend = state.get_backend()
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+    old = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 8 * 86400))
+    for day, n in ((today, 1), (yesterday, 2), (old, 4)):
+        backend._ledger_buffer[(day, "groq", "", "free-model")] = _ledger_row(n)
+    backend.flush_usage(force=True)
+
+    def requests(period):
+        rows = server._usage_providers_report(period)["rows"]
+        return sum(r["value"] for r in rows if r["metric"] == "requests")
+
+    assert requests("day") == 1
+    assert requests("week") == 3
+    assert requests("month") == 7
+    assert requests("all") == 7
+    assert requests(None) == 7
+    assert requests("bogus") == 7
+
+
+@pytest.mark.parametrize("provider", ["martllm", "trustedrouter"])
+def test_account_reader_pins_both_hosts_and_bounds_errors(monkeypatch, provider):
+    reader = ur._READERS[provider]
+    cfg = _config(None, provider, "https://api." + provider + ".com/v1")
+    with pytest.raises(ur.ReaderRefused):
+        ur.reader_for(_config(None, provider, "https://other.example"), provider)
+    assert reader.endpoint == ur.sources_rows()[provider]["endpoint"]
+    for status in (302, 401, 403, 429, 503, 200):
+        response = _Resp(status=status, body=b"x" * (ur.MAX_BODY_BYTES + 1))
+
+        def get(url, **kwargs):
+            assert url == reader.endpoint
+            assert kwargs["allow_redirects"] is False
+            return response
+
+        monkeypatch.setattr(ur.requests, "get", get)
+        result = ur.fetch(cfg, provider, "synthetic")
+        assert response.closed
+        assert result["status"] == (ur.NEEDS_ADMIN_KEY if status in (401, 403) else ur.UNAVAILABLE)
+        assert result["rows"] == []
+
+
+@pytest.mark.parametrize("provider,group,field", [
+    ("trustedrouter", "data", "remaining"),
+    ("martllm", "totals", "cost_usd"),
+])
+def test_account_numeric_fields(provider, group, field):
+    reader = ur._READERS[provider]
+    for payload in ({}, {group: {}}, {group: {field: True}}, {group: {field: []}}):
+        assert reader.rows(payload)[0]["values"] == {}
+    row, = reader.rows({group: {field: "-0.25", "other": 42}})
+    assert row["values"] == {f"{group}.{field}": -0.25}

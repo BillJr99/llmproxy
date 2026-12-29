@@ -1,8 +1,8 @@
 # Provider usage sources
 
 What each provider itself says about usage, balance, credits or quota. One row per
-provider in `llmproxy/providers.json`. Every row was read from the provider's own
-documentation on 2026-12-25; a row that found no documented read endpoint says so.
+provider in `llmproxy/providers.json`. Each row gives the date checked. A row marked
+`not checked` has no verified endpoint for automatic polling.
 
 | provider | usage endpoint (official, full URL) | key needed | fields returned | unit | scope | reset | official page | date read | status |
 |---|---|---|---|---|---|---|---|---|---|
@@ -71,3 +71,6 @@ documentation on 2026-12-25; a row that found no documented read endpoint says s
 | tokenrouter | https://api.tokenrouter.com/api/management/self/wallet | management key | topUpBalance, voucherEfficientAmount, toppedUpSpent, voucherSpent | USD | account | unknown | https://www.tokenrouter.com/docs/management-api-documentation/ | 2026-12-25 | documented |
 | ollama-cloud | https://ollama.com/api/balance | normal key | included.balance_usd, included.allowance_usd, purchased.balance_usd | USD | account | monthly | https://docs.ollama.com/api/balance | 2026-12-25 | documented |
 | moonshot | https://api.moonshot.ai/v1/admin/organizations/projects/{pid}/spend_limits | admin key | daily_consume_limit, monthly_consume_limit, total_consume_limit | USD | project | daily/monthly | https://platform.kimi.ai/docs/admin-api/project-spend-limits | 2026-12-25 | needs_admin_key |
+| droprouter | not checked | unknown | unknown | unknown | unknown | unknown | https://droprouter.com/docs | 2026-12-29 | not checked |
+| trustedrouter | https://trustedrouter.com/v1/credits/summary | normal key | data.remaining | USD | workspace | unknown | https://trustedrouter.com/docs | 2026-12-29 | documented |
+| martllm | https://api.martllm.com/v1/analytics?days=30 | normal key | totals.cost_usd, totals.prompt_tokens, totals.completion_tokens, totals.requests | USD, tokens, requests | account | rolling 30 days | https://martllm.com/docs/analytics | 2026-12-29 | documented |

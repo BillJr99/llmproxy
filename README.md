@@ -3860,7 +3860,7 @@ configured provider's own usage or balance endpoint with the key llmproxy alread
 holds, and stores the answer beside the traffic counters.
 
 Which endpoints exist is one table, [docs/USAGE_SOURCES.md](docs/USAGE_SOURCES.md):
-all 65 providers, one row each, with the official endpoint, the kind of key it
+all configured and supported providers, one row each, with the official endpoint, the kind of key it
 needs, the fields it returns, the unit, the scope, the reset and the official page
 it was read from. A provider with no documented read endpoint says so; nothing is
 guessed.

@@ -268,6 +268,9 @@ def _flat_reader(fields, unit, scope):
 # Each entry pins the host from the sidecar's own base_url, so a provider
 # repointed at another host is refused rather than sent the key.
 _NORMAL_KEY_READERS = {
+    "martllm": ("api.martllm.com", "/v1/analytics?days=30",
+                ("totals.cost_usd", "totals.prompt_tokens", "totals.completion_tokens", "totals.requests"),
+                "USD", "account"),
     "bai": ("api.b.ai", "/v1/balance", ("personal_balance", "team_balance",
                                          "member_quota_limit", "member_quota_used"), "credits", "account"),
     "cheaper-inference": ("api.cheaperinference.com", "/v1/usage/requests",
@@ -338,6 +341,11 @@ def _register_normal_key_readers() -> None:
 
 
 _READERS: dict[str, Reader] = {
+    # TrustedRouter serves workspace credits only on its management host.
+    "trustedrouter": Reader(
+        "trustedrouter", "api.trustedrouter.com", "https://trustedrouter.com/v1/credits/summary",
+        fields=("data.remaining",), unit="USD", scope="account",
+        parse=_flat_reader(("data.remaining",), "USD", "account")),
     "openai": Reader(
         "openai", "api.openai.com", "https://api.openai.com/v1/organization/usage/completions",
         fields=("total_usage",), unit="USD", scope="organization",
@@ -362,16 +370,17 @@ _METRICS = {
     "balance": "personal_balance team_balance balance_infos.total_balance balance_infos.granted_balance "
                "balance_infos.topped_up_balance available_balance settled_balance balanceCents "
                "availableBalance cashBalance included.balance_usd purchased.balance_usd balance.value "
-               "balances.usd wallet.balance_usd",
-    "spent": "total_usage amount.value billed_cost_usd serverlessCosts costNanoUsd",
+               "balances.usd wallet.balance_usd data.remaining",
+    "requests": "totals.requests",
+    "spent": "totals.cost_usd total_usage amount.value billed_cost_usd serverlessCosts costNanoUsd",
     "used": "member_quota_used usage outstanding_reservations total_used",
     "limit": "member_quota_limit rate_limit tpm_rate_limit maxOverdraftCents creditLimit included.allowance_usd",
     "remaining": "token_pass.remaining free_tokens.remaining",
     "used_percent": "plan_used_pct used_pct current_interval_used_percent current_weekly_used_percent "
                     "usage.rolling.percent usage.weekly.percent usage.monthly.percent",
     "total_tokens": "tokens",
-    "input_total": "usage.input_tokens promptTokens",
-    "output": "usage.output_tokens completionTokens",
+    "input_total": "totals.prompt_tokens usage.input_tokens promptTokens",
+    "output": "totals.completion_tokens usage.output_tokens completionTokens",
     "credits": "balances.earnedCredits credit_total",
 }
 _FIELD_METRIC = {field: metric for metric, fields in _METRICS.items() for field in fields.split()}
@@ -380,11 +389,21 @@ _FIELD_METRIC = {field: metric for metric, fields in _METRICS.items() for field 
 def report_values(provider: str, entry: dict):
     """Translate saved single-value and multi-value reader responses."""
     reader = _READERS.get(provider)
-    values = entry.get("values") or {entry.get("metric"): entry.get("value")}
+    values = entry.get("values")
+    if not isinstance(values, dict):
+        metric = entry.get("metric")
+        values = {metric: entry.get("value")} if isinstance(metric, str) else {}
     for field, value in values.items():
         if not isinstance(field, str) or (reader and field not in reader.fields):
             continue
-        if type(value) not in (int, float) or not math.isfinite(value):
+        if type(value) not in (int, float):
+            continue
+        try:
+            if not math.isfinite(value):
+                continue
+        except (OverflowError, TypeError):
+            # A huge integer or an unexpected numeric type must not take down
+            # the whole report; the row is simply not reported.
             continue
         metric = _FIELD_METRIC.get(field, field)
         unit = entry.get("unit") or "unspecified"
@@ -395,6 +414,8 @@ def report_values(provider: str, entry: dict):
         if metric in ("input_total", "output", "total_tokens") or field in (
                 "free_tokens.remaining", "token_pass.remaining", "tpm_rate_limit"):
             unit = "tokens"
+        elif field == "totals.requests":
+            unit = "requests"
         elif field == "balances.usd":
             unit = "USD"
         elif unit in ("usd", "eur", "cny"):
@@ -426,13 +447,19 @@ def reader_for(config: dict, provider_name: str) -> Reader | None:
     return reader
 
 
+# Readers whose endpoint authenticates with the provider's admin or management
+# key rather than the inference key. A missing credential is needs_admin_key,
+# not scope_required, so a monitor tells the operator which key to set.
+_ADMIN_KEY_READERS = frozenset({"openai", "anthropic", "openrouter"})
+
+
 def _key_for(config: dict, provider_name: str) -> str:
     """Never substitute an inference key for a management credential."""
     from .config import provider_admin_api_key, provider_api_key
 
     providers = (config or {}).get("providers") or {}
     provider = providers.get(provider_name) or {}
-    if provider_name in ("openai", "anthropic", "openrouter"):
+    if provider_name in _ADMIN_KEY_READERS:
         key = provider_admin_api_key(provider)
         return key if isinstance(key, str) and not key.startswith("${") else ""
     return provider_api_key(provider)
@@ -475,6 +502,9 @@ def fetch(config: dict, provider_name: str, key: str) -> dict:
                     "permission": row.get("key") or "admin key"}
         return {"status": UNAVAILABLE, "rows": [], "reason": "no reader for this provider"}
     if not key:
+        if provider_name in _ADMIN_KEY_READERS:
+            return {"status": NEEDS_ADMIN_KEY, "rows": [],
+                    "permission": reader.permission}
         return {"status": SCOPE_REQUIRED, "rows": [], "reason": "no key configured"}
     extra = _extra_for(config, provider_name)
     url = reader.endpoint
