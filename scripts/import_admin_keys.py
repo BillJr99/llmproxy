@@ -158,6 +158,10 @@ def main(argv=None) -> int:
         return 2
 
     try:
+        folder = args.config.parent.lstat()
+        if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.geteuid()
+                or folder.st_mode & 0o022):
+            raise PermissionError("unsafe configuration directory")
         info = _check_file(args.config)
         before = args.config.read_bytes()
         config = json.loads(before.decode("utf-8"))

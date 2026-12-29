@@ -3869,14 +3869,18 @@ python scripts/import_admin_keys.py --from ~/.config/llmproxy/secrets.env \
 `import_admin_keys.py` is meant for a person to run, not for an agent. It prints
 the variable name and one of `added` / `already set` / `not found` /
 `provider not in config` / `wrong host`, never a value, a length, a prefix or a
-hash. The importer refuses linked files, files owned by another user and
-files writable by the group or others for both the config and its backup.
-It saves the previous contents in `config.json.bak` with mode 0600 and
-atomically replaces the config, retaining only owner read and write permissions.
-A failed replacement leaves the original intact and removes temporary data.
-`--replace` is
-needed to overwrite a key that is already set, `--dry-run` shows what it would
-do, `--only a,b` limits it and `--map VAR=provider` overrides the table.
+hash. You must own the config, its containing directory and any existing
+backup. The importer refuses links and group or other write access on each.
+
+The importer replaces each file atomically in two steps. First it saves the
+current config in `config.json.bak` with mode 0600. If that step fails, both
+files retain their previous contents. Then it replaces the config, retaining
+only its owner read and write bits. If this step fails, the config stays
+unchanged and the refreshed backup matches it. After success the backup
+contains the config from before the import. Run only one importer at a time.
+
+Use `--replace` to overwrite an existing key, `--dry-run` to preview the changes,
+`--only a,b` to limit the providers and `--map VAR=provider` to override the table.
 
 **Does a running proxy pick up a changed config?** The wizard and the admin page
 restart nothing: the proxy reads `config.json` at the next request, so a key

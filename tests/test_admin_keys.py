@@ -86,6 +86,7 @@ def test_applying_writes_the_key_and_leaves_a_backup(tmp_path):
     # The untouched provider is untouched, and the file keeps its shape.
     assert "admin_api_key" not in after["providers"]["deepseek"]
     assert (tmp_path / "config.json.bak").exists()
+    assert (tmp_path / "config.json.bak").stat().st_mode & 0o777 == 0o600
     # The backup holds the file as it was, byte for byte.
     assert (tmp_path / "config.json.bak").read_text() == before
 
@@ -162,6 +163,7 @@ def _synthetic_import(cfg, monkeypatch):
 
 def test_failed_replace_preserves_config_and_removes_temporary_data(tmp_path, monkeypatch):
     cfg = _config(tmp_path)
+    backup = _write(tmp_path, "config.json.bak", "older backup")
     original = cfg.read_bytes()
     replace = imp.os.replace
 
@@ -172,10 +174,39 @@ def test_failed_replace_preserves_config_and_removes_temporary_data(tmp_path, mo
 
     monkeypatch.setattr(imp.os, "replace", fail_config)
     assert _synthetic_import(cfg, monkeypatch) == 3
-    backup = cfg.with_suffix(".json.bak")
     assert cfg.read_bytes() == backup.read_bytes() == original
     assert backup.stat().st_mode & 0o777 == 0o600
     assert set(tmp_path.iterdir()) == {cfg, backup}
+
+
+def test_failed_backup_preserves_both_files(tmp_path, monkeypatch):
+    cfg = _config(tmp_path)
+    original = cfg.read_bytes()
+    backup = _write(tmp_path, "config.json.bak", "older backup")
+
+    def fail_backup(source, target):
+        assert target == backup
+        raise OSError("simulated failure")
+
+    monkeypatch.setattr(imp.os, "replace", fail_backup)
+    assert _synthetic_import(cfg, monkeypatch) == 3
+    assert cfg.read_bytes() == original
+    assert backup.read_text() == "older backup"
+    assert set(tmp_path.iterdir()) == {cfg, backup}
+
+
+def test_refuses_shared_or_linked_config_directory(tmp_path, monkeypatch):
+    folder = tmp_path / "private"
+    folder.mkdir(mode=0o700)
+    cfg = _config(folder)
+    original = cfg.read_bytes()
+    link = tmp_path / "link"
+    link.symlink_to(folder, target_is_directory=True)
+    assert _synthetic_import(link / cfg.name, monkeypatch) != 0
+    folder.chmod(0o770)
+    assert _synthetic_import(cfg, monkeypatch) != 0
+    assert cfg.read_bytes() == original
+    assert list(folder.iterdir()) == [cfg]
 
 
 def test_refuses_linked_backup_before_writing(tmp_path, monkeypatch):
