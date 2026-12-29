@@ -3869,11 +3869,20 @@ guessed.
 curl http://localhost:8080/v1/usage/providers | jq '.rows[] | {provider_id, metric, value, unit, source}'
 ```
 
-The rows are shaped like the shared monitor schema (`schema_version: 1`), so a
-monitor can consume them directly: each row names its `source` (`proxy_log`,
-`provider_api`, ...), its `coverage_note` (`measured`, `partial`, `stale`, ...),
-its `scope` and its `error_class`, and every row has `additive: false` — two rows
-are never the same number, so nothing is summed across overlapping views.
+The public report uses monitor schema version 1. Use `?period=day`, `week`,
+`month` or `all` to select proxy traffic. A 204 response means there are no
+observations to show. A 503 means the report could not be built.
+
+The monitor names providers in its catalog and uses anonymous route numbers for
+other providers. These numbers apply only within one response. The source tells
+you whether a figure came from the provider or from proxy traffic. A reset time
+belongs to its quota row. Balances use the monitor's `remaining` metric.
+If different counters have the same identity and disagree, the monitor shows an
+unavailable value. Admin keeps the separate counters.
+
+Every row has `additive: false`. Never add rows together. An `overlap_group` such
+as `openrouter:billing` warns that the provider's bill and the proxy estimate
+can cover the same requests. Different groups do not guarantee separate charges.
 
 The Usage tab refreshes through `GET /admin/api/usage`. The selected period
 filters proxy traffic by UTC day. Provider balances and limits show the last

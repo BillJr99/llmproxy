@@ -229,7 +229,7 @@ def test_a_provider_that_needs_an_admin_key_reports_that_class(monkeypatch, tmp_
         "reason": "HTTP 401", "permission": "admin", "due_at": 1.0,
     })
     body = server.app.test_client().get("/v1/usage/providers").get_json()
-    row = next(r for r in body["rows"] if r["provider_id"] == "groq")
+    row = next(r for r in body["rows"] if r["provider_id"] == "other_route")
     assert row["error_class"] == "auth_failed", row
     assert row["coverage_note"] == "unavailable"
 
@@ -526,3 +526,30 @@ def test_account_numeric_fields(provider, group, field):
         assert reader.rows(payload)[0]["values"] == {}
     row, = reader.rows({group: {field: "-0.25", "other": 42}})
     assert row["values"] == {f"{group}.{field}": -0.25}
+
+
+def test_monitor_limits_and_public_fields(monkeypatch, tmp_path):
+    server, state = _server(monkeypatch, tmp_path, _config(None, "deepseek", "https://api.deepseek.com/v1"))
+    backend = state.get_backend()
+    backend.record_usage_reader("deepseek", {
+        "status": "ok", "observed_at": 1735689600,
+        "rows": ur._READERS["deepseek"].rows({"balance_infos": [{"total_balance": "4.25"}]}),
+    })
+    server._record_rate_limits("deepseek", None, {
+        "ratelimit-requests-remaining": "12", "ratelimit-requests-reset": "1900000000",
+    })
+    rows = server.app.test_client().get("/v1/usage/providers").get_json()["rows"]
+    assert all("field" not in r for r in rows)
+    assert {(r["metric"], r["value"], r["reset_at"]) for r in rows} == {
+        ("remaining", 4.25, None), ("remaining", 12, 1900000000)}
+    assert {r["overlap_group"] for r in rows} == {"deepseek:quota", "deepseek:billing"}
+
+
+def test_monitor_hides_unknown_route_names(monkeypatch, tmp_path):
+    server, state = _server(monkeypatch, tmp_path, _config(None, "example-private"))
+    backend = state.get_backend()
+    backend.record_ledger("example-private/model", requests=1, total=3)
+    backend.flush_usage()
+    body = server.app.test_client().get("/v1/usage/providers").get_json()
+    assert "example-private" not in json.dumps(body)
+    assert {(r["provider_id"], r["scope"]) for r in body["rows"]} == {("other_route", "route_1")}

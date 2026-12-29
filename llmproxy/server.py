@@ -6469,7 +6469,7 @@ _RATE_LIMIT_HEADER_SUFFIXES = (
 )
 _RATE_LIMIT_HEADER_NAMES = frozenset(
     f"{prefix}{suffix}"
-    for prefix in ("x-", "anthropic-")
+    for prefix in ("", "x-", "anthropic-")
     for suffix in _RATE_LIMIT_HEADER_SUFFIXES
 ) | {"retry-after"}
 
@@ -15102,19 +15102,71 @@ def _usage_providers_report(period: str | None = None) -> dict:
             for header, value in entry.items():
                 if header == "observed_at" or not isinstance(value, (int, float)):
                     continue
-                metric = "limit" if header.endswith("-limit") else (
-                    "remaining" if header.endswith("-remaining") else (
-                        "reset_at" if header.endswith("-reset") else None))
-                if metric == "reset_at":
-                    _row(name, "billing", "key", metric, int(value), "unspecified",
-                         source="provider_api", coverage="freshness_unknown",
-                         observed=observed)
-                elif metric:
-                    _row(name, "billing", "key", metric, int(value), "count",
-                         source="provider_api", coverage="freshness_unknown",
-                         observed=observed, overlap=f"{name}:quota")
+                prefix, _, metric = header.rpartition("-")
+                if metric not in ("limit", "remaining"):
+                    continue
+                unit = "tokens" if prefix.endswith("-tokens") else (
+                    "requests" if prefix.endswith("-requests") else "count")
+                _row(name, "billing", "key", metric, int(value), unit,
+                     source="provider_api", coverage="freshness_unknown",
+                     observed=observed, overlap=f"{name}:quota")
+                reset = entry.get(prefix + "-reset")
+                if isinstance(reset, (int, float)) and reset >= 0:
+                    rows[-1]["reset_at"] = int(reset)
 
     return {"schema_version": 1, "synthetic": False, "observed_at": now, "rows": rows}
+
+
+# The monitor v1 catalog is closed. Only Admin may display local route names.
+_MONITOR_PROVIDERS = frozenset("""
+claude codex copilot gemini github grok junie kiro
+longcat muse openmathmodel vibe aihubmix anthropic bai deepseek
+fireworks minimax moonshot ollama_cloud openai openrouter venice vercel
+xkiro xiaomi_mimo zai zhipu huggingface together requesty google
+xai cloudflare_workers opencode_console sambanova teamorouter tokenrouter
+""".split())
+
+
+def _monitor_usage(report: dict) -> dict:
+    """Project detailed Admin rows onto the monitor's fixed vocabulary."""
+    routes = {}
+    rows = {}
+    for raw in report["rows"]:
+        row = raw.copy()
+        field = row.pop("field", "")
+        name = row["provider_id"].replace("-", "_")
+        group = row["overlap_group"].rsplit(":", 1)[-1]
+        if name not in _MONITOR_PROVIDERS:
+            ordinal = routes.setdefault(row["provider_id"], len(routes) + 1)
+            if ordinal > 999:
+                continue
+            name = "other_route"
+            row["scope"] = f"route_{ordinal}"
+            row["kind"] = "proxy_estimate"
+        elif row["scope"] not in ("key", "account", "pool", "organization", "project", "route"):
+            continue
+        row["provider_id"] = name
+        row["overlap_group"] = f"{name}:{group}"
+        if row["metric"] in ("balance", "credits"):
+            row["metric"] = "remaining"
+        if row["metric"] == "used_percent":
+            if row["value"] is None or not 0 <= row["value"] <= 100:
+                continue
+            row["unit"] = "percent"
+        if "weekly" in field:
+            row["pool"] = "weekly"
+        elif "monthly" in field:
+            row["pool"] = "monthly"
+        identity = tuple(row[k] for k in (
+            "provider_id", "kind", "scope", "pool", "metric", "unit", "source", "window_start"))
+        # Distinct provider counters sometimes share the same v1 identity.
+        # Keep the detailed values in Admin and withhold ambiguous totals.
+        if identity in rows and rows[identity] != row:
+            rows[identity].update(value=None, coverage_note="unavailable",
+                                  error_class="invalid_data", reset_at=None)
+        else:
+            rows[identity] = row
+    return {**report, "rows": list(rows.values())}
 
 
 @app.route("/v1/usage/providers", methods=["GET"])
@@ -15125,11 +15177,11 @@ def usage_providers() -> Response:
     unauthenticated on loopback, admin-gated elsewhere.
     """
     try:
-        return jsonify(_usage_providers_report())
-    except Exception as exc:  # noqa: BLE001 -- a report must never 500
-        return jsonify({"schema_version": 1, "synthetic": False,
-                        "observed_at": int(time.time()), "rows": [],
-                        "error": f"{type(exc).__name__}: {exc}"})
+        report = _monitor_usage(_usage_providers_report(request.args.get("period")))
+        return jsonify(report) if report["rows"] else Response(status=204)
+    except Exception as exc:
+        logger.warning("Usage report unavailable (%s)", type(exc).__name__)
+        return Response(status=503)
 
 
 @app.route("/v1/budget", methods=["GET"])
